@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/crypto", "crates/memlock"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "ISC"
+repository = "https://github.com/danjboyd/openvault"
+rust-version = "1.100"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"

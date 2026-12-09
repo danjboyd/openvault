@@ -1,0 +1,5 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+doc-valid-idents = ["OpenVault", "OpenBSD", "XChaCha20", "XChaCha20-Poly1305", "ChaCha20", "..", "ML-KEM", "ML-DSA", "X-Wing", "SHA-512", "SHA3-256", "X25519", "Ed25519"]

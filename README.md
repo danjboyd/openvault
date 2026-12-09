@@ -20,4 +20,4 @@ seams are tracked in [`DECISIONS.md`](DECISIONS.md).
 
 See spec § Repository, standards and milestones.
 
-License: ISC (assumed by the spec; owner to confirm).
+License: ISC (see LICENSE), the license OpenBSD uses.

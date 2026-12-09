@@ -1,0 +1,1737 @@
+//! Vault protocol messages (agent or vaultctl to vaultd, over TLS 1.3).
+//!
+//! Every message starts with the 16-byte [`RequestId`]: requests carry a fresh
+//! one, and each response echoes the request it answers, so one connection can
+//! multiplex many requests.
+
+use zeroize::Zeroizing;
+
+use crate::codec::{
+    Reader, SecretBytes, put_blob, put_bool, put_count, put_opt_u64, put_string, put_u8, put_u16,
+    put_u32, put_u64,
+};
+use crate::frame::{self, MsgType, Protocol};
+use crate::{MAX_PAYLOAD, MAX_SECRET, Message, ProtoError, RequestId, SecretName};
+
+/// Error codes. Errors carry a code and no detail; details go only to the
+/// vault's own log (spec § Common rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ErrorCode(pub u16);
+
+impl ErrorCode {
+    /// The request was malformed.
+    pub const BAD_REQUEST: Self = Self(1);
+    /// Policy denies the request.
+    pub const DENIED: Self = Self(2);
+    /// No such secret or version.
+    pub const NOT_FOUND: Self = Self(3);
+    /// The vault is sealed.
+    pub const SEALED: Self = Self(4);
+    /// The caller's identity is revoked.
+    pub const REVOKED: Self = Self(5);
+    /// The vault (or, for the local protocol, the agent's upstream) is
+    /// unreachable or not serving.
+    pub const UNAVAILABLE: Self = Self(6);
+    /// An internal check failed.
+    pub const INTERNAL: Self = Self(7);
+    /// The operation needs a second admin's approval; see `AdminPendingOp`.
+    pub const NEEDS_APPROVAL: Self = Self(8);
+    /// The caller's clock skew or attestation evidence is unacceptable.
+    pub const ATTESTATION_FAILED: Self = Self(9);
+}
+
+/// Trust tiers (spec § Trust tiers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Tier {
+    /// Hardware root of trust, boot state verified.
+    T1,
+    /// Virtual root of trust on an attested host, or a confidential VM.
+    T2,
+    /// Hardware-bound key, posture not verifiable.
+    T3,
+}
+
+impl Tier {
+    fn code(self) -> u8 {
+        match self {
+            Self::T1 => 1,
+            Self::T2 => 2,
+            Self::T3 => 3,
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        match r.u8()? {
+            1 => Ok(Self::T1),
+            2 => Ok(Self::T2),
+            3 => Ok(Self::T3),
+            _ => Err(ProtoError::BadValue),
+        }
+    }
+}
+
+/// Kind of attestation evidence in an `ATTEST_RESPONSE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidenceKind {
+    /// TPM 2.0 quote plus event log.
+    TpmQuote,
+    /// Reference to an Apple MDM managed device attestation.
+    MdmAttestation,
+    /// Proof of key possession only (T3).
+    Possession,
+}
+
+impl EvidenceKind {
+    fn code(self) -> u8 {
+        match self {
+            Self::TpmQuote => 1,
+            Self::MdmAttestation => 2,
+            Self::Possession => 3,
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        match r.u8()? {
+            1 => Ok(Self::TpmQuote),
+            2 => Ok(Self::MdmAttestation),
+            3 => Ok(Self::Possession),
+            _ => Err(ProtoError::BadValue),
+        }
+    }
+}
+
+/// What an `ADMIN_UNSEAL` carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsealKind {
+    /// One Shamir share (quorum mode).
+    Share,
+    /// The HSM operator PIN (`hsm-pin` mode).
+    HsmPin,
+}
+
+impl UnsealKind {
+    fn code(self) -> u8 {
+        match self {
+            Self::Share => 1,
+            Self::HsmPin => 2,
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        match r.u8()? {
+            1 => Ok(Self::Share),
+            2 => Ok(Self::HsmPin),
+            _ => Err(ProtoError::BadValue),
+        }
+    }
+}
+
+/// A vault node's replication role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeRole {
+    /// Serves reads and writes.
+    Primary,
+    /// Accepts replication; serves nothing until promoted.
+    Standby,
+}
+
+impl NodeRole {
+    fn code(self) -> u8 {
+        match self {
+            Self::Primary => 1,
+            Self::Standby => 2,
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        match r.u8()? {
+            1 => Ok(Self::Primary),
+            2 => Ok(Self::Standby),
+            _ => Err(ProtoError::BadValue),
+        }
+    }
+}
+
+fn read_rid(r: &mut Reader<'_>) -> Result<RequestId, ProtoError> {
+    r.array()
+}
+
+fn read_opt_id(r: &mut Reader<'_>) -> Result<Option<[u8; 16]>, ProtoError> {
+    if r.option_tag()? {
+        Ok(Some(r.array()?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_opt_id(out: &mut Vec<u8>, v: Option<&[u8; 16]>) {
+    match v {
+        Some(id) => {
+            put_bool(out, true);
+            out.extend_from_slice(id);
+        }
+        None => put_bool(out, false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent traffic
+// ---------------------------------------------------------------------------
+
+/// `HELLO`, agent to vault: protocol versions, agent version, enrollment ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hello {
+    pub request_id: RequestId,
+    /// Protocol versions the agent speaks.
+    pub versions: Vec<u8>,
+    pub agent_version: String,
+    /// Absent while the host is enrolling.
+    pub enrollment_id: Option<[u8; 16]>,
+}
+
+impl Message for Hello {
+    const TYPE: MsgType = MsgType::Hello;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_count(out, self.versions.len())?;
+        out.extend_from_slice(&self.versions);
+        put_string(out, &self.agent_version)?;
+        put_opt_id(out, self.enrollment_id.as_ref());
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        let request_id = read_rid(r)?;
+        let n = r.count()?;
+        let versions = r.take(n)?.to_vec();
+        Ok(Self {
+            request_id,
+            versions,
+            agent_version: r.string()?,
+            enrollment_id: read_opt_id(r)?,
+        })
+    }
+}
+
+/// `ATTEST_CHALLENGE`, vault to agent: a fresh nonce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttestChallenge {
+    pub request_id: RequestId,
+    pub nonce: [u8; 32],
+}
+
+impl Message for AttestChallenge {
+    const TYPE: MsgType = MsgType::AttestChallenge;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.nonce);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            nonce: r.array()?,
+        })
+    }
+}
+
+/// `ATTEST_RESPONSE`, agent to vault: evidence answering a challenge.
+///
+/// During enrollment it also carries the identity and KEM public keys and the
+/// enrollment code; on renewal those are empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttestResponse {
+    pub request_id: RequestId,
+    pub nonce: [u8; 32],
+    pub kind: EvidenceKind,
+    /// TPM quote (`TPMS_ATTEST` plus signature), or MDM reference.
+    pub quote: Vec<u8>,
+    /// TCG event log; empty when not applicable.
+    pub event_log: Vec<u8>,
+    /// EK certificate or EK public key, AK public key, and credential
+    /// activation material, as the attest process defines; empty on renewal.
+    pub enrollment_evidence: Vec<u8>,
+}
+
+impl Message for AttestResponse {
+    const TYPE: MsgType = MsgType::AttestResponse;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.nonce);
+        put_u8(out, self.kind.code());
+        put_blob(out, &self.quote, MAX_PAYLOAD)?;
+        put_blob(out, &self.event_log, MAX_PAYLOAD)?;
+        put_blob(out, &self.enrollment_evidence, MAX_PAYLOAD)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            nonce: r.array()?,
+            kind: EvidenceKind::read(r)?,
+            quote: r.blob_vec()?,
+            event_log: r.blob_vec()?,
+            enrollment_evidence: r.blob_vec()?,
+        })
+    }
+}
+
+/// `CERT_ISSUE`, vault to agent: a new 1-hour client certificate (DER).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertIssue {
+    pub request_id: RequestId,
+    pub cert_der: Vec<u8>,
+}
+
+impl Message for CertIssue {
+    const TYPE: MsgType = MsgType::CertIssue;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_blob(out, &self.cert_der, MAX_PAYLOAD)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            cert_der: r.blob_vec()?,
+        })
+    }
+}
+
+/// The local caller's identity as the agent observed it from the OS.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CallerClaims {
+    /// Unix user name, or Windows account name or SID.
+    pub account: String,
+    pub app_name: String,
+    pub exe_path: String,
+    /// Hash of the executable; empty if the agent could not compute it.
+    pub exe_hash: Vec<u8>,
+}
+
+impl CallerClaims {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        put_string(out, &self.account)?;
+        put_string(out, &self.app_name)?;
+        put_string(out, &self.exe_path)?;
+        put_blob(out, &self.exe_hash, 64)
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            account: r.string()?,
+            app_name: r.string()?,
+            exe_path: r.string()?,
+            exe_hash: r.blob(64)?.to_vec(),
+        })
+    }
+}
+
+/// `FETCH`, agent to vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    pub request_id: RequestId,
+    pub name: SecretName,
+    /// Absent means the latest version.
+    pub version: Option<u64>,
+    pub claims: CallerClaims,
+}
+
+impl Message for Fetch {
+    const TYPE: MsgType = MsgType::Fetch;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        self.name.write(out)?;
+        put_opt_u64(out, self.version);
+        self.claims.write(out)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            name: SecretName::read(r)?,
+            version: r.opt_u64()?,
+            claims: CallerClaims::read(r)?,
+        })
+    }
+}
+
+/// `SECRET`, vault to agent: the secret encrypted end to end to the agent's
+/// KEM key. The E2E AAD binds the request ID, enrollment ID and name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Secret {
+    pub request_id: RequestId,
+    pub name: SecretName,
+    pub version: u64,
+    /// Hybrid KEM ciphertext plus AEAD ciphertext, as the crypto crate
+    /// defines. Ciphertext, not plaintext.
+    pub wrapped: Vec<u8>,
+    /// Lease soft expiry, Unix seconds.
+    pub soft_expiry: u64,
+    /// Lease hard expiry, Unix seconds.
+    pub hard_expiry: u64,
+}
+
+impl Message for Secret {
+    const TYPE: MsgType = MsgType::Secret;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        self.name.write(out)?;
+        put_u64(out, self.version);
+        put_blob(out, &self.wrapped, MAX_PAYLOAD)?;
+        put_u64(out, self.soft_expiry);
+        put_u64(out, self.hard_expiry);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            name: SecretName::read(r)?,
+            version: r.u64()?,
+            wrapped: r.blob_vec()?,
+            soft_expiry: r.u64()?,
+            hard_expiry: r.u64()?,
+        })
+    }
+}
+
+/// One entry of an `INVALIDATE`: a name, and a version or all versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidateEntry {
+    pub name: SecretName,
+    /// Absent means every cached version of the name.
+    pub version: Option<u64>,
+}
+
+/// `INVALIDATE`, vault to agent: purge these from the cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invalidate {
+    pub request_id: RequestId,
+    pub entries: Vec<InvalidateEntry>,
+}
+
+impl Message for Invalidate {
+    const TYPE: MsgType = MsgType::Invalidate;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_count(out, self.entries.len())?;
+        for e in &self.entries {
+            e.name.write(out)?;
+            put_opt_u64(out, e.version);
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        let request_id = read_rid(r)?;
+        let n = r.count()?;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            entries.push(InvalidateEntry {
+                name: SecretName::read(r)?,
+                version: r.opt_u64()?,
+            });
+        }
+        Ok(Self {
+            request_id,
+            entries,
+        })
+    }
+}
+
+/// A message whose body is only a request ID.
+fn encode_rid_only(rid: &RequestId, out: &mut Vec<u8>) {
+    out.extend_from_slice(rid);
+}
+
+/// `REVOKED`, vault to agent: this identity is revoked; purge everything and
+/// stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revoked {
+    pub request_id: RequestId,
+}
+
+impl Message for Revoked {
+    const TYPE: MsgType = MsgType::Revoked;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        encode_rid_only(&self.request_id, out);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+        })
+    }
+}
+
+/// `ERROR`, vault to agent or vaultctl: a numeric code and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub request_id: RequestId,
+    pub code: ErrorCode,
+}
+
+impl Message for Error {
+    const TYPE: MsgType = MsgType::Error;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u16(out, self.code.0);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            code: ErrorCode(r.u16()?),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admin requests (vaultctl to vault)
+// ---------------------------------------------------------------------------
+
+/// An admin request with no fields beyond its request ID.
+///
+/// Used for `status`, `enroll pending`, `audit verify`, `backup now`,
+/// `backup verify`, `rotate-master` and `promote`; the frame type says which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminSimple {
+    pub request_id: RequestId,
+}
+
+impl AdminSimple {
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        encode_rid_only(&self.request_id, out);
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = Reader::new(payload);
+        let request_id = read_rid(&mut r)?;
+        r.finish()?;
+        Ok(Self { request_id })
+    }
+}
+
+/// `ADMIN_UNSEAL`: one Shamir share or the HSM PIN.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminUnseal {
+    pub request_id: RequestId,
+    pub kind: UnsealKind,
+    /// The share or PIN. Secret.
+    pub material: SecretBytes,
+}
+
+impl Message for AdminUnseal {
+    const TYPE: MsgType = MsgType::AdminUnseal;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u8(out, self.kind.code());
+        put_blob(out, self.material.expose(), 1024)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            kind: UnsealKind::read(r)?,
+            material: r.secret(1024)?,
+        })
+    }
+}
+
+/// `ADMIN_PUT` and `ADMIN_ROTATE`: store a new version (rotate also
+/// invalidates cached copies everywhere). The frame type says which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminPut {
+    pub request_id: RequestId,
+    pub name: SecretName,
+    /// The secret value, at most 64 KiB. Secret.
+    pub value: SecretBytes,
+}
+
+impl AdminPut {
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        self.name.write(out)?;
+        put_blob(out, self.value.expose(), MAX_SECRET)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            name: SecretName::read(r)?,
+            value: r.secret(MAX_SECRET)?,
+        })
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = Reader::new(payload);
+        let m = Self::decode_body(&mut r)?;
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+/// `ADMIN_DELETE`: tombstone a secret (needs a second approval).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminDelete {
+    pub request_id: RequestId,
+    pub name: SecretName,
+}
+
+impl Message for AdminDelete {
+    const TYPE: MsgType = MsgType::AdminDelete;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        self.name.write(out)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            name: SecretName::read(r)?,
+        })
+    }
+}
+
+/// `ADMIN_LIST`: names and versions under a prefix (empty for all).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminList {
+    pub request_id: RequestId,
+    pub prefix: String,
+}
+
+impl Message for AdminList {
+    const TYPE: MsgType = MsgType::AdminList;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_string(out, &self.prefix)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            prefix: r.string()?,
+        })
+    }
+}
+
+/// `ADMIN_GET`: break-glass admin read (off by default; second approval).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminGet {
+    pub request_id: RequestId,
+    pub name: SecretName,
+    pub version: Option<u64>,
+}
+
+impl Message for AdminGet {
+    const TYPE: MsgType = MsgType::AdminGet;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        self.name.write(out)?;
+        put_opt_u64(out, self.version);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            name: SecretName::read(r)?,
+            version: r.opt_u64()?,
+        })
+    }
+}
+
+/// `ADMIN_POLICY_PUSH`: a policy file and the admin's signature over it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminPolicyPush {
+    pub request_id: RequestId,
+    /// The policy file text, as bytes (validated by the policy process).
+    pub policy: Vec<u8>,
+    /// The signature over `policy`, made with the admin's hardware key.
+    pub signature: Vec<u8>,
+}
+
+impl Message for AdminPolicyPush {
+    const TYPE: MsgType = MsgType::AdminPolicyPush;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_blob(out, &self.policy, MAX_PAYLOAD)?;
+        put_blob(out, &self.signature, 4096)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            policy: r.blob_vec()?,
+            signature: r.blob(4096)?.to_vec(),
+        })
+    }
+}
+
+/// `ADMIN_ENROLL_BEGIN`: start enrolling a host, capped at a tier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminEnrollBegin {
+    pub request_id: RequestId,
+    pub hostname: String,
+    pub max_tier: Tier,
+}
+
+impl Message for AdminEnrollBegin {
+    const TYPE: MsgType = MsgType::AdminEnrollBegin;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_string(out, &self.hostname)?;
+        put_u8(out, self.max_tier.code());
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            hostname: r.string()?,
+            max_tier: Tier::read(r)?,
+        })
+    }
+}
+
+/// An admin request naming an enrollment or a pending operation by ID.
+///
+/// Used for `enroll approve`, `enroll revoke` and `approve`; the frame type
+/// says which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminById {
+    pub request_id: RequestId,
+    pub id: [u8; 16],
+}
+
+impl AdminById {
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.id);
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = Reader::new(payload);
+        let m = Self {
+            request_id: read_rid(&mut r)?,
+            id: r.array()?,
+        };
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+/// `ADMIN_ENROLL_MIGRATE`: pre-authorize re-enrollment of a moving host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminEnrollMigrate {
+    pub request_id: RequestId,
+    pub old_host: String,
+}
+
+impl Message for AdminEnrollMigrate {
+    const TYPE: MsgType = MsgType::AdminEnrollMigrate;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_string(out, &self.old_host)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            old_host: r.string()?,
+        })
+    }
+}
+
+/// `ADMIN_AUDIT_TAIL`: the last `count` audit entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminAuditTail {
+    pub request_id: RequestId,
+    pub count: u32,
+}
+
+impl Message for AdminAuditTail {
+    const TYPE: MsgType = MsgType::AdminAuditTail;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u32(out, self.count);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            count: r.u32()?,
+        })
+    }
+}
+
+/// `ADMIN_RESTORE`: restore an older database (`--allow-rollback`; second
+/// approval).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminRestore {
+    pub request_id: RequestId,
+    /// Which backup to restore.
+    pub backup_id: String,
+    pub allow_rollback: bool,
+}
+
+impl Message for AdminRestore {
+    const TYPE: MsgType = MsgType::AdminRestore;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_string(out, &self.backup_id)?;
+        put_bool(out, self.allow_rollback);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            backup_id: r.string()?,
+            allow_rollback: r.bool()?,
+        })
+    }
+}
+
+/// `ADMIN_REKEY_SHARES`: change the Shamir threshold and share count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminRekeyShares {
+    pub request_id: RequestId,
+    pub threshold: u8,
+    pub shares: u8,
+}
+
+impl Message for AdminRekeyShares {
+    const TYPE: MsgType = MsgType::AdminRekeyShares;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u8(out, self.threshold);
+        put_u8(out, self.shares);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            threshold: r.u8()?,
+            shares: r.u8()?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admin responses (vault to vaultctl)
+// ---------------------------------------------------------------------------
+
+/// `ADMIN_OK`: the request succeeded and has nothing to return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminOk {
+    pub request_id: RequestId,
+}
+
+impl Message for AdminOk {
+    const TYPE: MsgType = MsgType::AdminOk;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        encode_rid_only(&self.request_id, out);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+        })
+    }
+}
+
+/// `ADMIN_PENDING_OP`: a second admin must run `vaultctl approve <op_id>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminPendingOp {
+    pub request_id: RequestId,
+    pub op_id: [u8; 16],
+    /// Unix seconds after which the operation lapses (24 hours).
+    pub expires_at: u64,
+}
+
+impl Message for AdminPendingOp {
+    const TYPE: MsgType = MsgType::AdminPendingOp;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.op_id);
+        put_u64(out, self.expires_at);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            op_id: r.array()?,
+            expires_at: r.u64()?,
+        })
+    }
+}
+
+/// `ADMIN_STATUS_INFO`: sealed state, role, counter, last scrub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminStatusInfo {
+    pub request_id: RequestId,
+    pub sealed: bool,
+    pub role: NodeRole,
+    /// The signed database root's monotonic counter.
+    pub counter: u64,
+    /// Unix seconds of the last completed scrub; 0 if never.
+    pub last_scrub: u64,
+}
+
+impl Message for AdminStatusInfo {
+    const TYPE: MsgType = MsgType::AdminStatusInfo;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_bool(out, self.sealed);
+        put_u8(out, self.role.code());
+        put_u64(out, self.counter);
+        put_u64(out, self.last_scrub);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            sealed: r.bool()?,
+            role: NodeRole::read(r)?,
+            counter: r.u64()?,
+            last_scrub: r.u64()?,
+        })
+    }
+}
+
+/// One entry of an `ADMIN_LIST_RESULT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListEntry {
+    pub name: SecretName,
+    pub latest_version: u64,
+}
+
+/// `ADMIN_LIST_RESULT`: names and versions only, never values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminListResult {
+    pub request_id: RequestId,
+    pub entries: Vec<ListEntry>,
+}
+
+impl Message for AdminListResult {
+    const TYPE: MsgType = MsgType::AdminListResult;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_count(out, self.entries.len())?;
+        for e in &self.entries {
+            e.name.write(out)?;
+            put_u64(out, e.latest_version);
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        let request_id = read_rid(r)?;
+        let n = r.count()?;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            entries.push(ListEntry {
+                name: SecretName::read(r)?,
+                latest_version: r.u64()?,
+            });
+        }
+        Ok(Self {
+            request_id,
+            entries,
+        })
+    }
+}
+
+/// `ADMIN_SECRET_VALUE`: the answer to a break-glass `ADMIN_GET`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminSecretValue {
+    pub request_id: RequestId,
+    pub name: SecretName,
+    pub version: u64,
+    /// Secret.
+    pub value: SecretBytes,
+}
+
+impl Message for AdminSecretValue {
+    const TYPE: MsgType = MsgType::AdminSecretValue;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        self.name.write(out)?;
+        put_u64(out, self.version);
+        put_blob(out, self.value.expose(), MAX_SECRET)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            name: SecretName::read(r)?,
+            version: r.u64()?,
+            value: r.secret(MAX_SECRET)?,
+        })
+    }
+}
+
+/// `ADMIN_ENROLL_CODE`: the one-time enrollment code (valid 15 minutes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminEnrollCode {
+    pub request_id: RequestId,
+    pub enrollment_id: [u8; 16],
+    /// The one-time code. Treated as secret.
+    pub code: SecretBytes,
+    pub expires_at: u64,
+}
+
+impl Message for AdminEnrollCode {
+    const TYPE: MsgType = MsgType::AdminEnrollCode;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.enrollment_id);
+        put_blob(out, self.code.expose(), 256)?;
+        put_u64(out, self.expires_at);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            enrollment_id: r.array()?,
+            code: r.secret(256)?,
+            expires_at: r.u64()?,
+        })
+    }
+}
+
+/// One host awaiting enrollment approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEnrollment {
+    pub enrollment_id: [u8; 16],
+    pub hostname: String,
+    pub max_tier: Tier,
+    /// The tier the evidence supports; absent if it supports none.
+    pub evidence_tier: Option<Tier>,
+    /// Human-readable evidence summary for review (EK, AK, PCRs, OS).
+    pub summary: String,
+}
+
+/// `ADMIN_ENROLL_LIST`: hosts awaiting approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminEnrollList {
+    pub request_id: RequestId,
+    pub entries: Vec<PendingEnrollment>,
+}
+
+impl Message for AdminEnrollList {
+    const TYPE: MsgType = MsgType::AdminEnrollList;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_count(out, self.entries.len())?;
+        for e in &self.entries {
+            out.extend_from_slice(&e.enrollment_id);
+            put_string(out, &e.hostname)?;
+            put_u8(out, e.max_tier.code());
+            match e.evidence_tier {
+                Some(t) => {
+                    put_bool(out, true);
+                    put_u8(out, t.code());
+                }
+                None => put_bool(out, false),
+            }
+            put_string(out, &e.summary)?;
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        let request_id = read_rid(r)?;
+        let n = r.count()?;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            let enrollment_id = r.array()?;
+            let hostname = r.string()?;
+            let max_tier = Tier::read(r)?;
+            let evidence_tier = if r.option_tag()? {
+                Some(Tier::read(r)?)
+            } else {
+                None
+            };
+            entries.push(PendingEnrollment {
+                enrollment_id,
+                hostname,
+                max_tier,
+                evidence_tier,
+                summary: r.string()?,
+            });
+        }
+        Ok(Self {
+            request_id,
+            entries,
+        })
+    }
+}
+
+/// `ADMIN_AUDIT_ENTRIES`: serialized, signed audit entries (format owned by
+/// the logger), or the result of `audit verify` as a single entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminAuditEntries {
+    pub request_id: RequestId,
+    pub entries: Vec<Vec<u8>>,
+}
+
+impl Message for AdminAuditEntries {
+    const TYPE: MsgType = MsgType::AdminAuditEntries;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_count(out, self.entries.len())?;
+        for e in &self.entries {
+            put_blob(out, e, MAX_PAYLOAD)?;
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        let request_id = read_rid(r)?;
+        let n = r.count()?;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            entries.push(r.blob_vec()?);
+        }
+        Ok(Self {
+            request_id,
+            entries,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// Any vault-protocol message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultMsg {
+    Hello(Hello),
+    AttestChallenge(AttestChallenge),
+    AttestResponse(AttestResponse),
+    CertIssue(CertIssue),
+    Fetch(Fetch),
+    Secret(Secret),
+    Invalidate(Invalidate),
+    Revoked(Revoked),
+    Error(Error),
+    AdminStatus(AdminSimple),
+    AdminUnseal(AdminUnseal),
+    AdminPut(AdminPut),
+    AdminRotate(AdminPut),
+    AdminDelete(AdminDelete),
+    AdminList(AdminList),
+    AdminGet(AdminGet),
+    AdminPolicyPush(AdminPolicyPush),
+    AdminEnrollBegin(AdminEnrollBegin),
+    AdminEnrollPending(AdminSimple),
+    AdminEnrollApprove(AdminById),
+    AdminEnrollRevoke(AdminById),
+    AdminEnrollMigrate(AdminEnrollMigrate),
+    AdminApprove(AdminById),
+    AdminAuditTail(AdminAuditTail),
+    AdminAuditVerify(AdminSimple),
+    AdminBackupNow(AdminSimple),
+    AdminBackupVerify(AdminSimple),
+    AdminRestore(AdminRestore),
+    AdminRekeyShares(AdminRekeyShares),
+    AdminRotateMaster(AdminSimple),
+    AdminPromote(AdminSimple),
+    AdminOk(AdminOk),
+    AdminPendingOp(AdminPendingOp),
+    AdminStatusInfo(AdminStatusInfo),
+    AdminListResult(AdminListResult),
+    AdminSecretValue(AdminSecretValue),
+    AdminEnrollCode(AdminEnrollCode),
+    AdminEnrollList(AdminEnrollList),
+    AdminAuditEntries(AdminAuditEntries),
+}
+
+impl VaultMsg {
+    /// The frame type code for this message.
+    #[must_use]
+    pub fn msg_type(&self) -> MsgType {
+        match self {
+            Self::Hello(_) => MsgType::Hello,
+            Self::AttestChallenge(_) => MsgType::AttestChallenge,
+            Self::AttestResponse(_) => MsgType::AttestResponse,
+            Self::CertIssue(_) => MsgType::CertIssue,
+            Self::Fetch(_) => MsgType::Fetch,
+            Self::Secret(_) => MsgType::Secret,
+            Self::Invalidate(_) => MsgType::Invalidate,
+            Self::Revoked(_) => MsgType::Revoked,
+            Self::Error(_) => MsgType::Error,
+            Self::AdminStatus(_) => MsgType::AdminStatus,
+            Self::AdminUnseal(_) => MsgType::AdminUnseal,
+            Self::AdminPut(_) => MsgType::AdminPut,
+            Self::AdminRotate(_) => MsgType::AdminRotate,
+            Self::AdminDelete(_) => MsgType::AdminDelete,
+            Self::AdminList(_) => MsgType::AdminList,
+            Self::AdminGet(_) => MsgType::AdminGet,
+            Self::AdminPolicyPush(_) => MsgType::AdminPolicyPush,
+            Self::AdminEnrollBegin(_) => MsgType::AdminEnrollBegin,
+            Self::AdminEnrollPending(_) => MsgType::AdminEnrollPending,
+            Self::AdminEnrollApprove(_) => MsgType::AdminEnrollApprove,
+            Self::AdminEnrollRevoke(_) => MsgType::AdminEnrollRevoke,
+            Self::AdminEnrollMigrate(_) => MsgType::AdminEnrollMigrate,
+            Self::AdminApprove(_) => MsgType::AdminApprove,
+            Self::AdminAuditTail(_) => MsgType::AdminAuditTail,
+            Self::AdminAuditVerify(_) => MsgType::AdminAuditVerify,
+            Self::AdminBackupNow(_) => MsgType::AdminBackupNow,
+            Self::AdminBackupVerify(_) => MsgType::AdminBackupVerify,
+            Self::AdminRestore(_) => MsgType::AdminRestore,
+            Self::AdminRekeyShares(_) => MsgType::AdminRekeyShares,
+            Self::AdminRotateMaster(_) => MsgType::AdminRotateMaster,
+            Self::AdminPromote(_) => MsgType::AdminPromote,
+            Self::AdminOk(_) => MsgType::AdminOk,
+            Self::AdminPendingOp(_) => MsgType::AdminPendingOp,
+            Self::AdminStatusInfo(_) => MsgType::AdminStatusInfo,
+            Self::AdminListResult(_) => MsgType::AdminListResult,
+            Self::AdminSecretValue(_) => MsgType::AdminSecretValue,
+            Self::AdminEnrollCode(_) => MsgType::AdminEnrollCode,
+            Self::AdminEnrollList(_) => MsgType::AdminEnrollList,
+            Self::AdminAuditEntries(_) => MsgType::AdminAuditEntries,
+        }
+    }
+
+    /// The request ID the message carries.
+    #[must_use]
+    pub fn request_id(&self) -> &RequestId {
+        match self {
+            Self::Hello(m) => &m.request_id,
+            Self::AttestChallenge(m) => &m.request_id,
+            Self::AttestResponse(m) => &m.request_id,
+            Self::CertIssue(m) => &m.request_id,
+            Self::Fetch(m) => &m.request_id,
+            Self::Secret(m) => &m.request_id,
+            Self::Invalidate(m) => &m.request_id,
+            Self::Revoked(m) => &m.request_id,
+            Self::Error(m) => &m.request_id,
+            Self::AdminStatus(m)
+            | Self::AdminEnrollPending(m)
+            | Self::AdminAuditVerify(m)
+            | Self::AdminBackupNow(m)
+            | Self::AdminBackupVerify(m)
+            | Self::AdminRotateMaster(m)
+            | Self::AdminPromote(m) => &m.request_id,
+            Self::AdminUnseal(m) => &m.request_id,
+            Self::AdminPut(m) | Self::AdminRotate(m) => &m.request_id,
+            Self::AdminDelete(m) => &m.request_id,
+            Self::AdminList(m) => &m.request_id,
+            Self::AdminGet(m) => &m.request_id,
+            Self::AdminPolicyPush(m) => &m.request_id,
+            Self::AdminEnrollBegin(m) => &m.request_id,
+            Self::AdminEnrollApprove(m) | Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => {
+                &m.request_id
+            }
+            Self::AdminEnrollMigrate(m) => &m.request_id,
+            Self::AdminAuditTail(m) => &m.request_id,
+            Self::AdminRestore(m) => &m.request_id,
+            Self::AdminRekeyShares(m) => &m.request_id,
+            Self::AdminOk(m) => &m.request_id,
+            Self::AdminPendingOp(m) => &m.request_id,
+            Self::AdminStatusInfo(m) => &m.request_id,
+            Self::AdminListResult(m) => &m.request_id,
+            Self::AdminSecretValue(m) => &m.request_id,
+            Self::AdminEnrollCode(m) => &m.request_id,
+            Self::AdminEnrollList(m) => &m.request_id,
+            Self::AdminAuditEntries(m) => &m.request_id,
+        }
+    }
+
+    /// Appends the message body (no frame header) to `out`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::TooLarge`] if a field exceeds its limit.
+    pub fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        match self {
+            Self::Hello(m) => m.encode_body(out),
+            Self::AttestChallenge(m) => m.encode_body(out),
+            Self::AttestResponse(m) => m.encode_body(out),
+            Self::CertIssue(m) => m.encode_body(out),
+            Self::Fetch(m) => m.encode_body(out),
+            Self::Secret(m) => m.encode_body(out),
+            Self::Invalidate(m) => m.encode_body(out),
+            Self::Revoked(m) => m.encode_body(out),
+            Self::Error(m) => m.encode_body(out),
+            Self::AdminStatus(m)
+            | Self::AdminEnrollPending(m)
+            | Self::AdminAuditVerify(m)
+            | Self::AdminBackupNow(m)
+            | Self::AdminBackupVerify(m)
+            | Self::AdminRotateMaster(m)
+            | Self::AdminPromote(m) => {
+                m.encode_body(out);
+                Ok(())
+            }
+            Self::AdminUnseal(m) => m.encode_body(out),
+            Self::AdminPut(m) | Self::AdminRotate(m) => m.encode_body(out),
+            Self::AdminDelete(m) => m.encode_body(out),
+            Self::AdminList(m) => m.encode_body(out),
+            Self::AdminGet(m) => m.encode_body(out),
+            Self::AdminPolicyPush(m) => m.encode_body(out),
+            Self::AdminEnrollBegin(m) => m.encode_body(out),
+            Self::AdminEnrollApprove(m) | Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => {
+                m.encode_body(out);
+                Ok(())
+            }
+            Self::AdminEnrollMigrate(m) => m.encode_body(out),
+            Self::AdminAuditTail(m) => m.encode_body(out),
+            Self::AdminRestore(m) => m.encode_body(out),
+            Self::AdminRekeyShares(m) => m.encode_body(out),
+            Self::AdminOk(m) => m.encode_body(out),
+            Self::AdminPendingOp(m) => m.encode_body(out),
+            Self::AdminStatusInfo(m) => m.encode_body(out),
+            Self::AdminListResult(m) => m.encode_body(out),
+            Self::AdminSecretValue(m) => m.encode_body(out),
+            Self::AdminEnrollCode(m) => m.encode_body(out),
+            Self::AdminEnrollList(m) => m.encode_body(out),
+            Self::AdminAuditEntries(m) => m.encode_body(out),
+        }
+    }
+
+    /// Encodes the message as a complete frame.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::TooLarge`] if a field or the payload exceeds its limit.
+    pub fn encode_frame(&self) -> Result<Zeroizing<Vec<u8>>, ProtoError> {
+        frame::encode_with(self.msg_type(), |out| self.encode_body(out))
+    }
+
+    /// Decodes a payload of the given type, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::WrongProtocol`] for a local-protocol type, or any error
+    /// from the message's decoder.
+    pub fn decode(msg_type: MsgType, payload: &[u8]) -> Result<Self, ProtoError> {
+        if msg_type.protocol() != Protocol::Vault {
+            return Err(ProtoError::WrongProtocol);
+        }
+        Ok(match msg_type {
+            MsgType::Hello => Self::Hello(Hello::decode(payload)?),
+            MsgType::AttestChallenge => Self::AttestChallenge(AttestChallenge::decode(payload)?),
+            MsgType::AttestResponse => Self::AttestResponse(AttestResponse::decode(payload)?),
+            MsgType::CertIssue => Self::CertIssue(CertIssue::decode(payload)?),
+            MsgType::Fetch => Self::Fetch(Fetch::decode(payload)?),
+            MsgType::Secret => Self::Secret(Secret::decode(payload)?),
+            MsgType::Invalidate => Self::Invalidate(Invalidate::decode(payload)?),
+            MsgType::Revoked => Self::Revoked(Revoked::decode(payload)?),
+            MsgType::Error => Self::Error(Error::decode(payload)?),
+            MsgType::AdminStatus => Self::AdminStatus(AdminSimple::decode(payload)?),
+            MsgType::AdminUnseal => Self::AdminUnseal(AdminUnseal::decode(payload)?),
+            MsgType::AdminPut => Self::AdminPut(AdminPut::decode(payload)?),
+            MsgType::AdminRotate => Self::AdminRotate(AdminPut::decode(payload)?),
+            MsgType::AdminDelete => Self::AdminDelete(AdminDelete::decode(payload)?),
+            MsgType::AdminList => Self::AdminList(AdminList::decode(payload)?),
+            MsgType::AdminGet => Self::AdminGet(AdminGet::decode(payload)?),
+            MsgType::AdminPolicyPush => Self::AdminPolicyPush(AdminPolicyPush::decode(payload)?),
+            MsgType::AdminEnrollBegin => Self::AdminEnrollBegin(AdminEnrollBegin::decode(payload)?),
+            MsgType::AdminEnrollPending => Self::AdminEnrollPending(AdminSimple::decode(payload)?),
+            MsgType::AdminEnrollApprove => Self::AdminEnrollApprove(AdminById::decode(payload)?),
+            MsgType::AdminEnrollRevoke => Self::AdminEnrollRevoke(AdminById::decode(payload)?),
+            MsgType::AdminEnrollMigrate => {
+                Self::AdminEnrollMigrate(AdminEnrollMigrate::decode(payload)?)
+            }
+            MsgType::AdminApprove => Self::AdminApprove(AdminById::decode(payload)?),
+            MsgType::AdminAuditTail => Self::AdminAuditTail(AdminAuditTail::decode(payload)?),
+            MsgType::AdminAuditVerify => Self::AdminAuditVerify(AdminSimple::decode(payload)?),
+            MsgType::AdminBackupNow => Self::AdminBackupNow(AdminSimple::decode(payload)?),
+            MsgType::AdminBackupVerify => Self::AdminBackupVerify(AdminSimple::decode(payload)?),
+            MsgType::AdminRestore => Self::AdminRestore(AdminRestore::decode(payload)?),
+            MsgType::AdminRekeyShares => Self::AdminRekeyShares(AdminRekeyShares::decode(payload)?),
+            MsgType::AdminRotateMaster => Self::AdminRotateMaster(AdminSimple::decode(payload)?),
+            MsgType::AdminPromote => Self::AdminPromote(AdminSimple::decode(payload)?),
+            MsgType::AdminOk => Self::AdminOk(AdminOk::decode(payload)?),
+            MsgType::AdminPendingOp => Self::AdminPendingOp(AdminPendingOp::decode(payload)?),
+            MsgType::AdminStatusInfo => Self::AdminStatusInfo(AdminStatusInfo::decode(payload)?),
+            MsgType::AdminListResult => Self::AdminListResult(AdminListResult::decode(payload)?),
+            MsgType::AdminSecretValue => Self::AdminSecretValue(AdminSecretValue::decode(payload)?),
+            MsgType::AdminEnrollCode => Self::AdminEnrollCode(AdminEnrollCode::decode(payload)?),
+            MsgType::AdminEnrollList => Self::AdminEnrollList(AdminEnrollList::decode(payload)?),
+            MsgType::AdminAuditEntries => {
+                Self::AdminAuditEntries(AdminAuditEntries::decode(payload)?)
+            }
+            MsgType::LocalFetch | MsgType::LocalPing | MsgType::LocalOk | MsgType::LocalErr => {
+                return Err(ProtoError::WrongProtocol);
+            }
+        })
+    }
+
+    /// Decodes exactly one complete frame.
+    ///
+    /// # Errors
+    ///
+    /// Any frame error from [`frame::decode`] or message error from
+    /// [`VaultMsg::decode`].
+    pub fn decode_frame(buf: &[u8]) -> Result<Self, ProtoError> {
+        let f = frame::decode(buf)?;
+        Self::decode(f.msg_type, f.payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RID: RequestId = [7; 16];
+
+    fn name(s: &str) -> SecretName {
+        SecretName::new(s).unwrap()
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "fixture: one sample per message type"
+    )]
+    fn samples() -> Vec<VaultMsg> {
+        let simple = AdminSimple { request_id: RID };
+        let by_id = AdminById {
+            request_id: RID,
+            id: [9; 16],
+        };
+        let put = AdminPut {
+            request_id: RID,
+            name: name("db/prod/password"),
+            value: SecretBytes::from_slice(b"hunter2"),
+        };
+        vec![
+            VaultMsg::Hello(Hello {
+                request_id: RID,
+                versions: vec![1],
+                agent_version: "0.0.1".into(),
+                enrollment_id: Some([3; 16]),
+            }),
+            VaultMsg::Hello(Hello {
+                request_id: RID,
+                versions: vec![],
+                agent_version: String::new(),
+                enrollment_id: None,
+            }),
+            VaultMsg::AttestChallenge(AttestChallenge {
+                request_id: RID,
+                nonce: [1; 32],
+            }),
+            VaultMsg::AttestResponse(AttestResponse {
+                request_id: RID,
+                nonce: [1; 32],
+                kind: EvidenceKind::TpmQuote,
+                quote: vec![1, 2, 3],
+                event_log: vec![4],
+                enrollment_evidence: vec![],
+            }),
+            VaultMsg::CertIssue(CertIssue {
+                request_id: RID,
+                cert_der: vec![0x30, 0x82],
+            }),
+            VaultMsg::Fetch(Fetch {
+                request_id: RID,
+                name: name("db/prod/password"),
+                version: Some(3),
+                claims: CallerClaims {
+                    account: "billing".into(),
+                    app_name: "billing-api".into(),
+                    exe_path: "/usr/bin/billing-api".into(),
+                    exe_hash: vec![0xaa; 32],
+                },
+            }),
+            VaultMsg::Secret(Secret {
+                request_id: RID,
+                name: name("api/stripe/key"),
+                version: 2,
+                wrapped: vec![5; 100],
+                soft_expiry: 10,
+                hard_expiry: 20,
+            }),
+            VaultMsg::Invalidate(Invalidate {
+                request_id: RID,
+                entries: vec![
+                    InvalidateEntry {
+                        name: name("a"),
+                        version: None,
+                    },
+                    InvalidateEntry {
+                        name: name("b"),
+                        version: Some(1),
+                    },
+                ],
+            }),
+            VaultMsg::Revoked(Revoked { request_id: RID }),
+            VaultMsg::Error(Error {
+                request_id: RID,
+                code: ErrorCode::DENIED,
+            }),
+            VaultMsg::AdminStatus(simple.clone()),
+            VaultMsg::AdminUnseal(AdminUnseal {
+                request_id: RID,
+                kind: UnsealKind::Share,
+                material: SecretBytes::from_slice(&[1; 33]),
+            }),
+            VaultMsg::AdminPut(put.clone()),
+            VaultMsg::AdminRotate(put),
+            VaultMsg::AdminDelete(AdminDelete {
+                request_id: RID,
+                name: name("x"),
+            }),
+            VaultMsg::AdminList(AdminList {
+                request_id: RID,
+                prefix: "db/".into(),
+            }),
+            VaultMsg::AdminGet(AdminGet {
+                request_id: RID,
+                name: name("x"),
+                version: None,
+            }),
+            VaultMsg::AdminPolicyPush(AdminPolicyPush {
+                request_id: RID,
+                policy: b"secret \"x\" {}".to_vec(),
+                signature: vec![1; 64],
+            }),
+            VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
+                request_id: RID,
+                hostname: "web01".into(),
+                max_tier: Tier::T1,
+            }),
+            VaultMsg::AdminEnrollPending(simple.clone()),
+            VaultMsg::AdminEnrollApprove(by_id.clone()),
+            VaultMsg::AdminEnrollRevoke(by_id.clone()),
+            VaultMsg::AdminEnrollMigrate(AdminEnrollMigrate {
+                request_id: RID,
+                old_host: "oci-web03".into(),
+            }),
+            VaultMsg::AdminApprove(by_id),
+            VaultMsg::AdminAuditTail(AdminAuditTail {
+                request_id: RID,
+                count: 50,
+            }),
+            VaultMsg::AdminAuditVerify(simple.clone()),
+            VaultMsg::AdminBackupNow(simple.clone()),
+            VaultMsg::AdminBackupVerify(simple.clone()),
+            VaultMsg::AdminRestore(AdminRestore {
+                request_id: RID,
+                backup_id: "2026-12-09".into(),
+                allow_rollback: true,
+            }),
+            VaultMsg::AdminRekeyShares(AdminRekeyShares {
+                request_id: RID,
+                threshold: 3,
+                shares: 5,
+            }),
+            VaultMsg::AdminRotateMaster(simple.clone()),
+            VaultMsg::AdminPromote(simple),
+            VaultMsg::AdminOk(AdminOk { request_id: RID }),
+            VaultMsg::AdminPendingOp(AdminPendingOp {
+                request_id: RID,
+                op_id: [2; 16],
+                expires_at: 99,
+            }),
+            VaultMsg::AdminStatusInfo(AdminStatusInfo {
+                request_id: RID,
+                sealed: false,
+                role: NodeRole::Primary,
+                counter: 12,
+                last_scrub: 0,
+            }),
+            VaultMsg::AdminListResult(AdminListResult {
+                request_id: RID,
+                entries: vec![ListEntry {
+                    name: name("a"),
+                    latest_version: 4,
+                }],
+            }),
+            VaultMsg::AdminSecretValue(AdminSecretValue {
+                request_id: RID,
+                name: name("a"),
+                version: 4,
+                value: SecretBytes::from_slice(b"v"),
+            }),
+            VaultMsg::AdminEnrollCode(AdminEnrollCode {
+                request_id: RID,
+                enrollment_id: [4; 16],
+                code: SecretBytes::from_slice(b"ABCD-EFGH"),
+                expires_at: 900,
+            }),
+            VaultMsg::AdminEnrollList(AdminEnrollList {
+                request_id: RID,
+                entries: vec![PendingEnrollment {
+                    enrollment_id: [4; 16],
+                    hostname: "web01".into(),
+                    max_tier: Tier::T1,
+                    evidence_tier: Some(Tier::T2),
+                    summary: "EK ok; PCR7 differs".into(),
+                }],
+            }),
+            VaultMsg::AdminAuditEntries(AdminAuditEntries {
+                request_id: RID,
+                entries: vec![vec![1, 2], vec![]],
+            }),
+        ]
+    }
+
+    #[test]
+    fn every_type_has_a_sample() {
+        let mut seen: Vec<u8> = samples().iter().map(|m| m.msg_type().code()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        let expected = MsgType::ALL
+            .iter()
+            .filter(|t| t.protocol() == Protocol::Vault)
+            .count();
+        assert_eq!(seen.len(), expected);
+    }
+
+    #[test]
+    fn samples_round_trip_canonically() {
+        for m in samples() {
+            let f = m.encode_frame().unwrap();
+            let d = VaultMsg::decode_frame(&f).unwrap();
+            assert_eq!(d, m);
+            assert_eq!(d.encode_frame().unwrap(), f);
+            assert_eq!(d.request_id(), &RID);
+        }
+    }
+
+    #[test]
+    fn every_truncation_is_rejected() {
+        for m in samples() {
+            let mut body = Vec::new();
+            m.encode_body(&mut body).unwrap();
+            for cut in 0..body.len() {
+                assert!(
+                    VaultMsg::decode(m.msg_type(), &body[..cut]).is_err(),
+                    "{:?} cut at {cut}",
+                    m.msg_type()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_byte_is_rejected() {
+        for m in samples() {
+            let mut body = Vec::new();
+            m.encode_body(&mut body).unwrap();
+            body.push(0);
+            assert_eq!(
+                VaultMsg::decode(m.msg_type(), &body),
+                Err(ProtoError::TrailingBytes),
+                "{:?}",
+                m.msg_type()
+            );
+        }
+    }
+
+    #[test]
+    fn local_types_are_wrong_protocol() {
+        assert_eq!(
+            VaultMsg::decode(MsgType::LocalPing, &[]),
+            Err(ProtoError::WrongProtocol)
+        );
+    }
+
+    #[test]
+    fn oversize_secret_value_rejected() {
+        let put = AdminPut {
+            request_id: RID,
+            name: name("x"),
+            value: SecretBytes::from_slice(&vec![0; MAX_SECRET + 1]),
+        };
+        assert_eq!(
+            VaultMsg::AdminPut(put).encode_frame(),
+            Err(ProtoError::TooLarge)
+        );
+        let mut body = RID.to_vec();
+        put_string(&mut body, "x").unwrap();
+        put_u32(&mut body, u32::try_from(MAX_SECRET + 1).unwrap());
+        body.extend(vec![0; MAX_SECRET + 1]);
+        assert_eq!(
+            VaultMsg::decode(MsgType::AdminPut, &body),
+            Err(ProtoError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn whole_frame_over_limit_rejected() {
+        let m = VaultMsg::AdminAuditEntries(AdminAuditEntries {
+            request_id: RID,
+            entries: vec![vec![0; MAX_PAYLOAD / 2], vec![0; MAX_PAYLOAD / 2]],
+        });
+        assert_eq!(m.encode_frame(), Err(ProtoError::TooLarge));
+    }
+
+    #[test]
+    fn bad_enum_values_rejected() {
+        let mut body = RID.to_vec();
+        put_string(&mut body, "web01").unwrap();
+        put_u8(&mut body, 4);
+        assert_eq!(
+            VaultMsg::decode(MsgType::AdminEnrollBegin, &body),
+            Err(ProtoError::BadValue)
+        );
+        assert_eq!(
+            VaultMsg::decode(MsgType::Hello, &[RID.as_slice(), &[0, 0, 0, 0, 2]].concat()),
+            Err(ProtoError::BadValue)
+        );
+    }
+
+    #[test]
+    fn bad_name_rejected_in_message() {
+        let mut body = RID.to_vec();
+        put_string(&mut body, "UPPER").unwrap();
+        assert_eq!(
+            VaultMsg::decode(MsgType::AdminDelete, &body),
+            Err(ProtoError::BadName)
+        );
+    }
+
+    #[test]
+    fn secrets_redacted_in_debug() {
+        for m in samples() {
+            let shown = format!("{m:?}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(!shown.contains("ABCD-EFGH"), "{shown}");
+        }
+    }
+}

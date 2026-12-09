@@ -1,0 +1,319 @@
+//! Page-aligned, memory-locked buffers for key material and secret plaintext.
+//!
+//! This is the one audited module the spec allows to use `unsafe` for memory
+//! locking (spec § Coding standards). Every buffer:
+//!
+//! - lives in its own anonymous mapping, rounded up to whole pages, so no other
+//!   data shares its pages;
+//! - is locked into RAM (`mlock`), so it is never written to swap;
+//! - is excluded from core dumps (`MADV_DONTDUMP` on Linux, `MAP_CONCEAL` on
+//!   OpenBSD);
+//! - reads as zeros in a forked child on Linux (`MADV_WIPEONFORK`);
+//! - is wiped with a non-elidable zeroize before it is unlocked and unmapped.
+//!
+//! Fail closed: if any of those steps fails, construction returns an error
+//! rather than handing out a weaker buffer.
+
+#![cfg_attr(not(unix), forbid(unsafe_code))]
+
+use core::fmt;
+
+/// Why a locked buffer could not be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Zero-length buffers are refused: they have nothing to protect and
+    /// usually indicate a caller bug.
+    Empty,
+    /// The requested size overflowed when rounded up to whole pages.
+    TooLarge,
+    /// `mmap` failed.
+    Map,
+    /// `mlock` failed (often `RLIMIT_MEMLOCK` is too low).
+    Lock,
+    /// `madvise` for core-dump or fork exclusion failed.
+    Advise,
+    /// This platform has no implementation yet (fail closed).
+    Unsupported,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::Empty => "zero-length locked buffer",
+            Self::TooLarge => "locked buffer size overflow",
+            Self::Map => "mmap failed",
+            Self::Lock => "mlock failed",
+            Self::Advise => "madvise failed",
+            Self::Unsupported => "memory locking not supported on this platform",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A heap buffer of fixed length in locked, dump-excluded memory.
+///
+/// It never implements `Clone`, and `Debug` never prints contents.
+pub struct LockedBuf {
+    inner: sys::Mapping,
+    len: usize,
+}
+
+impl LockedBuf {
+    /// Allocate `len` zeroed bytes in locked memory.
+    ///
+    /// # Errors
+    /// Returns an error if the size is zero or overflows, or if any OS
+    /// protection step fails.
+    pub fn new(len: usize) -> Result<Self, Error> {
+        if len == 0 {
+            return Err(Error::Empty);
+        }
+        let inner = sys::Mapping::new(len)?;
+        Ok(Self { inner, len })
+    }
+
+    /// Allocate a locked buffer and copy `src` into it.
+    ///
+    /// The caller remains responsible for wiping `src`.
+    ///
+    /// # Errors
+    /// As for [`LockedBuf::new`].
+    pub fn from_slice(src: &[u8]) -> Result<Self, Error> {
+        let mut buf = Self::new(src.len())?;
+        buf.as_mut_slice().copy_from_slice(src);
+        Ok(buf)
+    }
+
+    /// Length in bytes (not the mapped size).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always false: empty buffers cannot be constructed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Borrow the contents.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.inner.slice(self.len)
+    }
+
+    /// Borrow the contents mutably.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.inner.slice_mut(self.len)
+    }
+}
+
+impl fmt::Debug for LockedBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LockedBuf(<{} bytes redacted>)", self.len)
+    }
+}
+
+impl Drop for LockedBuf {
+    fn drop(&mut self) {
+        // Wipe the whole mapping, not just `len`, before it is released.
+        zeroize::Zeroize::zeroize(self.inner.whole_mut());
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod sys {
+    use super::Error;
+    use core::ptr::NonNull;
+
+    pub(super) struct Mapping {
+        ptr: NonNull<u8>,
+        map_len: usize,
+    }
+
+    // SAFETY: the mapping is exclusively owned by this value; the raw pointer
+    // is never shared, so moving it to another thread is sound.
+    unsafe impl Send for Mapping {}
+    // SAFETY: shared access only hands out `&[u8]`; mutation needs `&mut self`.
+    unsafe impl Sync for Mapping {}
+
+    fn page_size() -> Result<usize, Error> {
+        // SAFETY: sysconf has no preconditions.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(ps)
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or(Error::Map)
+    }
+
+    impl Mapping {
+        pub(super) fn new(len: usize) -> Result<Self, Error> {
+            let ps = page_size()?;
+            let map_len = len
+                .checked_add(ps - 1)
+                .map(|n| n / ps * ps)
+                .ok_or(Error::TooLarge)?;
+
+            #[cfg(target_os = "openbsd")]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_CONCEAL;
+            #[cfg(not(target_os = "openbsd"))]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+
+            // SAFETY: anonymous private mapping with no address hint; the
+            // result is checked against MAP_FAILED before use.
+            let raw = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    flags,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(Error::Map);
+            }
+            let ptr = NonNull::new(raw.cast::<u8>()).ok_or(Error::Map)?;
+            // From here on, Drop unmaps on any early return.
+            let mapping = Self { ptr, map_len };
+
+            // SAFETY: the range is exactly the mapping created above.
+            if unsafe { libc::mlock(raw, map_len) } != 0 {
+                return Err(Error::Lock);
+            }
+            mapping.advise()?;
+            Ok(mapping)
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn advise(&self) -> Result<(), Error> {
+            for advice in [libc::MADV_DONTDUMP, libc::MADV_WIPEONFORK] {
+                // SAFETY: the range is exactly our own mapping.
+                let rc = unsafe { libc::madvise(self.ptr.as_ptr().cast(), self.map_len, advice) };
+                if rc != 0 {
+                    return Err(Error::Advise);
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(target_os = "openbsd")]
+        #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+        fn advise(&self) -> Result<(), Error> {
+            // MAP_CONCEAL at mmap time already excludes the pages from core
+            // dumps. OpenBSD has no wipe-on-fork; children that need secrets
+            // are exec'd, which discards the mapping.
+            Ok(())
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "openbsd")))]
+        #[allow(clippy::unused_self)]
+        fn advise(&self) -> Result<(), Error> {
+            // macOS and other Unixes: no core-dump exclusion implemented yet.
+            // Fail closed until it is (M7 adds macOS).
+            Err(Error::Unsupported)
+        }
+
+        pub(super) fn slice(&self, len: usize) -> &[u8] {
+            let len = len.min(self.map_len);
+            // SAFETY: ptr is valid for map_len bytes, initialised (anonymous
+            // mappings are zero-filled), and len <= map_len.
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), len) }
+        }
+
+        pub(super) fn slice_mut(&mut self, len: usize) -> &mut [u8] {
+            let len = len.min(self.map_len);
+            // SAFETY: as for `slice`, and `&mut self` guarantees exclusivity.
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
+        }
+
+        pub(super) fn whole_mut(&mut self) -> &mut [u8] {
+            self.slice_mut(self.map_len)
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            let raw = self.ptr.as_ptr().cast::<libc::c_void>();
+            // SAFETY: unlocking and unmapping our own mapping exactly once.
+            // Failures cannot be meaningfully handled in Drop; munlock on a
+            // never-locked range is harmless.
+            unsafe {
+                libc::munlock(raw, self.map_len);
+                libc::munmap(raw, self.map_len);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod sys {
+    use super::Error;
+
+    /// Windows support (VirtualAlloc + VirtualLock) arrives with M5. Until
+    /// then construction fails closed.
+    pub(super) struct Mapping;
+
+    impl Mapping {
+        pub(super) fn new(_len: usize) -> Result<Self, Error> {
+            Err(Error::Unsupported)
+        }
+        pub(super) fn slice(&self, _len: usize) -> &[u8] {
+            &[]
+        }
+        pub(super) fn slice_mut(&mut self, _len: usize) -> &mut [u8] {
+            &mut []
+        }
+        pub(super) fn whole_mut(&mut self) -> &mut [u8] {
+            &mut []
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_is_refused() {
+        assert_eq!(LockedBuf::new(0).unwrap_err(), Error::Empty);
+    }
+
+    #[test]
+    fn overflow_is_refused() {
+        assert_eq!(LockedBuf::new(usize::MAX).unwrap_err(), Error::TooLarge);
+    }
+
+    #[test]
+    fn starts_zeroed_and_round_trips() {
+        let mut b = LockedBuf::new(33).unwrap();
+        assert_eq!(b.len(), 33);
+        assert!(b.as_slice().iter().all(|x| *x == 0));
+        b.as_mut_slice().copy_from_slice(&[7u8; 33]);
+        assert_eq!(b.as_slice(), &[7u8; 33]);
+    }
+
+    #[test]
+    fn from_slice_copies() {
+        let b = LockedBuf::from_slice(b"secret").unwrap();
+        assert_eq!(b.as_slice(), b"secret");
+    }
+
+    #[test]
+    fn debug_is_redacted() {
+        let b = LockedBuf::from_slice(b"hunter2").unwrap();
+        let s = format!("{b:?}");
+        assert!(!s.contains("hunter2"));
+        assert!(s.contains("redacted"));
+    }
+
+    #[test]
+    fn large_multi_page_buffer() {
+        let b = LockedBuf::new(3 * 4096 + 1).unwrap();
+        assert_eq!(b.as_slice().len(), 3 * 4096 + 1);
+    }
+}

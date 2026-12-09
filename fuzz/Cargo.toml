@@ -1,0 +1,44 @@
+[package]
+name = "openvault-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "ISC"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Kept out of the main workspace: it needs nightly and libFuzzer.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+openvault-proto = { path = "../crates/proto" }
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vault_msg"
+path = "fuzz_targets/vault_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_msg"
+path = "fuzz_targets/local_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secret_name"
+path = "fuzz_targets/secret_name.rs"
+test = false
+doc = false
+bench = false

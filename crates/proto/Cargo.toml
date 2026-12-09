@@ -1,0 +1,21 @@
+[package]
+name = "openvault-proto"
+description = "Wire formats and strict parsers for the vault and local protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "proto"
+
+[lints]
+workspace = true
+
+[dependencies]
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = "1.12"

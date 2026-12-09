@@ -1,0 +1,37 @@
+[package]
+name = "openvault-crypto"
+description = "Every cryptographic operation in OpenVault goes through this crate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "crypto"
+
+[lints]
+workspace = true
+
+[features]
+default = ["provider-aws-lc"]
+# Decision #2 seam: Ed25519, ML-DSA-65, HKDF-SHA-512 and SHA-512/256 come from
+# the selected provider. Only aws-lc-rs is implemented; a RustCrypto provider
+# is added only if aws-lc-rs fails on OpenBSD (see DECISIONS.md, F3).
+provider-aws-lc = ["dep:aws-lc-rs"]
+
+[dependencies]
+openvault-memlock = { path = "../memlock" }
+aws-lc-rs = { version = "1.19.0", optional = true }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+x-wing = { version = "0.1.1", features = ["zeroize"] }
+vsss-rs = { version = "6.0.1", default-features = false, features = ["std", "zeroize"] }
+getrandom = { version = "0.4.4", default-features = false }
+rand_core = { version = "0.10", default-features = false }
+subtle = { version = "2.6.1", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+serde_json = "1"
+proptest = "1.12"
