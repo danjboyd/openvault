@@ -32,7 +32,7 @@ so and why.
 
 ## Pieces, in build order
 
-0. **Keeper-side tree verification (from the M1 security review).** Today
+0. **Done: keeper-side tree verification (from the M1 security review).** Today
    the keeper signs the tree size, Merkle root and counter that the store
    reports, so a compromised store process could get a reordered or
    truncated history signed. Before per-name policy exists, the keeper

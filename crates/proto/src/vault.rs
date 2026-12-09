@@ -608,11 +608,13 @@ impl Message for AdminDelete {
     }
 }
 
-/// `ADMIN_LIST`: names and versions under a prefix (empty for all).
+/// `ADMIN_LIST`: names and versions under a prefix (empty for all), in name
+/// order, one page at a time: `after` is the last name of the previous page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminList {
     pub request_id: RequestId,
     pub prefix: String,
+    pub after: Option<SecretName>,
 }
 
 impl Message for AdminList {
@@ -620,13 +622,26 @@ impl Message for AdminList {
 
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
-        put_string(out, &self.prefix)
+        put_string(out, &self.prefix)?;
+        put_bool(out, self.after.is_some());
+        if let Some(a) = &self.after {
+            a.write(out)?;
+        }
+        Ok(())
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        let request_id = read_rid(r)?;
+        let prefix = r.string()?;
+        let after = if r.bool()? {
+            Some(SecretName::read(r)?)
+        } else {
+            None
+        };
         Ok(Self {
-            request_id: read_rid(r)?,
-            prefix: r.string()?,
+            request_id,
+            prefix,
+            after,
         })
     }
 }
@@ -938,11 +953,13 @@ pub struct ListEntry {
     pub latest_version: u64,
 }
 
-/// `ADMIN_LIST_RESULT`: names and versions only, never values.
+/// `ADMIN_LIST_RESULT`: names and versions only, never values. `more` says
+/// another page follows (ask again with `after` = the last name here).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminListResult {
     pub request_id: RequestId,
     pub entries: Vec<ListEntry>,
+    pub more: bool,
 }
 
 impl Message for AdminListResult {
@@ -955,6 +972,7 @@ impl Message for AdminListResult {
             e.name.write(out)?;
             put_u64(out, e.latest_version);
         }
+        put_bool(out, self.more);
         Ok(())
     }
 
@@ -968,9 +986,11 @@ impl Message for AdminListResult {
                 latest_version: r.u64()?,
             });
         }
+        let more = r.bool()?;
         Ok(Self {
             request_id,
             entries,
+            more,
         })
     }
 }
@@ -1518,6 +1538,7 @@ mod tests {
             VaultMsg::AdminList(AdminList {
                 request_id: RID,
                 prefix: "db/".into(),
+                after: Some(name("db/a")),
             }),
             VaultMsg::AdminGet(AdminGet {
                 request_id: RID,
@@ -1580,6 +1601,7 @@ mod tests {
                     name: name("a"),
                     latest_version: 4,
                 }],
+                more: true,
             }),
             VaultMsg::AdminSecretValue(AdminSecretValue {
                 request_id: RID,

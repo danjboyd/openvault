@@ -168,5 +168,8 @@ behind its seam until the owner decides otherwise.
   7. Children exit when the parent dies (parent PID poll).
   8. An oversize reply (a very long list) becomes an UNAVAILABLE error
      instead of killing the keeper.
-  9. Deferred to M2 step 0: keeper-side Merkle/counter verification and
-     list pagination.
+  9. Done in M2 step 0: the keeper keeps its own ledger (`vaultd::ledger`):
+     it rebuilds and verifies the history at unseal, computes each new tree
+     and counter itself, checks every record the store returns against its
+     leaf hash, and halts if the store disagrees. `ADMIN_LIST` is paged
+     (400 names per page, `after` + `more`).

@@ -17,6 +17,10 @@ use proto::vault::{
     ListEntry, NodeRole, UnsealKind, VaultMsg,
 };
 
+/// Names per `ADMIN_LIST` page. The largest entry is 2 + 255 + 8 bytes, so a
+/// full page stays under the 128 KiB frame limit.
+pub const LIST_PAGE: usize = 400;
+
 /// Policy hash recorded on secrets until the policy engine exists (M2).
 pub const NO_POLICY: [u8; 32] = [0u8; 32];
 
@@ -101,18 +105,23 @@ impl<S: Storage> State<S> {
                 })
             }),
             VaultMsg::AdminList(m) => self.with_vault(m.request_id, |v| {
-                v.list(&m.prefix).map(|entries| {
-                    VaultMsg::AdminListResult(AdminListResult {
-                        request_id: m.request_id,
-                        entries: entries
-                            .into_iter()
-                            .map(|(name, latest_version)| ListEntry {
-                                name,
-                                latest_version,
-                            })
-                            .collect(),
+                // One extra entry tells us whether another page follows.
+                v.list_page(&m.prefix, m.after.as_ref(), LIST_PAGE.saturating_add(1))
+                    .map(|mut entries| {
+                        let more = entries.len() > LIST_PAGE;
+                        entries.truncate(LIST_PAGE);
+                        VaultMsg::AdminListResult(AdminListResult {
+                            request_id: m.request_id,
+                            entries: entries
+                                .into_iter()
+                                .map(|(name, latest_version)| ListEntry {
+                                    name,
+                                    latest_version,
+                                })
+                                .collect(),
+                            more,
+                        })
                     })
-                })
             }),
             other => match request_id_of(&other) {
                 // Recognised admin operations from later milestones.

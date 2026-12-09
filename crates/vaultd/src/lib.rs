@@ -10,6 +10,7 @@ pub mod admin;
 mod crashtest;
 pub mod ipc;
 pub mod keeper;
+pub mod ledger;
 pub mod pki;
 pub mod policy;
 #[cfg(unix)]

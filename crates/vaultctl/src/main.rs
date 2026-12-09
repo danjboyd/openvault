@@ -181,15 +181,40 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             request_id: rid(),
             name: name(n)?,
         }),
-        [cmd, rest @ ..] if cmd == "list" && rest.len() <= 1 => VaultMsg::AdminList(AdminList {
-            request_id: rid(),
-            prefix: rest.first().cloned().unwrap_or_default(),
-        }),
+        [cmd, rest @ ..] if cmd == "list" && rest.len() <= 1 => {
+            let prefix = rest.first().cloned().unwrap_or_default();
+            return list_all(&c, &prefix).map(Some);
+        }
         _ => return Ok(None),
     };
     let mut client = connect(&c)?;
     let reply = client.call(&req).map_err(|e| e.to_string())?;
     show(reply).map(Some)
+}
+
+/// Print every name under `prefix`, page by page.
+fn list_all(c: &Conn, prefix: &str) -> Result<(), String> {
+    let mut client = connect(c)?;
+    let mut after = None;
+    loop {
+        let req = VaultMsg::AdminList(AdminList {
+            request_id: rid(),
+            prefix: prefix.to_owned(),
+            after: after.take(),
+        });
+        match client.call(&req).map_err(|e| e.to_string())? {
+            VaultMsg::AdminListResult(l) => {
+                for e in &l.entries {
+                    println!("{}\t{}", e.name.as_str(), e.latest_version);
+                }
+                match l.entries.last() {
+                    Some(last) if l.more => after = Some(last.name.clone()),
+                    _ => return Ok(()),
+                }
+            }
+            other => return show(other),
+        }
+    }
 }
 
 fn main() -> ExitCode {

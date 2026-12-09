@@ -348,6 +348,19 @@ impl Store {
         log::read_at(&self.dir.join(log::LOG_FILE), offset)
     }
 
+    /// Committed record `index`, from memory (the keeper rebuilds its own
+    /// view of the history from these at unseal).
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] for an index at or past the committed size.
+    pub fn record(&self, index: u64) -> Result<Record, StoreError> {
+        let i = to_usize(index)?;
+        if i >= self.committed {
+            return Err(StoreError::NotFound);
+        }
+        self.records.get(i).cloned().ok_or(StoreError::Corrupt)
+    }
+
     /// Write-path step 6: persist a new signed root that covers every record
     /// appended so far.
     ///

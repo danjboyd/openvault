@@ -128,6 +128,11 @@ pub trait Storage {
     /// # Errors
     /// Store errors.
     fn read_file(&mut self, which: KeyFile) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Committed record by global index.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] past the committed size; store errors.
+    fn record(&mut self, index: u64) -> Result<Record, StoreError>;
 }
 
 impl Storage for Store {
@@ -177,5 +182,9 @@ impl Storage for Store {
 
     fn read_file(&mut self, which: KeyFile) -> Result<Option<Vec<u8>>, StoreError> {
         fsutil::read_opt(&self.dir().join(which.file_name()))
+    }
+
+    fn record(&mut self, index: u64) -> Result<Record, StoreError> {
+        Store::record(self, index)
     }
 }

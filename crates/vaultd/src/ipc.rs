@@ -135,6 +135,7 @@ const S_NEXT_VERSION: u8 = 8;
 const S_LIST: u8 = 9;
 const S_COMPACT: u8 = 10;
 const S_READ_FILE: u8 = 11;
+const S_RECORD: u8 = 12;
 const R_OK: u8 = 0x80;
 const R_ERR: u8 = 0x81;
 
@@ -192,10 +193,15 @@ fn store_op<S: Storage>(
             r.finish()?;
             store.append(&rec).map(|i| put_u64(&mut out, i))
         }
-        S_READ_BACK => {
+        S_READ_BACK | S_RECORD => {
             let i = r.u64()?;
             r.finish()?;
-            store.read_back(i).and_then(|rec| {
+            let rec = if op == S_RECORD {
+                store.record(i)
+            } else {
+                store.read_back(i)
+            };
+            rec.and_then(|rec| {
                 put_blob(&mut out, &rec.encode(), MAX_FRAME).map_err(|_| StoreError::Invalid)
             })
         }
@@ -337,6 +343,14 @@ impl<T: Read + Write> Storage for StoreClient<T> {
 
     fn read_back(&mut self, index: u64) -> Result<Record, StoreError> {
         let out = self.call(S_READ_BACK, &index.to_be_bytes())?;
+        let mut r = Reader::new(&out);
+        let rec = r.blob(MAX_FRAME).map_err(|_| StoreError::Corrupt)?;
+        r.finish().map_err(|_| StoreError::Corrupt)?;
+        Record::decode(rec)
+    }
+
+    fn record(&mut self, index: u64) -> Result<Record, StoreError> {
+        let out = self.call(S_RECORD, &index.to_be_bytes())?;
         let mut r = Reader::new(&out);
         let rec = r.blob(MAX_FRAME).map_err(|_| StoreError::Corrupt)?;
         r.finish().map_err(|_| StoreError::Corrupt)?;

@@ -10,10 +10,11 @@
 //! the uncommitted record (docs/m1-plan.md "Recovery").
 
 use crate::keeper::{self, CeremonyOutput, KeeperError, Sealed, Unsealed};
+use crate::ledger::Ledger;
 use crate::pki::{Ca, PkiError};
 use crate::root::{RootBody, SignedRoot};
 use crate::storage::{KeyFile, Storage};
-use crate::store::record::{Kind, RECORD_FORMAT, Record};
+use crate::store::record::{RECORD_FORMAT, Record};
 use crate::store::{Store, StoreError, fsutil};
 use core::fmt;
 use crypto::hash::Hash;
@@ -147,7 +148,8 @@ pub fn initialise(
     fsutil::replace(dir, TLS_KEY, &tls.key_pkcs8)?;
     let mut store = Store::open(dir, keeper.root_public())?;
     store.commit_root(&genesis_root)?;
-    Ok((shares, Vault::new(store, keeper)))
+    let ledger = Ledger::rebuild(&mut store, keeper.root_public())?;
+    Ok((shares, Vault::new(store, keeper, ledger)))
 }
 
 /// A sealed vault: its store verified against the root key, awaiting shares.
@@ -244,9 +246,16 @@ impl<S: Storage> SealedVault<S> {
         };
         match self.shares.unseal(&mk, &keys) {
             Ok(keeper) if keeper.root_public() == &self.root_pk => {
-                let mut v = Vault::new(self.storage, keeper);
-                v.admin_get = self.admin_get;
-                Ok(v)
+                // Rebuild and verify the history with the keeper's own key
+                // before serving anything (see `ledger`).
+                match Ledger::rebuild(&mut self.storage, &self.root_pk) {
+                    Ok(ledger) => {
+                        let mut v = Vault::new(self.storage, keeper, ledger);
+                        v.admin_get = self.admin_get;
+                        Ok(v)
+                    }
+                    Err(e) => Err(Box::new((self, e.into()))),
+                }
             }
             Ok(_) => Err(Box::new((
                 self,
@@ -273,15 +282,17 @@ pub struct Secret {
 pub struct Vault<S: Storage = Store> {
     store: S,
     keeper: Unsealed,
+    ledger: Ledger,
     halted: bool,
     admin_get: bool,
 }
 
 impl<S: Storage> Vault<S> {
-    fn new(store: S, keeper: Unsealed) -> Self {
+    fn new(store: S, keeper: Unsealed, ledger: Ledger) -> Self {
         Self {
             store,
             keeper,
+            ledger,
             halted: false,
             admin_get: false,
         }
@@ -340,6 +351,10 @@ impl<S: Storage> Vault<S> {
 
     /// Write path steps 3–6 for an already-built record. Fails closed.
     fn commit(&mut self, rec: &Record, original: Option<&[u8]>, now: u64) -> Result<u64> {
+        // The keeper's own view decides the version rules and the new tree;
+        // the store is only cross-checked against it.
+        let next = self.ledger.next(rec)?;
+        let counter = self.ledger.next_counter()?;
         let index = match self.store.append(rec) {
             Ok(i) => i,
             // Refused before anything was written: not fatal.
@@ -354,6 +369,10 @@ impl<S: Storage> Vault<S> {
         };
         crate::failpoint("write.after_append");
         let after_append = (|| -> Result<()> {
+            let corrupt = || ServiceError::Store(StoreError::Corrupt);
+            if index.checked_add(1) != Some(next.tree_size()) {
+                return Err(corrupt());
+            }
             // Step 4: read back through a fresh handle and verify.
             let back = self.store.read_back(index)?;
             if back.encode() != rec.encode() {
@@ -365,12 +384,19 @@ impl<S: Storage> Vault<S> {
                 self.keeper.verify_readback(&back.aad(), &sealed, pt)?;
             }
             crate::failpoint("write.after_readback");
-            // Step 6: sign and commit the new root.
+            // The store must agree with the keeper's tree and counter.
             let t = self.store.tree_state()?;
+            if t.tree_size != next.tree_size()
+                || !crypto::ct_eq(&t.merkle_root, &next.merkle_root())
+                || t.next_counter != counter
+            {
+                return Err(corrupt());
+            }
+            // Step 6: sign and commit the new root.
             let root = self.keeper.sign_root(RootBody {
-                tree_size: t.tree_size,
-                merkle_root: t.merkle_root,
-                counter: t.next_counter,
+                tree_size: next.tree_size(),
+                merkle_root: next.merkle_root(),
+                counter,
                 timestamp: now,
             })?;
             crate::failpoint("write.after_sign");
@@ -382,6 +408,7 @@ impl<S: Storage> Vault<S> {
             self.halted = true;
             return Err(e);
         }
+        self.ledger.apply(next, counter);
         Ok(rec.version())
     }
 
@@ -397,7 +424,7 @@ impl<S: Storage> Vault<S> {
         now: u64,
     ) -> Result<u64> {
         self.live()?;
-        let version = self.store.next_version(name)?;
+        let version = self.ledger.next_version(name);
         let aad = RecordAad {
             format_version: RECORD_FORMAT,
             name: name.as_str(),
@@ -423,11 +450,13 @@ impl<S: Storage> Vault<S> {
     /// [`ServiceError::NotFound`] if absent or already deleted.
     pub fn delete(&mut self, name: &SecretName, now: u64) -> Result<u64> {
         self.live()?;
-        let latest = self.store.latest(name)?.ok_or(ServiceError::NotFound)?;
-        if latest.kind() == Kind::Tombstone {
-            return Err(ServiceError::NotFound);
-        }
-        let next = self.store.next_version(name)?;
+        let v = self.ledger.latest(name).ok_or(ServiceError::NotFound)?;
+        let latest = self
+            .store
+            .get(name, v)?
+            .ok_or(ServiceError::Store(StoreError::Corrupt))?;
+        self.ledger.verify(name, v, &latest)?;
+        let next = self.ledger.next_version(name);
         let rec = Record::tombstone(name, next, *latest.policy_hash(), now);
         self.commit(&rec, None, now)
     }
@@ -438,16 +467,19 @@ impl<S: Storage> Vault<S> {
     /// [`ServiceError::NotFound`]; decryption failure is an integrity error.
     pub fn get(&mut self, name: &SecretName, version: Option<u64>) -> Result<Secret> {
         self.live()?;
-        let rec = match version {
-            Some(v) => self.store.get(name, v)?,
-            None => self.store.latest(name)?,
+        let v = match version {
+            Some(v) => v,
+            None => self.ledger.latest(name).ok_or(ServiceError::NotFound)?,
+        };
+        if !self.ledger.has(name, v) {
+            return Err(ServiceError::NotFound);
         }
-        .ok_or(ServiceError::NotFound)?;
-        // The store is a separate process: don't trust it to have returned
-        // the record that was asked for (the AAD would still open).
-        if rec.name() != name || version.is_some_and(|v| v != rec.version()) {
-            return Err(ServiceError::Store(StoreError::Corrupt));
-        }
+        // A tombstone version reads as not found.
+        let rec = self.store.get(name, v)?.ok_or(ServiceError::NotFound)?;
+        // The store is a separate process: the record must be exactly the
+        // one the keeper committed (the AAD alone would not catch an older
+        // version or another name's record).
+        self.ledger.verify(name, v, &rec)?;
         let sealed = rec.sealed().ok_or(ServiceError::NotFound)?;
         let value = self.keeper.open_record(&rec.aad(), &sealed)?;
         Ok(Secret {
@@ -474,7 +506,21 @@ impl<S: Storage> Vault<S> {
     /// [`ServiceError::Halted`].
     pub fn list(&mut self, prefix: &str) -> Result<Vec<(SecretName, u64)>> {
         self.live()?;
-        Ok(self.store.list(prefix)?)
+        Ok(self.ledger.list(prefix, None, usize::MAX))
+    }
+
+    /// One page of [`Vault::list`]: names after `after`, at most `limit`.
+    ///
+    /// # Errors
+    /// [`ServiceError::Halted`].
+    pub fn list_page(
+        &mut self,
+        prefix: &str,
+        after: Option<&SecretName>,
+        limit: usize,
+    ) -> Result<Vec<(SecretName, u64)>> {
+        self.live()?;
+        Ok(self.ledger.list(prefix, after, limit))
     }
 }
 
