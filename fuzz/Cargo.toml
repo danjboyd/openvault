@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 openvault-proto = { path = "../crates/proto" }
+openvault-vaultd = { path = "../crates/vaultd" }
 
 [[bin]]
 name = "frame"
@@ -39,6 +40,20 @@ bench = false
 [[bin]]
 name = "secret_name"
 path = "fuzz_targets/secret_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_record"
+path = "fuzz_targets/store_record.rs"
 test = false
 doc = false
 bench = false

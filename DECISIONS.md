@@ -140,3 +140,12 @@ behind its seam until the owner decides otherwise.
      signing seeds, and the header (kind, MK KCV) is bound as AAD. Unseal
      checks that the blob's root-signing key matches `root.pub`, which the
      store uses to verify itself before unseal.
+- **N9. Policy file details the spec leaves open** (`vaultd::policy`, M2):
+  1. An `allow` line without `tier` requires T1, the strictest.
+  2. `lease` may only shorten the defaults (soft 1 h, hard 24 h), and soft
+     may not exceed hard.
+  3. `app` matches the reported executable path exactly; secret names match
+     exactly (no wildcards).
+  4. Groups may be defined after use but must be defined; duplicates of a
+     group or secret are errors.
+  5. Strings have no escapes; control characters in strings are rejected.

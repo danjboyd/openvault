@@ -11,6 +11,7 @@ mod crashtest;
 pub mod ipc;
 pub mod keeper;
 pub mod pki;
+pub mod policy;
 #[cfg(unix)]
 pub mod privsep;
 pub mod root;
