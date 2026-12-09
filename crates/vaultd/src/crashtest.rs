@@ -103,7 +103,7 @@ fn crash_at_every_write_step() {
         let next = v.put(&name(), b"after", [0; 32], 4).unwrap();
         assert_eq!(next, want_ver + 1, "{point}");
         drop(v);
-        let v = unseal(&dir);
+        let mut v = unseal(&dir);
         assert_eq!(
             v.get(&name(), None).unwrap().value.as_slice(),
             b"after",

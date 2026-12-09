@@ -124,9 +124,9 @@ impl State {
         }
     }
 
-    fn status(&self, request_id: [u8; 16]) -> VaultMsg {
+    fn status(&mut self, request_id: [u8; 16]) -> VaultMsg {
         let (sealed, counter) = match self {
-            Self::Unsealed(v) => (false, v.root().map_or(0, |r| r.body.counter)),
+            Self::Unsealed(v) => (false, v.root().ok().flatten().map_or(0, |r| r.body.counter)),
             _ => (true, 0),
         };
         VaultMsg::AdminStatusInfo(AdminStatusInfo {

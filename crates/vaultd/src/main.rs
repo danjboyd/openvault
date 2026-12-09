@@ -115,7 +115,8 @@ fn init(o: &Opts) -> Result<(), String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let t = now();
-    let (shares, vault) = service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string())?;
+    let (shares, mut vault) =
+        service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string())?;
     if let Some(out) = &o.out {
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;

@@ -1,0 +1,181 @@
+//! The keeper's view of the store (docs/m1-plan.md step 5).
+//!
+//! The keeper runs the write path but never touches the filesystem, so it
+//! reaches the store through this trait: in-process ([`Store`]) for tests and
+//! the single-process mode, or over a socketpair to the store process
+//! (`ipc::StoreClient`). Every call can fail because the IPC form can.
+
+use crate::root::SignedRoot;
+use crate::store::record::Record;
+use crate::store::{Store, StoreError, fsutil};
+use crypto::hash::Hash;
+use proto::SecretName;
+
+/// Files outside the log that the keeper needs; the store reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFile {
+    /// MK sealed under RK.
+    MkBlob,
+    /// Signing seeds and CA key sealed under RK.
+    KeysBlob,
+    /// Root-signing public key.
+    RootPub,
+    /// Internal CA certificate.
+    CaCert,
+}
+
+impl KeyFile {
+    /// The file name in the data directory.
+    #[must_use]
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::MkBlob => crate::service::MK_BLOB,
+            Self::KeysBlob => crate::service::KEYS_BLOB,
+            Self::RootPub => crate::service::ROOT_PUB,
+            Self::CaCert => crate::service::CA_CERT,
+        }
+    }
+
+    /// Wire code.
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::MkBlob => 1,
+            Self::KeysBlob => 2,
+            Self::RootPub => 3,
+            Self::CaCert => 4,
+        }
+    }
+
+    /// From a wire code.
+    #[must_use]
+    pub fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            1 => Self::MkBlob,
+            2 => Self::KeysBlob,
+            3 => Self::RootPub,
+            4 => Self::CaCert,
+            _ => return None,
+        })
+    }
+}
+
+/// What the next signed root must cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeState {
+    /// Records in the tree, pending one included.
+    pub tree_size: u64,
+    /// Merkle root over them.
+    pub merkle_root: Hash,
+    /// Counter the next root must carry.
+    pub next_counter: u64,
+}
+
+/// Store operations the keeper uses.
+pub trait Storage {
+    /// Write-path step 3.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn append(&mut self, rec: &Record) -> Result<u64, StoreError>;
+    /// Write-path step 4.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn read_back(&mut self, index: u64) -> Result<Record, StoreError>;
+    /// Inputs for the next root.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn tree_state(&mut self) -> Result<TreeState, StoreError>;
+    /// Write-path step 6.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn commit_root(&mut self, root: &SignedRoot) -> Result<(), StoreError>;
+    /// The current signed root.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn root(&mut self) -> Result<Option<SignedRoot>, StoreError>;
+    /// Latest committed live value of `name`.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn latest(&mut self, name: &SecretName) -> Result<Option<Record>, StoreError>;
+    /// A committed value by version.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn get(&mut self, name: &SecretName, version: u64) -> Result<Option<Record>, StoreError>;
+    /// Version the next record for `name` must carry.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn next_version(&mut self, name: &SecretName) -> Result<u64, StoreError>;
+    /// Live names under `prefix`.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn list(&mut self, prefix: &str) -> Result<Vec<(SecretName, u64)>, StoreError>;
+    /// Compact log into snapshot.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn compact(&mut self) -> Result<(), StoreError>;
+    /// Read one of the key files, if present.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn read_file(&mut self, which: KeyFile) -> Result<Option<Vec<u8>>, StoreError>;
+}
+
+impl Storage for Store {
+    fn append(&mut self, rec: &Record) -> Result<u64, StoreError> {
+        Store::append(self, rec)
+    }
+
+    fn read_back(&mut self, index: u64) -> Result<Record, StoreError> {
+        Store::read_back(self, index)
+    }
+
+    fn tree_state(&mut self) -> Result<TreeState, StoreError> {
+        Ok(TreeState {
+            tree_size: self.tree_size(),
+            merkle_root: self.merkle_root(),
+            next_counter: self.next_counter(),
+        })
+    }
+
+    fn commit_root(&mut self, root: &SignedRoot) -> Result<(), StoreError> {
+        Store::commit_root(self, root)
+    }
+
+    fn root(&mut self) -> Result<Option<SignedRoot>, StoreError> {
+        Ok(Store::root(self).cloned())
+    }
+
+    fn latest(&mut self, name: &SecretName) -> Result<Option<Record>, StoreError> {
+        Ok(Store::latest(self, name).cloned())
+    }
+
+    fn get(&mut self, name: &SecretName, version: u64) -> Result<Option<Record>, StoreError> {
+        Ok(Store::get(self, name, version).cloned())
+    }
+
+    fn next_version(&mut self, name: &SecretName) -> Result<u64, StoreError> {
+        Ok(Store::next_version(self, name))
+    }
+
+    fn list(&mut self, prefix: &str) -> Result<Vec<(SecretName, u64)>, StoreError> {
+        Ok(Store::list(self, prefix))
+    }
+
+    fn compact(&mut self) -> Result<(), StoreError> {
+        Store::compact(self)
+    }
+
+    fn read_file(&mut self, which: KeyFile) -> Result<Option<Vec<u8>>, StoreError> {
+        fsutil::read_opt(&self.dir().join(which.file_name()))
+    }
+}

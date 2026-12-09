@@ -255,6 +255,12 @@ impl Store {
         self.frontier.root()
     }
 
+    /// The data directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// The current signed root, if any.
     #[must_use]
     pub fn root(&self) -> Option<&SignedRoot> {
