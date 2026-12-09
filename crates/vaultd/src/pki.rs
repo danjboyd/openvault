@@ -17,13 +17,15 @@ use core::fmt;
 use crypto::rng;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SerialNumber,
-    SubjectPublicKeyInfo,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType, SerialNumber,
+    SignatureAlgorithm,
 };
 use std::time::{Duration, SystemTime};
 
-/// CN prefix that marks an admin client certificate.
+/// CN prefix on admin client certificates (for humans reading them).
 pub const ADMIN_CN_PREFIX: &str = "admin:";
+/// URI SAN prefix carrying the admin identity the server trusts.
+pub const ADMIN_URI_PREFIX: &str = "urn:openvault:admin:";
 const CA_CN: &str = "OpenVault internal CA";
 const CA_YEARS: u64 = 20;
 const SERVER_DAYS: u64 = 397;
@@ -88,6 +90,54 @@ fn new_key() -> Result<KeyPair, PkiError> {
     KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|_| PkiError::Key)
 }
 
+/// DER prefix of a P-256 `SubjectPublicKeyInfo` (id-ecPublicKey, prime256v1,
+/// BIT STRING of 66 bytes), followed by the 65-byte uncompressed point.
+const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+const P256_POINT_LEN: usize = 65;
+
+/// An admin's P-256 public key, as supplied (from a YubiKey PIV slot later).
+struct P256Spki<'a> {
+    point: &'a [u8],
+}
+
+impl<'a> P256Spki<'a> {
+    fn parse(der: &'a [u8]) -> Result<Self, PkiError> {
+        let point = der
+            .strip_prefix(&P256_SPKI_PREFIX[..])
+            .ok_or(PkiError::Invalid)?;
+        if point.len() != P256_POINT_LEN || point.first() != Some(&0x04) {
+            return Err(PkiError::Invalid);
+        }
+        Ok(Self { point })
+    }
+}
+
+impl PublicKeyData for P256Spki<'_> {
+    fn der_bytes(&self) -> &[u8] {
+        self.point
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        &PKCS_ECDSA_P256_SHA256
+    }
+}
+
+/// The CA's name and constraints. Issued certificates take their issuer
+/// name and authority key identifier from these plus the CA key, so the
+/// issuer can be rebuilt from the key alone.
+fn ca_params() -> CertificateParams {
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, CA_CN);
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params
+}
+
 /// The internal CA: its key and certificate.
 pub struct Ca {
     key: KeyPair,
@@ -107,12 +157,7 @@ impl Ca {
     /// [`PkiError::Key`] or [`PkiError::Cert`].
     pub fn generate(now: u64) -> Result<Self, PkiError> {
         let key = new_key()?;
-        let mut params = CertificateParams::default();
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, CA_CN);
-        params.distinguished_name = dn;
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let mut params = ca_params();
         params.serial_number = Some(serial());
         validity(
             &mut params,
@@ -131,14 +176,12 @@ impl Ca {
     /// # Errors
     /// [`PkiError::Key`] if the key does not parse or does not match.
     pub fn from_parts(key_pkcs8: &[u8], cert_der: &[u8]) -> Result<Self, PkiError> {
-        use rcgen::PublicKeyData;
         let key = KeyPair::try_from(key_pkcs8).map_err(|_| PkiError::Key)?;
         // Confirm the key belongs to the certificate before trusting either.
-        let (rest, cert) =
-            x509_parser::parse_x509_certificate(cert_der).map_err(|_| PkiError::Key)?;
-        if !rest.is_empty()
-            || cert.tbs_certificate.subject_pki.raw != key.subject_public_key_info().as_slice()
-        {
+        let der = rustls_pki_types::CertificateDer::from(cert_der);
+        let cert = webpki::EndEntityCert::try_from(&der).map_err(|_| PkiError::Key)?;
+        let spki = cert.subject_public_key_info();
+        if spki.as_ref() != key.subject_public_key_info().as_slice() {
             return Err(PkiError::Key);
         }
         Ok(Self {
@@ -159,9 +202,8 @@ impl Ca {
         &self.cert_der
     }
 
-    fn issuer(&self) -> Result<Issuer<'_, &KeyPair>, PkiError> {
-        let der = rustls_pki_types::CertificateDer::from(self.cert_der.as_slice());
-        Issuer::from_ca_cert_der(&der, &self.key).map_err(|_| PkiError::Cert)
+    fn issuer(&self) -> Issuer<'static, &KeyPair> {
+        Issuer::new(ca_params(), &self.key)
     }
 
     /// Generate the TLS server key and issue its certificate.
@@ -196,7 +238,7 @@ impl Ca {
         params.serial_number = Some(serial());
         validity(&mut params, now, SERVER_DAYS.saturating_mul(DAY));
         let cert = params
-            .signed_by(&key, &self.issuer()?)
+            .signed_by(&key, &self.issuer())
             .map_err(|_| PkiError::Cert)?;
         Ok(KeyAndCert {
             key_pkcs8: zeroize::Zeroizing::new(key.serialize_der()),
@@ -217,17 +259,22 @@ impl Ca {
         if !ok_name {
             return Err(PkiError::Invalid);
         }
-        let spki = SubjectPublicKeyInfo::from_der(spki_der).map_err(|_| PkiError::Invalid)?;
+        let spki = P256Spki::parse(spki_der)?;
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, format!("{ADMIN_CN_PREFIX}{name}"));
         params.distinguished_name = dn;
+        params.subject_alt_names = vec![SanType::URI(
+            format!("{ADMIN_URI_PREFIX}{name}")
+                .try_into()
+                .map_err(|_| PkiError::Invalid)?,
+        )];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.serial_number = Some(serial());
         validity(&mut params, now, ADMIN_DAYS.saturating_mul(DAY));
         let cert = params
-            .signed_by(&spki, &self.issuer()?)
+            .signed_by(&spki, &self.issuer())
             .map_err(|_| PkiError::Cert)?;
         Ok(cert.der().to_vec())
     }
@@ -239,7 +286,6 @@ impl Ca {
 /// # Errors
 /// [`PkiError::Key`].
 pub fn generate_admin_key() -> Result<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>), PkiError> {
-    use rcgen::PublicKeyData;
     let key = new_key()?;
     Ok((
         zeroize::Zeroizing::new(key.serialize_der()),

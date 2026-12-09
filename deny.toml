@@ -39,7 +39,12 @@ deny = [
     { name = "lalrpop" },
     { name = "pest" },
 ]
-skip = []
+skip = [
+    # aws-lc-rs pins untrusted 0.7; rustls-webpki needs 0.9. Both are tiny,
+    # dependency-free and maintained by the same author. Unavoidable with
+    # rustls on aws-lc-rs.
+    { crate = "untrusted@0.7.1", reason = "aws-lc-rs pins 0.7; rustls-webpki uses 0.9" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -804,7 +804,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
- "x509-parser",
+ "rustls-webpki",
  "zeroize",
 ]
 
