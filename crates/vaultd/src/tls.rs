@@ -377,4 +377,53 @@ mod tests {
         server.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn classical_and_tls12_clients_are_refused() {
+        use rustls::crypto::aws_lc_rs as prov;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ca = Ca::generate(now).unwrap();
+        let srv = ca.issue_server(&["vault.test".into()], now).unwrap();
+        let (akey, spki) = generate_admin_key().unwrap();
+        let acert = ca.issue_admin("alice", &spki, now).unwrap();
+        let scfg = server_config(ca.cert_der(), &srv.cert_der, &srv.key_pkcs8).unwrap();
+
+        let classical = Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: vec![prov::kx_group::X25519, prov::kx_group::SECP256R1],
+            ..prov::default_provider()
+        });
+        let roots = super::roots(ca.cert_der()).unwrap();
+        let client_with = |versions: &[&'static rustls::SupportedProtocolVersion]| {
+            Arc::new(
+                ClientConfig::builder_with_provider(classical.clone())
+                    .with_protocol_versions(versions)
+                    .unwrap()
+                    .with_root_certificates(roots.clone())
+                    .with_client_auth_cert(vec![CertificateDer::from(acert.clone())], key(&akey))
+                    .unwrap(),
+            )
+        };
+        for cfg in [
+            client_with(&[&rustls::version::TLS13]),
+            client_with(&[&rustls::version::TLS12]),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let scfg = scfg.clone();
+            let server = std::thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                let state = Mutex::new(State::Poisoned);
+                serve::<State>(tcp, scfg, &state, || 0).is_err()
+            });
+            let res = Client::connect(TcpStream::connect(addr).unwrap(), cfg, "vault.test");
+            assert!(res.is_err(), "non-hybrid client was accepted");
+            assert!(
+                server.join().unwrap(),
+                "server accepted a non-hybrid handshake"
+            );
+        }
+    }
 }

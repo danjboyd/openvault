@@ -31,3 +31,5 @@ rustls-pki-types = { version = "1.12", features = ["std"] }
 
 [dev-dependencies]
 proptest = "1.12"
+# Test-only: lets the refusal test offer TLS 1.2. The server never enables it.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
