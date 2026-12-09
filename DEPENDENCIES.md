@@ -20,7 +20,7 @@ bans: see `deny.toml`) and `cargo vet` (see `supply-chain/`).
 | `rustls-webpki` | 0.103.17 | vaultd | Already under rustls. Used directly to read a certificate's SPKI (CA reload check) and the admin URI SAN. | `x509-parser`: tried, dropped; it pulled in ~10 crates incl. a second `syn`. |
 | `rustls-pki-types` | 1.16 | vaultd | Certificate and key wrapper types shared by rustls and rcgen. | none |
 | `rcgen` | 0.14.12 | vaultd | Issues the internal CA, TLS server and admin certificates (P-256), signing through aws-lc-rs. Built with `default-features = false, features = ["aws_lc_rs", "crypto", "pem"]`; pulls `yasna`, `time`, `pem`. | Hand-written DER: rejected, that is our own X.509 encoder. |
-| `libc` | 0.2.191 | memlock (unix) | `mmap`, `mlock`, `madvise`, `MAP_CONCEAL`: the memory-locking module. | `memsec`, `region`: more surface than the five calls we need. |
+| `libc` | 0.2.191 | memlock, sandbox (unix) | `mmap`, `mlock`, `madvise`, `MAP_CONCEAL` for the memory-locking module; `setrlimit`, `prctl`, `mlockall`, `pledge`, `unveil` for the sandbox. | `memsec`, `region`: more surface than the five calls we need. |
 
 ## Dev, test and fuzz dependencies
 
