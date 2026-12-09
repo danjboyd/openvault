@@ -1,0 +1,28 @@
+[package]
+name = "openvault-vaultd"
+description = "The vault server: privilege-separated daemon, storage, keeper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vaultd"
+
+[[bin]]
+name = "vaultd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+openvault-crypto = { path = "../crypto" }
+openvault-memlock = { path = "../memlock" }
+openvault-proto = { path = "../proto" }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = "1.12"

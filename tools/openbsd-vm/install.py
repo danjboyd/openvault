@@ -118,7 +118,7 @@ def plan(version: str, password: str):
         ("location_done", r"Location of sets\? .*\[done\] $", "done"),
         ("location", r"Location of sets\? .*\] $", "http"),
         ("proxy", r"HTTP proxy URL\? .*\] $", "none"),
-        ("server", r"HTTP Server\? .*\] $", "cdn.openbsd.org"),
+        ("server", r"HTTP Server\? \(hostname.*\) (\[[^]]*\] )?$", "cdn.openbsd.org"),
         ("dir", r"Server directory\? .*\] $", f"pub/OpenBSD/{version}/amd64"),
         ("sets", r"Set name\(s\)\? .*\] $", sets),
         ("noverify", r"Continue without verification\? .*\] $", "no"),
