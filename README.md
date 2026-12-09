@@ -13,8 +13,9 @@ seams are tracked in [`DECISIONS.md`](DECISIONS.md).
 
 | Milestone | State |
 | --- | --- |
-| M0 workspace, proto, crypto | in progress: crates, KATs and fuzz targets done; 1-hour fuzz run and OpenBSD check underway |
-| M1–M9 | not started |
+| M0 workspace, proto, crypto | crates, KATs and fuzz targets done; the 1-hour fuzz run and the OpenBSD build check are pending |
+| M1 single-node vault | works on Linux: privilege-separated `vaultd`, quorum unseal, `vaultctl`, hybrid-PQ-only TLS, crash tests. The OpenBSD pledge/unveil check is pending. See [`docs/m1-quickstart.md`](docs/m1-quickstart.md) |
+| M2–M9 | not started |
 
 ## Layout
 
