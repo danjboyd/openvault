@@ -31,7 +31,7 @@
 //! The root file is not touched by compaction, so it always matches.
 
 mod codec;
-mod fsutil;
+pub(crate) mod fsutil;
 pub mod log;
 pub mod merkle;
 pub mod record;
@@ -359,6 +359,15 @@ impl Store {
         }
         self.committed = upto;
         Ok(())
+    }
+
+    /// The version the next record for `name` must carry (latest committed
+    /// version + 1, tombstones included; 1 for a new name).
+    #[must_use]
+    pub fn next_version(&self, name: &SecretName) -> u64 {
+        self.index
+            .get(name)
+            .map_or(1, |s| s.latest.saturating_add(1))
     }
 
     /// The latest committed value of `name`, unless deleted.

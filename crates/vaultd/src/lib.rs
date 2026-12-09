@@ -8,4 +8,5 @@
 pub mod keeper;
 pub mod pki;
 pub mod root;
+pub mod service;
 pub mod store;

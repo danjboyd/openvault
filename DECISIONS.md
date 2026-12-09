@@ -107,3 +107,20 @@ behind its seam until the owner decides otherwise.
      9 attestation failed.
   8. Strings use a u16 length (65535-byte cap, including Windows exe paths).
   9. No frame flag bits are defined yet; non-zero flags are rejected.
+- **N8. Store integrity and write rules** (`crates/vaultd/src/store`, M1):
+  1. `record_mac` is an unkeyed SHA-512/256 over a domain label and the
+     record's bytes. It catches corruption, not forgery. Forgery is caught by
+     the signed root (Merkle root over every record) and by the AEAD on the
+     DEK and the secret.
+  2. A record's version must be the latest committed version + 1, and
+     tombstones count, so a put after a delete continues the sequence.
+  3. Only one write may be pending. Any failure after the append halts the
+     vault, with no repair in memory. On restart, recovery drops records
+     beyond the signed `tree_size`.
+  4. Records with no root at all are `Corrupt`, not discarded, so deleting
+     the root file cannot silently wipe the log. For that reason the key
+     ceremony commits a genesis root (counter 1, empty tree) before any write.
+  5. Key blobs `mk.blob` and `keys.blob` (`OVKB` v1): RK seals the MK and the
+     signing seeds, and the header (kind, MK KCV) is bound as AAD. Unseal
+     checks that the blob's root-signing key matches `root.pub`, which the
+     store uses to verify itself before unseal.

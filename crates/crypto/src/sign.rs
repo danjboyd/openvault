@@ -78,6 +78,35 @@ pub struct DualPublicKey {
     pub mldsa65: Vec<u8>,
 }
 
+/// Encoded length of a [`DualPublicKey`].
+pub const DUAL_PUBLIC_LEN: usize = ED25519_PUBLIC_LEN + MLDSA65_PUBLIC_LEN;
+
+impl DualPublicKey {
+    /// `ed25519 (32) || mldsa65 (1952)`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(DUAL_PUBLIC_LEN);
+        out.extend_from_slice(&self.ed25519);
+        out.extend_from_slice(&self.mldsa65);
+        out
+    }
+
+    /// Parse the fixed-length encoding.
+    ///
+    /// # Errors
+    /// [`Error::InvalidKey`] on any other length.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != DUAL_PUBLIC_LEN {
+            return Err(Error::InvalidKey);
+        }
+        let (ed, ml) = bytes.split_at(ED25519_PUBLIC_LEN);
+        Ok(Self {
+            ed25519: ed.try_into().map_err(|_| Error::InvalidKey)?,
+            mldsa65: ml.to_vec(),
+        })
+    }
+}
+
 impl fmt::Debug for DualPublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let fp = crate::hash::sha512_256(&[&self.ed25519, &self.mldsa65]);
@@ -238,6 +267,15 @@ pub fn mldsa65_public_from_seed(seed: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_key_encoding_round_trips() {
+        let k = DualSigningKey::generate().unwrap();
+        let enc = k.public().encode();
+        assert_eq!(enc.len(), DUAL_PUBLIC_LEN);
+        assert_eq!(&DualPublicKey::decode(&enc).unwrap(), k.public());
+        assert!(DualPublicKey::decode(&enc[1..]).is_err());
+    }
 
     #[test]
     fn sign_verify_round_trip() {

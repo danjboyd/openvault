@@ -1,0 +1,410 @@
+//! The vault service core: the write path (spec § Integrity "Write path")
+//! and reads, joining the store and the keeper.
+//!
+//! Process separation comes later in M1; then `Store` lives in the storage
+//! process and `Unsealed` in the keeper, and the calls below become imsg
+//! round trips. The order of steps does not change.
+//!
+//! Any failure after a record is appended is fatal: the vault refuses all
+//! further work, and the operator restarts it. On restart the store drops
+//! the uncommitted record (docs/m1-plan.md "Recovery").
+
+use crate::keeper::{self, CeremonyOutput, KeeperError, Sealed, Unsealed};
+use crate::root::{RootBody, SignedRoot};
+use crate::store::record::{Kind, RECORD_FORMAT, Record};
+use crate::store::{Store, StoreError, fsutil};
+use core::fmt;
+use crypto::hash::Hash;
+use crypto::record::RecordAad;
+use crypto::sign::DualPublicKey;
+use memlock::LockedBuf;
+use proto::name::SecretName;
+use std::path::{Path, PathBuf};
+
+/// File holding MK sealed under RK.
+pub const MK_BLOB: &str = "mk.blob";
+/// File holding the signing seeds sealed under RK.
+pub const KEYS_BLOB: &str = "keys.blob";
+/// File holding the root-signing public key (needed to verify the store
+/// before unseal).
+pub const ROOT_PUB: &str = "root.pub";
+
+/// Service failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceError {
+    /// Storage error.
+    Store(StoreError),
+    /// Keeper error.
+    Keeper(KeeperError),
+    /// No such secret (or it was deleted).
+    NotFound,
+    /// The vault already holds a key ceremony's output.
+    AlreadyInitialised,
+    /// The vault has no key ceremony output yet.
+    NotInitialised,
+    /// An earlier write failed after its record was appended. Restart.
+    Halted,
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(e) => write!(f, "store: {e:?}"),
+            Self::Keeper(e) => write!(f, "keeper: {e}"),
+            Self::NotFound => f.write_str("not found"),
+            Self::AlreadyInitialised => f.write_str("vault already initialised"),
+            Self::NotInitialised => f.write_str("vault not initialised"),
+            Self::Halted => f.write_str("vault halted after a failed write; restart it"),
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+impl From<StoreError> for ServiceError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<KeeperError> for ServiceError {
+    fn from(e: KeeperError) -> Self {
+        Self::Keeper(e)
+    }
+}
+
+type Result<T> = core::result::Result<T, ServiceError>;
+
+fn read_required(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    fsutil::read_opt(&dir.join(name))?.ok_or(ServiceError::NotInitialised)
+}
+
+/// First install: run the key ceremony and write blobs and the genesis root.
+/// Returns the shares (show each once to its holder) and the running vault.
+///
+/// # Errors
+/// [`ServiceError::AlreadyInitialised`] if blobs or a root exist.
+pub fn initialise(dir: &Path, k: u8, n: u8, now: u64) -> Result<(Vec<LockedBuf>, Vault)> {
+    std::fs::create_dir_all(dir).map_err(|e| ServiceError::Store(StoreError::from(e)))?;
+    for f in [MK_BLOB, KEYS_BLOB, ROOT_PUB, crate::store::ROOT_FILE] {
+        if dir.join(f).exists() {
+            return Err(ServiceError::AlreadyInitialised);
+        }
+    }
+    let (out, keeper) = keeper::ceremony(k, n, now)?;
+    let CeremonyOutput {
+        shares,
+        mk_blob,
+        keys_blob,
+        genesis_root,
+    } = out;
+    fsutil::replace(dir, MK_BLOB, &mk_blob)?;
+    fsutil::replace(dir, KEYS_BLOB, &keys_blob)?;
+    fsutil::replace(dir, ROOT_PUB, &keeper.root_public().encode())?;
+    let mut store = Store::open(dir, keeper.root_public())?;
+    store.commit_root(&genesis_root)?;
+    Ok((shares, Vault::new(dir, store, keeper)))
+}
+
+/// A sealed vault on disk: verified against its root key, awaiting shares.
+#[derive(Debug)]
+pub struct SealedVault {
+    dir: PathBuf,
+    root_pk: DualPublicKey,
+    store: Store,
+    shares: Sealed,
+}
+
+impl SealedVault {
+    /// Open and verify the store (crash recovery runs here, before unseal).
+    ///
+    /// # Errors
+    /// [`ServiceError::NotInitialised`], or `Corrupt` from the store.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let root_pk = DualPublicKey::decode(&read_required(dir, ROOT_PUB)?)
+            .map_err(|_| ServiceError::Store(StoreError::Corrupt))?;
+        let store = Store::open(dir, &root_pk)?;
+        if store.root().is_none() {
+            return Err(ServiceError::NotInitialised);
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            root_pk,
+            store,
+            shares: Sealed::new(),
+        })
+    }
+
+    /// Submit one share.
+    ///
+    /// # Errors
+    /// [`KeeperError::BadShare`].
+    pub fn submit(&mut self, share: &[u8]) -> Result<keeper::Progress> {
+        Ok(self.shares.submit(share)?)
+    }
+
+    /// Unseal with the shares held. On failure the vault stays sealed and the
+    /// shares are discarded.
+    ///
+    /// # Errors
+    /// Keeper errors; [`KeeperError::WrongKey`] also if the blobs' signing key
+    /// does not match the store's root key.
+    pub fn unseal(mut self) -> core::result::Result<Vault, Box<(Self, ServiceError)>> {
+        let blobs = read_required(&self.dir, MK_BLOB)
+            .and_then(|m| read_required(&self.dir, KEYS_BLOB).map(|k| (m, k)));
+        let (mk, keys) = match blobs {
+            Ok(b) => b,
+            Err(e) => return Err(Box::new((self, e))),
+        };
+        match self.shares.unseal(&mk, &keys) {
+            Ok(keeper) if keeper.root_public() == &self.root_pk => {
+                Ok(Vault::new(&self.dir, self.store, keeper))
+            }
+            Ok(_) => Err(Box::new((
+                self,
+                ServiceError::Keeper(KeeperError::WrongKey),
+            ))),
+            Err(e) => Err(Box::new((self, e.into()))),
+        }
+    }
+}
+
+/// A secret read from the vault.
+#[derive(Debug)]
+pub struct Secret {
+    /// Version returned.
+    pub version: u64,
+    /// When this version was written (seconds since the epoch).
+    pub created_at: u64,
+    /// Plaintext, in locked memory.
+    pub value: LockedBuf,
+}
+
+/// The running, unsealed vault.
+#[derive(Debug)]
+pub struct Vault {
+    #[allow(dead_code, reason = "used by compaction and audit in later steps")]
+    dir: PathBuf,
+    store: Store,
+    keeper: Unsealed,
+    halted: bool,
+}
+
+impl Vault {
+    fn new(dir: &Path, store: Store, keeper: Unsealed) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            store,
+            keeper,
+            halted: false,
+        }
+    }
+
+    fn live(&self) -> Result<()> {
+        if self.halted {
+            Err(ServiceError::Halted)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The root-signing public key.
+    #[must_use]
+    pub fn root_public(&self) -> &DualPublicKey {
+        self.keeper.root_public()
+    }
+
+    /// The current signed root.
+    #[must_use]
+    pub fn root(&self) -> Option<&SignedRoot> {
+        self.store.root()
+    }
+
+    fn next_version(&self, name: &SecretName) -> u64 {
+        self.store.next_version(name)
+    }
+
+    /// Write path steps 3–6 for an already-built record. Fails closed.
+    fn commit(&mut self, rec: &Record, original: Option<&[u8]>, now: u64) -> Result<u64> {
+        let index = self.store.append(rec)?;
+        let after_append = (|| -> Result<()> {
+            // Step 4: read back through a fresh handle and verify.
+            let back = self.store.read_back(index)?;
+            if back.encode() != rec.encode() {
+                return Err(ServiceError::Keeper(KeeperError::Crypto(
+                    crypto::Error::IntegrityFault,
+                )));
+            }
+            if let (Some(pt), Some(sealed)) = (original, back.sealed()) {
+                self.keeper.verify_readback(&back.aad(), &sealed, pt)?;
+            }
+            // Step 6: sign and commit the new root.
+            let root = self.keeper.sign_root(RootBody {
+                tree_size: self.store.tree_size(),
+                merkle_root: self.store.merkle_root(),
+                counter: self.store.next_counter(),
+                timestamp: now,
+            })?;
+            self.store.commit_root(&root)?;
+            Ok(())
+        })();
+        if let Err(e) = after_append {
+            self.halted = true;
+            return Err(e);
+        }
+        Ok(rec.version())
+    }
+
+    /// Store a new version of `name`. Returns the version written.
+    ///
+    /// # Errors
+    /// [`ServiceError::Halted`]; store or keeper errors (fatal ones halt).
+    pub fn put(
+        &mut self,
+        name: &SecretName,
+        value: &[u8],
+        policy_hash: Hash,
+        now: u64,
+    ) -> Result<u64> {
+        self.live()?;
+        let version = self.next_version(name);
+        let aad = RecordAad {
+            format_version: RECORD_FORMAT,
+            name: name.as_str(),
+            version,
+            policy_hash: &policy_hash,
+        };
+        // Steps 1–2 (MK check, seal with double-wrap compare).
+        let sealed = match self.keeper.seal_record(&aad, value) {
+            Ok(s) => s,
+            Err(e @ KeeperError::MkCorrupt) => {
+                self.halted = true;
+                return Err(e.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let rec = Record::value(name, version, policy_hash, now, &sealed)?;
+        self.commit(&rec, Some(value), now)
+    }
+
+    /// Delete `name` (a tombstone; older versions stay readable by version).
+    ///
+    /// # Errors
+    /// [`ServiceError::NotFound`] if absent or already deleted.
+    pub fn delete(&mut self, name: &SecretName, now: u64) -> Result<u64> {
+        self.live()?;
+        let latest = self.store.latest(name).ok_or(ServiceError::NotFound)?;
+        if latest.kind() == Kind::Tombstone {
+            return Err(ServiceError::NotFound);
+        }
+        let rec = Record::tombstone(name, self.next_version(name), *latest.policy_hash(), now);
+        self.commit(&rec, None, now)
+    }
+
+    /// Read `name`: the latest version, or a specific one.
+    ///
+    /// # Errors
+    /// [`ServiceError::NotFound`]; decryption failure is an integrity error.
+    pub fn get(&self, name: &SecretName, version: Option<u64>) -> Result<Secret> {
+        self.live()?;
+        let rec = match version {
+            Some(v) => self.store.get(name, v),
+            None => self.store.latest(name),
+        }
+        .ok_or(ServiceError::NotFound)?;
+        let sealed = rec.sealed().ok_or(ServiceError::NotFound)?;
+        let value = self.keeper.open_record(&rec.aad(), &sealed)?;
+        Ok(Secret {
+            version: rec.version(),
+            created_at: rec.created_at(),
+            value,
+        })
+    }
+
+    /// Live names under `prefix` with their latest versions.
+    ///
+    /// # Errors
+    /// [`ServiceError::Halted`].
+    pub fn list(&self, prefix: &str) -> Result<Vec<(SecretName, u64)>> {
+        self.live()?;
+        Ok(self.store.list(prefix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(s: &str) -> SecretName {
+        SecretName::new(s).unwrap()
+    }
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ov-svc-{}", hex(&crypto::rng::array::<8>())));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn hex(b: &[u8]) -> String {
+        use core::fmt::Write;
+        b.iter().fold(String::new(), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+    }
+
+    #[test]
+    fn put_get_delete_list_and_reopen() {
+        let dir = tmp();
+        let (shares, mut v) = initialise(&dir, 2, 3, 10).unwrap();
+        let n = name("app/db/password");
+        assert_eq!(v.put(&n, b"one", [0; 32], 11).unwrap(), 1);
+        assert_eq!(v.put(&n, b"two", [0; 32], 12).unwrap(), 2);
+        assert_eq!(v.get(&n, None).unwrap().value.as_slice(), b"two");
+        assert_eq!(v.get(&n, Some(1)).unwrap().value.as_slice(), b"one");
+        assert_eq!(v.list("app/").unwrap().len(), 1);
+        assert_eq!(v.root().unwrap().body.counter, 3);
+        drop(v);
+
+        let mut s = SealedVault::open(&dir).unwrap();
+        s.submit(shares[2].as_slice()).unwrap();
+        s.submit(shares[0].as_slice()).unwrap();
+        let mut v = s.unseal().map_err(|b| b.1).unwrap();
+        assert_eq!(v.get(&n, None).unwrap().value.as_slice(), b"two");
+        assert_eq!(v.delete(&n, 13).unwrap(), 3);
+        assert_eq!(v.get(&n, None).unwrap_err(), ServiceError::NotFound);
+        assert_eq!(v.delete(&n, 14).unwrap_err(), ServiceError::NotFound);
+        assert_eq!(v.put(&n, b"four", [0; 32], 15).unwrap(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn initialise_twice_refused_and_wrong_vault_shares_refused() {
+        let a = tmp();
+        let b = tmp();
+        let (_, _va) = initialise(&a, 2, 3, 1).unwrap();
+        assert_eq!(
+            initialise(&a, 2, 3, 1).unwrap_err(),
+            ServiceError::AlreadyInitialised
+        );
+        let (sb, _vb) = initialise(&b, 2, 3, 1).unwrap();
+        let mut s = SealedVault::open(&a).unwrap();
+        s.submit(sb[0].as_slice()).unwrap();
+        s.submit(sb[1].as_slice()).unwrap();
+        let e = s.unseal().unwrap_err().1;
+        assert_eq!(e, ServiceError::Keeper(KeeperError::WrongKey));
+        for d in [a, b] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn uninitialised_dir_refused() {
+        let d = tmp();
+        assert_eq!(
+            SealedVault::open(&d).unwrap_err(),
+            ServiceError::NotInitialised
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
