@@ -214,7 +214,9 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>, PolicyError> {
     Ok(out)
 }
 
-fn valid_host(h: &str) -> bool {
+/// Whether `h` is an acceptable host or group name.
+#[must_use]
+pub fn valid_host(h: &str) -> bool {
     !h.is_empty()
         && h.len() <= 253
         && h.bytes()

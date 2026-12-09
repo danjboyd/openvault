@@ -55,6 +55,8 @@ pub enum ServiceError {
     Pki(PkiError),
     /// An earlier write failed after its record was appended. Restart.
     Halted,
+    /// A pushed policy failed to parse or validate.
+    Policy,
 }
 
 impl fmt::Display for ServiceError {
@@ -67,6 +69,7 @@ impl fmt::Display for ServiceError {
             Self::NotInitialised => f.write_str("vault not initialised"),
             Self::Pki(e) => write!(f, "pki: {e}"),
             Self::Halted => f.write_str("vault halted after a failed write; restart it"),
+            Self::Policy => f.write_str("policy rejected"),
         }
     }
 }
@@ -487,6 +490,26 @@ impl<S: Storage> Vault<S> {
             created_at: rec.created_at(),
             value,
         })
+    }
+
+    /// The latest live version of `name`, from the keeper's ledger.
+    #[must_use]
+    pub fn latest_version(&self, name: &SecretName) -> Option<u64> {
+        self.ledger.latest(name)
+    }
+
+    /// Issue a 1-hour agent certificate for an enrolled identity key.
+    ///
+    /// # Errors
+    /// [`ServiceError::Halted`]; PKI and store errors.
+    pub fn issue_agent(&mut self, id: &[u8; 16], identity: &[u8], now: u64) -> Result<Vec<u8>> {
+        self.live()?;
+        let ca_cert = self
+            .store
+            .read_file(KeyFile::CaCert)?
+            .ok_or(ServiceError::NotInitialised)?;
+        let ca = Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?;
+        Ok(ca.issue_agent(id, identity, now)?)
     }
 
     /// Whether admin reads of values are enabled (`serve -g`).

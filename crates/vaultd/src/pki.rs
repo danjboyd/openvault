@@ -26,6 +26,8 @@ use std::time::{Duration, SystemTime};
 pub const ADMIN_CN_PREFIX: &str = "admin:";
 /// URI SAN prefix carrying the admin identity the server trusts.
 pub const ADMIN_URI_PREFIX: &str = "urn:openvault:admin:";
+/// URI SAN prefix of agent certificates.
+pub const AGENT_URI_PREFIX: &str = "urn:openvault:agent:";
 const CA_CN: &str = "OpenVault internal CA";
 const CA_YEARS: u64 = 20;
 const SERVER_DAYS: u64 = 397;
@@ -278,6 +280,76 @@ impl Ca {
             .map_err(|_| PkiError::Cert)?;
         Ok(cert.der().to_vec())
     }
+}
+
+impl Ca {
+    /// Issue a 1-hour agent client certificate for an enrolled host's P-256
+    /// identity key (uncompressed point), URI SAN `urn:openvault:agent:<hex>`.
+    ///
+    /// # Errors
+    /// [`PkiError::Invalid`] for a bad point; [`PkiError::Cert`].
+    pub fn issue_agent(&self, id: &[u8; 16], point: &[u8], now: u64) -> Result<Vec<u8>, PkiError> {
+        let mut der = P256_SPKI_PREFIX.to_vec();
+        der.extend_from_slice(point);
+        let spki = P256Spki::parse(&der)?;
+        let hex_id = hex16(id);
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, format!("agent:{hex_id}"));
+        params.distinguished_name = dn;
+        params.subject_alt_names = vec![SanType::URI(
+            format!("{AGENT_URI_PREFIX}{hex_id}")
+                .try_into()
+                .map_err(|_| PkiError::Invalid)?,
+        )];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.serial_number = Some(serial());
+        agent_validity(&mut params, now);
+        let cert = params
+            .signed_by(&spki, &self.issuer())
+            .map_err(|_| PkiError::Cert)?;
+        Ok(cert.der().to_vec())
+    }
+}
+
+/// Agent certificates live one hour (spec § Identity), with five minutes of
+/// clock-skew allowance before `now`.
+pub const AGENT_CERT_SECS: u64 = 3600;
+
+fn agent_validity(params: &mut CertificateParams, now: u64) {
+    let at = |t: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t));
+    if let (Some(start), Some(end)) = (at(now.saturating_sub(300)), at(now.saturating_add(AGENT_CERT_SECS))) {
+        params.not_before = start.into();
+        params.not_after = end.into();
+    }
+}
+
+/// Lowercase hex of an enrollment ID.
+#[must_use]
+pub fn hex16(id: &[u8; 16]) -> String {
+    use core::fmt::Write;
+    id.iter().fold(String::with_capacity(32), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Parse a 32-character lowercase hex enrollment ID.
+#[must_use]
+pub fn parse_hex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        let pair = s.get(i.checked_mul(2)?..i.checked_mul(2)?.checked_add(2)?)?;
+        if !pair.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return None;
+        }
+        *o = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Generate a P-256 key pair for an admin (M1 software key; YubiKey later).

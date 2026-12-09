@@ -118,16 +118,27 @@ pub fn client_config(
 /// `urn:openvault:admin:<name>`.
 #[must_use]
 pub fn admin_name(cert_der: &[u8]) -> Option<String> {
+    let uri = only_uri(cert_der)?;
+    let name = uri.strip_prefix(ADMIN_URI_PREFIX)?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The enrollment ID from an agent client certificate: exactly one URI SAN,
+/// `urn:openvault:agent:<32 hex>`.
+#[must_use]
+pub fn agent_id(cert_der: &[u8]) -> Option<[u8; 16]> {
+    let uri = only_uri(cert_der)?;
+    crate::pki::parse_hex16(uri.strip_prefix(crate::pki::AGENT_URI_PREFIX)?)
+}
+
+/// The certificate's single URI SAN; `None` if it has none or several, so a
+/// certificate can never be both an admin's and an agent's.
+fn only_uri(cert_der: &[u8]) -> Option<String> {
     let der = CertificateDer::from(cert_der);
     let cert = webpki::EndEntityCert::try_from(&der).ok()?;
-    let mut names = cert
-        .valid_uri_names()
-        .filter_map(|u| u.strip_prefix(ADMIN_URI_PREFIX));
-    let name = names.next()?;
-    if names.next().is_some() || name.is_empty() {
-        return None;
-    }
-    Some(name.to_owned())
+    let mut names = cert.valid_uri_names();
+    let first = names.next()?.to_owned();
+    names.next().is_none().then_some(first)
 }
 
 /// Read one frame (header + payload) into a wiped-on-drop buffer.

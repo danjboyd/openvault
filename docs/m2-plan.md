@@ -110,3 +110,65 @@ None new at runtime beyond what M1 has. Peer credentials use `libc` (in the
 agent, which is allowed `unsafe` only through the sandbox and platform
 crates; `SO_PEERCRED` goes in `crates/platform-*`, consistent with spec §
 Coding standards). cbindgen is a developer tool, not a Cargo dependency.
+
+## Protocol details (written before the code)
+
+### Who is on a connection
+
+The frontend's TLS verifier makes client certificates optional. The
+certificate decides what a connection may do:
+
+| Client certificate | Principal | Allowed |
+| --- | --- | --- |
+| URI SAN `urn:openvault:admin:<name>` | admin | `ADMIN_*` |
+| URI SAN `urn:openvault:agent:<hex id>` | agent | `FETCH`, `HELLO` / `ATTEST_RESPONSE` (renewal) |
+| none | anonymous | `HELLO` / `ATTEST_RESPONSE` only (enrollment, or renewal of an expired certificate) |
+
+Anonymous connections get the same 10 s handshake deadline and connection
+cap. They can only reach the enrollment code check and the signature
+check, both against state the keeper holds.
+
+### Enrollment and renewal (tier T3, possession only)
+
+1. Admin: `ADMIN_ENROLL_BEGIN{hostname, max_tier}` → `ADMIN_ENROLL_CODE{id,
+   code, expires_at}`. The code is 32 random bytes, valid 15 minutes and
+   single use; the vault keeps only its hash.
+2. Agent → `HELLO{enrollment_id}`; vault → `ATTEST_CHALLENGE{nonce}`.
+3. Agent → `ATTEST_RESPONSE{nonce, kind: Possession, quote: sig,
+   enrollment_evidence}`. On first enrollment, `enrollment_evidence` is
+   `code(32) | identity public key (65, P-256 uncompressed) | KEM public
+   key (1216, X-Wing)`; on renewal it is empty. `sig` is the identity key's
+   ECDSA signature (label `attest`) over `enrollment_id | nonce |
+   SHA-512/256(enrollment_evidence)`.
+4. First enrollment: the vault checks the code (constant time, unexpired,
+   unused), records the keys, and marks the host *pending*. It replies
+   `ERROR(NEEDS_APPROVAL)`. The admin reviews `ADMIN_ENROLL_PENDING` and
+   approves with `ADMIN_ENROLL_APPROVE{id}`.
+5. Approved host: the signature must verify under the recorded identity key.
+   The vault replies `CERT_ISSUE` with a 1-hour certificate for the identity
+   key, URI SAN `urn:openvault:agent:<hex id>`, client-auth EKU.
+6. Revoked: `ERROR(REVOKED)`, and `REVOKED` is pushed to any live session.
+
+### Where state lives
+
+Enrollments and the policy are store records under the reserved prefix
+`sys/`: `sys/enroll/<hex id>` and `sys/policy`. They are sealed under MK
+like any secret, covered by the signed root, crash-safe through the same
+write path, and checked against the keeper's ledger. Admin `put`, `get`,
+`delete` and `list` refuse `sys/` names. Policy history is the record's
+version history (the spec keeps 50).
+
+For M2, enrollment state and policy evaluation run in the keeper process,
+which already holds MK. The separate `policy` process from the spec's
+process table is split out later (DECISIONS N11), so the keeper stays the
+only process that sees plaintext.
+
+### Pushes
+
+The keeper's reply to the frontend carries the response plus a list of
+pushes: `INVALIDATE` to every agent session on `rotate` and `delete`, and
+`REVOKED` to one enrollment's sessions on `revoke`. Agent connections are
+long-lived; the frontend's connection thread interleaves pushes with
+requests. When the same enrollment holds two live sessions from different
+addresses, the frontend reports it and the keeper revokes that enrollment
+(clone detection).
