@@ -319,7 +319,10 @@ pub const AGENT_CERT_SECS: u64 = 3600;
 
 fn agent_validity(params: &mut CertificateParams, now: u64) {
     let at = |t: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t));
-    if let (Some(start), Some(end)) = (at(now.saturating_sub(300)), at(now.saturating_add(AGENT_CERT_SECS))) {
+    if let (Some(start), Some(end)) = (
+        at(now.saturating_sub(300)),
+        at(now.saturating_add(AGENT_CERT_SECS)),
+    ) {
         params.not_before = start.into();
         params.not_after = end.into();
     }
@@ -344,7 +347,10 @@ pub fn parse_hex16(s: &str) -> Option<[u8; 16]> {
     let mut out = [0u8; 16];
     for (i, o) in out.iter_mut().enumerate() {
         let pair = s.get(i.checked_mul(2)?..i.checked_mul(2)?.checked_add(2)?)?;
-        if !pair.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if !pair
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return None;
         }
         *o = u8::from_str_radix(pair, 16).ok()?;

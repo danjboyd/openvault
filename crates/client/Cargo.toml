@@ -1,0 +1,22 @@
+[package]
+name = "openvault-client"
+description = "vault-client: fetch secrets from the local vault-agent into locked memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vault_client"
+
+[lints]
+workspace = true
+
+[dependencies]
+openvault-memlock = { path = "../memlock" }
+openvault-proto = { path = "../proto" }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+# Request IDs only; already in the tree via openvault-crypto.
+getrandom = { version = "0.4.4", default-features = false }

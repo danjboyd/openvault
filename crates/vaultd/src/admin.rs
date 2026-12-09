@@ -8,15 +8,15 @@
 
 use crate::agents::{Agents, Attest, Fetched, is_reserved};
 use crate::keeper::{KeeperError, Progress};
-use crate::session::{Principal, Push, Target};
 use crate::service::{SealedVault, ServiceError, Vault};
+use crate::session::{Principal, Push, Target};
 use crate::storage::Storage;
 use crate::store::Store;
 use crate::store::StoreError;
 use proto::vault::{
-    AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminSecretValue,
-    AdminStatusInfo, AttestChallenge, CertIssue, Error as ErrMsg, ErrorCode, Invalidate,
-    InvalidateEntry, ListEntry, NodeRole, Revoked, UnsealKind, VaultMsg,
+    AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminSecretValue, AdminStatusInfo,
+    AttestChallenge, CertIssue, Error as ErrMsg, ErrorCode, Invalidate, InvalidateEntry, ListEntry,
+    NodeRole, Revoked, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 
@@ -82,7 +82,8 @@ impl<S: Storage> State<S> {
     /// Handle one admin request (no pushes); kept for callers and tests that
     /// only speak the admin protocol.
     pub fn handle(&mut self, admin: &str, req: VaultMsg, now: u64) -> VaultMsg {
-        self.dispatch(&Principal::Admin(admin.to_owned()), req, now).0
+        self.dispatch(&Principal::Admin(admin.to_owned()), req, now)
+            .0
     }
 
     /// Handle one request from `who`; returns the reply and any pushes.
@@ -119,12 +120,14 @@ impl<S: Storage> State<S> {
         let reply = match req {
             VaultMsg::AdminStatus(m) => self.status(m.request_id),
             VaultMsg::AdminUnseal(m) => self.unseal(m.request_id, m.kind, m.material.expose()),
-            VaultMsg::AdminPut(m) => {
-                self.with_vault(rid, |v, _| v.put(&m.name, m.value.expose(), NO_POLICY, now).map(|_| ok()))
-            }
+            VaultMsg::AdminPut(m) => self.with_vault(rid, |v, _| {
+                v.put(&m.name, m.value.expose(), NO_POLICY, now)
+                    .map(|_| ok())
+            }),
             VaultMsg::AdminRotate(m) => {
                 let r = self.with_vault(rid, |v, _| {
-                    v.put(&m.name, m.value.expose(), NO_POLICY, now).map(|_| ok())
+                    v.put(&m.name, m.value.expose(), NO_POLICY, now)
+                        .map(|_| ok())
                 });
                 if matches!(r, VaultMsg::AdminOk(_)) {
                     pushes.extend(invalidate_push(&m.name));
@@ -138,7 +141,8 @@ impl<S: Storage> State<S> {
                 }
                 r
             }
-            VaultMsg::AdminGet(m) if !matches!(self, Self::Unsealed(v, _) if v.admin_get_allowed()) => {
+            VaultMsg::AdminGet(m) if !matches!(self, Self::Unsealed(v, _) if v.admin_get_allowed()) =>
+            {
                 // Break-glass reads are off unless vaultd runs with -g.
                 match self {
                     Self::Unsealed(..) => err(m.request_id, ErrorCode::DENIED),
@@ -382,10 +386,16 @@ fn admin_target_name(m: &VaultMsg) -> Option<&str> {
 
 /// Whether `m` is an admin-protocol request.
 fn is_admin_msg(m: &VaultMsg) -> bool {
-    matches!(m, VaultMsg::AdminStatus(_) | VaultMsg::AdminUnseal(_) | VaultMsg::AdminPut(_)
-        | VaultMsg::AdminRotate(_) | VaultMsg::AdminDelete(_) | VaultMsg::AdminList(_)
-        | VaultMsg::AdminGet(_))
-        || request_id_of(m).is_some()
+    matches!(
+        m,
+        VaultMsg::AdminStatus(_)
+            | VaultMsg::AdminUnseal(_)
+            | VaultMsg::AdminPut(_)
+            | VaultMsg::AdminRotate(_)
+            | VaultMsg::AdminDelete(_)
+            | VaultMsg::AdminList(_)
+            | VaultMsg::AdminGet(_)
+    ) || request_id_of(m).is_some()
 }
 
 fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {

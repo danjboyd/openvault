@@ -267,7 +267,8 @@ impl Agents {
             self.nonces.clear();
         }
         let nonce: [u8; 32] = crypto::rng::array();
-        self.nonces.insert(nonce, (id, now.saturating_add(NONCE_SECS)));
+        self.nonces
+            .insert(nonce, (id, now.saturating_add(NONCE_SECS)));
         nonce
     }
 
@@ -454,7 +455,10 @@ impl Agents {
         Ok(version)
     }
 
-    fn current_policy<S: Storage>(&mut self, v: &mut Vault<S>) -> Result<Option<&Policy>, ServiceError> {
+    fn current_policy<S: Storage>(
+        &mut self,
+        v: &mut Vault<S>,
+    ) -> Result<Option<&Policy>, ServiceError> {
         let name = SecretName::new(POLICY_NAME).map_err(|_| ServiceError::Policy)?;
         let Some(latest) = v.latest_version(&name) else {
             return Ok(None);
@@ -522,10 +526,11 @@ impl Agents {
             name: name.as_str(),
             version: secret.version,
         };
-        let wrapped = e2e::seal_to_agent(&e.kem, &ctx, secret.value.as_slice())
-            .map_err(|_| ServiceError::Keeper(crate::keeper::KeeperError::Crypto(
+        let wrapped = e2e::seal_to_agent(&e.kem, &ctx, secret.value.as_slice()).map_err(|_| {
+            ServiceError::Keeper(crate::keeper::KeeperError::Crypto(
                 crypto::Error::IntegrityFault,
-            )))?;
+            ))
+        })?;
         Ok(Fetched::Secret {
             version: secret.version,
             wrapped,

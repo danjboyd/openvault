@@ -1,0 +1,30 @@
+[package]
+name = "openvault-agent"
+description = "vault-agent: the per-host service that enrolls, keeps one connection to vaultd, caches under leases and answers local apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "vault-agent"
+path = "src/main.rs"
+
+[dependencies]
+openvault-crypto = { path = "../crypto" }
+openvault-memlock = { path = "../memlock" }
+openvault-proto = { path = "../proto" }
+openvault-sandbox = { path = "../sandbox" }
+# Interim: TLS configuration, frame reading and hex helpers are shared with
+# vaultd until they move to a small common crate.
+openvault-vaultd = { path = "../vaultd" }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+openvault-client = { path = "../client" }

@@ -83,8 +83,9 @@ impl IdentityKey {
     /// # Errors
     /// [`Error::Library`]; [`Error::Memory`].
     pub fn generate() -> Result<Self> {
-        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
-            .map_err(|_| Error::Library)?;
+        let doc =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+                .map_err(|_| Error::Library)?;
         Self::from_pkcs8(doc.as_ref())
     }
 
@@ -155,7 +156,10 @@ mod tests {
         pk[0] = 2;
         assert_eq!(verify(&pk, "x", b"m", &sig), Err(Error::InvalidKey));
         assert_eq!(verify(&k.public_key(), "x", b"m", &[]), Err(Error::Verify));
-        assert_eq!(verify(&k.public_key(), "x", b"m", &[0u8; 80]), Err(Error::Verify));
+        assert_eq!(
+            verify(&k.public_key(), "x", b"m", &[0u8; 80]),
+            Err(Error::Verify)
+        );
         assert_eq!(k.sign("", b"m"), Err(Error::InvalidInput));
         assert!(IdentityKey::from_pkcs8(b"junk").is_err());
         assert_eq!(format!("{k:?}"), "IdentityKey([redacted])");

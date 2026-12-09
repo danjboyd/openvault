@@ -18,8 +18,8 @@ use rustls::crypto::{CryptoProvider, aws_lc_rs as prov};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
-use std::io::{Read, Write};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -284,7 +284,10 @@ impl Hub {
     /// same enrollment already has a session from another address.
     fn register(&self, id: [u8; 16], peer: IpAddr) -> (u64, mpsc::Receiver<Vec<u8>>, bool) {
         let (tx, rx) = mpsc::channel();
-        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.0 = g.0.wrapping_add(1);
         let sid = g.0;
         let list = g.1.entry(id).or_default();
@@ -294,7 +297,10 @@ impl Hub {
     }
 
     fn unregister(&self, id: &[u8; 16], sid: u64) {
-        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(list) = g.1.get_mut(id) {
             list.retain(|s| s.sid != sid);
             if list.is_empty() {
@@ -308,7 +314,10 @@ impl Hub {
         if pushes.is_empty() {
             return;
         }
-        let g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for p in pushes {
             match p.target {
                 Target::AllAgents => {
@@ -328,7 +337,10 @@ impl Hub {
     /// Number of live agent sessions (tests, status).
     #[must_use]
     pub fn sessions(&self) -> usize {
-        let g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.1.values().map(Vec::len).sum()
     }
 }
@@ -537,9 +549,8 @@ impl Client {
     /// I/O errors (including the timeout), EOF, or an undecodable frame.
     pub fn recv(&mut self, timeout: Duration) -> std::io::Result<VaultMsg> {
         self.tls.sock.set_read_timeout(Some(timeout))?;
-        let res = read_frame(&mut self.tls).and_then(|b| {
-            b.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
-        });
+        let res = read_frame(&mut self.tls)
+            .and_then(|b| b.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
         self.tls.sock.set_read_timeout(Some(IO_TIMEOUT))?;
         VaultMsg::decode_frame(&res?)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
@@ -575,7 +586,10 @@ mod tests {
             service::initialise(&dir, 2, 3, now, &["vault.test".to_string()]).unwrap();
         let mut vault = vault;
         vault.set_admin_get(true);
-        let state = Arc::new(Mutex::new(State::Unsealed(vault, crate::agents::Agents::new())));
+        let state = Arc::new(Mutex::new(State::Unsealed(
+            vault,
+            crate::agents::Agents::new(),
+        )));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -681,8 +695,8 @@ mod tests {
         use crypto::e2e::{self, AgentKemSecret};
         use crypto::ident::IdentityKey;
         use proto::vault::{
-            AdminById, AdminEnrollBegin, AdminPolicyPush, AttestResponse, CallerClaims, EvidenceKind,
-            Fetch, Hello,
+            AdminById, AdminEnrollBegin, AdminPolicyPush, AttestResponse, CallerClaims,
+            EvidenceKind, Fetch, Hello,
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -704,7 +718,8 @@ mod tests {
         let hub = Arc::new(Hub::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let scfg = server_config(&ca_der, &read(service::TLS_CERT), &read(service::TLS_KEY)).unwrap();
+        let scfg =
+            server_config(&ca_der, &read(service::TLS_CERT), &read(service::TLS_KEY)).unwrap();
         let (st, h2) = (state.clone(), hub.clone());
         std::thread::spawn(move || {
             for tcp in listener.incoming() {
@@ -729,7 +744,8 @@ mod tests {
             panic!("no code");
         };
         let id = code.enrollment_id;
-        let policy = br#"secret "app/key" { allow host web01 account "svc" tier T3 lease soft 5m hard 1h }"#;
+        let policy =
+            br#"secret "app/key" { allow host web01 account "svc" tier T3 lease soft 5m hard 1h }"#;
         assert!(matches!(
             admin
                 .call(&VaultMsg::AdminPolicyPush(AdminPolicyPush {
@@ -746,7 +762,9 @@ mod tests {
             name: SecretName::new("sys/policy").unwrap(),
             value: SecretBytes::from_slice(b"x"),
         });
-        assert!(matches!(admin.call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED));
+        assert!(
+            matches!(admin.call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
 
         // The host enrolls without a client certificate.
         let ident = IdentityKey::generate().unwrap();
@@ -780,7 +798,9 @@ mod tests {
         let mut ev = code.code.expose().to_vec();
         ev.extend_from_slice(&ident.public_key());
         ev.extend_from_slice(&kem.public_key().unwrap());
-        assert!(matches!(attest(&mut anon(), ev), VaultMsg::Error(e) if e.code == ErrorCode::NEEDS_APPROVAL));
+        assert!(
+            matches!(attest(&mut anon(), ev), VaultMsg::Error(e) if e.code == ErrorCode::NEEDS_APPROVAL)
+        );
         // Anonymous callers can't fetch or administer.
         let fetch = |rid: [u8; 16]| {
             VaultMsg::Fetch(Fetch {
@@ -795,8 +815,12 @@ mod tests {
                 },
             })
         };
-        assert!(matches!(anon().call(&fetch([6; 16])).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED));
-        assert!(matches!(anon().call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::BAD_REQUEST));
+        assert!(
+            matches!(anon().call(&fetch([6; 16])).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
+        assert!(
+            matches!(anon().call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::BAD_REQUEST)
+        );
 
         // Admin approves; the host renews and receives its certificate.
         assert!(matches!(
@@ -813,9 +837,7 @@ mod tests {
         };
 
         // With its certificate the agent fetches, then sees INVALIDATE.
-        let agent_cfg =
-            client_config(&ca_der, &cert.cert_der, ident.expose_pkcs8())
-                .unwrap();
+        let agent_cfg = client_config(&ca_der, &cert.cert_der, ident.expose_pkcs8()).unwrap();
         let mut agent = connect(agent_cfg.clone()).unwrap();
         let put = VaultMsg::AdminPut(AdminPut {
             request_id: [8; 16],
@@ -833,7 +855,12 @@ mod tests {
             name: "app/key",
             version: sec.version,
         };
-        assert_eq!(e2e::open_from_vault(&kem, &ctx, &sec.wrapped).unwrap().as_slice(), b"v1");
+        assert_eq!(
+            e2e::open_from_vault(&kem, &ctx, &sec.wrapped)
+                .unwrap()
+                .as_slice(),
+            b"v1"
+        );
         let rotate = VaultMsg::AdminRotate(AdminPut {
             request_id: [10; 16],
             name: SecretName::new("app/key").unwrap(),
@@ -855,8 +882,13 @@ mod tests {
                 .unwrap(),
             VaultMsg::AdminOk(_)
         ));
-        assert!(matches!(agent.recv(Duration::from_secs(5)).unwrap(), VaultMsg::Revoked(_)));
-        assert!(matches!(agent.call(&fetch([12; 16])).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::REVOKED));
+        assert!(matches!(
+            agent.recv(Duration::from_secs(5)).unwrap(),
+            VaultMsg::Revoked(_)
+        ));
+        assert!(
+            matches!(agent.call(&fetch([12; 16])).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::REVOKED)
+        );
         drop(agent);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while hub.sessions() > 0 && std::time::Instant::now() < deadline {

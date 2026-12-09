@@ -14,7 +14,7 @@
 //! place, and the caller must not continue as if it were.
 #![allow(
     unsafe_code,
-    reason = "FFI to setrlimit, prctl, mlockall, pledge, unveil"
+    reason = "FFI to setrlimit, prctl, mlockall, pledge, unveil, SO_PEERCRED, getpwuid_r"
 )]
 
 use core::fmt;
@@ -36,6 +36,9 @@ pub enum Error {
     BadArgument,
     /// Not available on this operating system.
     Unsupported,
+    /// The kernel would not report a socket peer's credentials, or a user
+    /// ID has no account name.
+    PeerCred,
 }
 
 impl fmt::Display for Error {
@@ -48,6 +51,7 @@ impl fmt::Display for Error {
             Self::Unveil => "unveil failed",
             Self::BadArgument => "argument contains NUL",
             Self::Unsupported => "not supported on this system",
+            Self::PeerCred => "cannot identify the socket peer",
         })
     }
 }
@@ -164,6 +168,92 @@ pub fn pledge(promises: &str) -> Result<(), Error> {
     }
 }
 
+/// A local socket peer, as the kernel reports it (spec § Local protocol,
+/// "Caller identity").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    /// Effective user ID.
+    pub uid: u32,
+    /// Process ID at connect time.
+    pub pid: u32,
+}
+
+/// The credentials of the process on the other end of a connected Unix
+/// socket: `SO_PEERCRED` on Linux and OpenBSD.
+///
+/// # Errors
+/// [`Error::PeerCred`]; [`Error::Unsupported`] elsewhere.
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
+pub fn peer_cred(fd: &impl std::os::fd::AsRawFd) -> Result<PeerCred, Error> {
+    #[cfg(target_os = "linux")]
+    type Cred = libc::ucred;
+    #[cfg(target_os = "openbsd")]
+    type Cred = libc::sockpeercred;
+    // SAFETY: all-zero is a valid value of this plain C struct.
+    let mut c: Cred = unsafe { core::mem::zeroed() };
+    let mut len =
+        libc::socklen_t::try_from(core::mem::size_of::<Cred>()).map_err(|_| Error::PeerCred)?;
+    // SAFETY: `c` and `len` describe a writable buffer of the size the
+    // option returns; the descriptor is borrowed for the call only.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut c).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 || usize::try_from(len).ok() != Some(core::mem::size_of::<Cred>()) {
+        return Err(Error::PeerCred);
+    }
+    Ok(PeerCred {
+        uid: c.uid,
+        pid: u32::try_from(c.pid).map_err(|_| Error::PeerCred)?,
+    })
+}
+
+/// See the Linux and OpenBSD version.
+///
+/// # Errors
+/// Always [`Error::Unsupported`].
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "openbsd"))))]
+pub fn peer_cred(_fd: &impl std::os::fd::AsRawFd) -> Result<PeerCred, Error> {
+    Err(Error::Unsupported)
+}
+
+/// The account name for a user ID (`getpwuid_r`).
+///
+/// # Errors
+/// [`Error::PeerCred`] if the ID has no passwd entry.
+#[cfg(unix)]
+pub fn user_name(uid: u32) -> Result<String, Error> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: all-zero is a valid value of this plain C struct.
+    let mut pw: libc::passwd = unsafe { core::mem::zeroed() };
+    let mut out: *mut libc::passwd = core::ptr::null_mut();
+    // SAFETY: `pw`, `buf` and `out` are valid for the call; on success
+    // `pw.pw_name` points into `buf`, which outlives its use below.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &raw mut pw,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &raw mut out,
+        )
+    };
+    if rc != 0 || out.is_null() || pw.pw_name.is_null() {
+        return Err(Error::PeerCred);
+    }
+    // SAFETY: getpwuid_r succeeded, so `pw_name` is a NUL-terminated
+    // string inside `buf`.
+    let name = unsafe { core::ffi::CStr::from_ptr(pw.pw_name) };
+    name.to_str()
+        .map(str::to_owned)
+        .map_err(|_| Error::PeerCred)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +284,17 @@ mod tests {
     #[cfg(target_os = "openbsd")]
     fn nul_bytes_are_rejected() {
         assert_eq!(pledge("std\0io"), Err(Error::BadArgument));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    fn peer_cred_names_this_process() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let c = peer_cred(&a).unwrap();
+        assert_eq!(c.pid, std::process::id());
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        assert_eq!(c.uid, uid);
+        assert!(!user_name(uid).unwrap().is_empty());
     }
 }

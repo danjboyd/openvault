@@ -8,6 +8,11 @@
 //! vaultctl [conn] get NAME [VERSION]
 //! vaultctl [conn] delete NAME
 //! vaultctl [conn] list [PREFIX]
+//! vaultctl [conn] rotate NAME          # like put; agents drop cached copies
+//! vaultctl [conn] enroll HOST [T1|T2|T3]   # prints the enrollment ID and one-time code
+//! vaultctl [conn] pending              # hosts waiting for approval
+//! vaultctl [conn] approve ID | revoke ID
+//! vaultctl [conn] policy FILE          # push a policy file
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -C ADMIN.crt -K ADMIN.key
 //!       (or OPENVAULT_ADDR, OPENVAULT_NAME, OPENVAULT_CA, OPENVAULT_CERT,
@@ -18,7 +23,8 @@
 //! changes only where the key lives.
 
 use proto::vault::{
-    AdminDelete, AdminGet, AdminList, AdminPut, AdminSimple, AdminUnseal, UnsealKind, VaultMsg,
+    AdminById, AdminDelete, AdminEnrollBegin, AdminGet, AdminList, AdminPolicyPush, AdminPut,
+    AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::io::{Read, Write};
@@ -29,7 +35,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|get NAME [VERSION]|delete NAME|list [PREFIX]"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID|revoke ID|policy FILE"
     );
     ExitCode::from(2)
 }
@@ -50,6 +56,15 @@ fn unhex(s: &str) -> Option<Zeroizing<Vec<u8>>> {
         out.push(u8::try_from(hi.checked_mul(16)?.checked_add(lo)?).ok()?);
     }
     Some(out)
+}
+
+fn hex(b: &[u8]) -> Zeroizing<String> {
+    use core::fmt::Write as _;
+    let mut s = Zeroizing::new(String::with_capacity(b.len().saturating_mul(2)));
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    s
 }
 
 fn read_stdin() -> Result<Zeroizing<Vec<u8>>, String> {
@@ -123,6 +138,23 @@ fn show(reply: VaultMsg) -> Result<(), String> {
                 println!("{}\t{}", e.name.as_str(), e.latest_version);
             }
         }
+        VaultMsg::AdminEnrollCode(c) => {
+            // The code goes to the host's operator once; the vault keeps only its hash.
+            println!("id\t{}", vaultd::pki::hex16(&c.enrollment_id));
+            println!("code\t{}", hex(c.code.expose()).as_str());
+            println!("expires\t{}", c.expires_at);
+        }
+        VaultMsg::AdminEnrollList(l) => {
+            for e in l.entries {
+                println!(
+                    "{}\t{}\tmax {:?}\t{}",
+                    vaultd::pki::hex16(&e.enrollment_id),
+                    e.hostname,
+                    e.max_tier,
+                    e.summary
+                );
+            }
+        }
         VaultMsg::Error(e) => return Err(format!("vault error {}", e.code.0)),
         other => return Err(format!("unexpected reply {:?}", other.msg_type())),
     }
@@ -176,6 +208,43 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
                 Some(v) => Some(v.parse().map_err(|_| "bad version")?),
                 None => None,
             },
+        }),
+        [cmd, n] if cmd == "rotate" => VaultMsg::AdminRotate(AdminPut {
+            request_id: rid(),
+            name: name(n)?,
+            value: SecretBytes::from_slice(&read_stdin()?),
+        }),
+        [cmd, host, rest @ ..] if cmd == "enroll" && rest.len() <= 1 => {
+            VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
+                request_id: rid(),
+                hostname: host.clone(),
+                max_tier: match rest.first().map(String::as_str) {
+                    None | Some("T3") => Tier::T3,
+                    Some("T2") => Tier::T2,
+                    Some("T1") => Tier::T1,
+                    Some(t) => return Err(format!("bad tier {t:?}")),
+                },
+            })
+        }
+        [cmd] if cmd == "pending" => {
+            VaultMsg::AdminEnrollPending(AdminSimple { request_id: rid() })
+        }
+        [cmd, id] if cmd == "approve" || cmd == "revoke" => {
+            let m = AdminById {
+                request_id: rid(),
+                id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
+            };
+            if cmd == "approve" {
+                VaultMsg::AdminEnrollApprove(m)
+            } else {
+                VaultMsg::AdminEnrollRevoke(m)
+            }
+        }
+        [cmd, file] if cmd == "policy" => VaultMsg::AdminPolicyPush(AdminPolicyPush {
+            request_id: rid(),
+            policy: std::fs::read(file).map_err(|e| format!("{file}: {e}"))?,
+            // Signed with the admin's hardware key once that exists (M3).
+            signature: Vec::new(),
         }),
         [cmd, n] if cmd == "delete" => VaultMsg::AdminDelete(AdminDelete {
             request_id: rid(),

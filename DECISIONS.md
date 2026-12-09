@@ -193,3 +193,21 @@ behind its seam until the owner decides otherwise.
   7. Clone detection: one enrollment on live sessions from two different
      source addresses revokes it and pushes REVOKED to its sessions.
      Reconnects from the same address are not clones.
+- **N12. vault-agent and vault-client (M2) interim choices.**
+  1. Cache entries are keyed by the caller's full claims (account, app,
+     executable) as well as the name, so a hit returns only what the vault
+     released to that same caller: the vault still decides access.
+  2. Caller identity: `SO_PEERCRED` at connect time; account from the uid;
+     executable from `/proc/<pid>/exe` on Linux (empty elsewhere, so a rule
+     naming an executable denies). The executable hash is sent empty for
+     now: hashing per request breaks the 1 ms cache-hit budget, and a
+     per-(pid, exe) hash cache comes with the app-hash policy rules. A PID
+     can be reused between connect and the `/proc` read; the window is
+     small and closes with pidfd-based lookup later.
+  3. Background refresh starts on the first access after soft expiry (no
+     timer); the stale copy is served meanwhile, until hard expiry.
+  4. Revocation is sticky in the agent until it is re-enrolled.
+  5. The agent sets the socket to 0660; its group (`vault-clients`) comes
+     from the service manager's runtime directory, not from the agent.
+  6. The agent and vaultctl use vaultd's TLS and PKI helpers through the
+     vaultd crate until those move into a small shared crate.

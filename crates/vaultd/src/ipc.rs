@@ -15,8 +15,8 @@
 //! the receiving side drops the channel, and the parent restarts the set.
 
 use crate::admin::State;
-use crate::session::{Principal, Push, Reply, encode_pushes, read_pushes};
 use crate::root::SignedRoot;
+use crate::session::{Principal, Push, Reply, encode_pushes, read_pushes};
 use crate::storage::{KeyFile, Storage, TreeState};
 use crate::store::StoreError;
 use crate::store::record::Record;
@@ -559,7 +559,9 @@ impl<T: Read + Write> KeeperClient<T> {
     /// # Errors
     /// [`IpcError`].
     pub fn admin(&mut self, admin: &str, frame: &[u8]) -> Result<Zeroizing<Vec<u8>>, IpcError> {
-        Ok(self.request(&Principal::Admin(admin.to_owned()), frame)?.frame)
+        Ok(self
+            .request(&Principal::Admin(admin.to_owned()), frame)?
+            .frame)
     }
 
     /// Report a cloned identity; returns the pushes for its sessions.

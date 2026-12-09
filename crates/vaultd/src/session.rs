@@ -94,7 +94,10 @@ pub fn encode_pushes(out: &mut Vec<u8>, pushes: &[Push]) -> Result<(), proto::Pr
     if pushes.len() > MAX_PUSHES {
         return Err(proto::ProtoError::TooLarge);
     }
-    put_u8(out, u8::try_from(pushes.len()).map_err(|_| proto::ProtoError::TooLarge)?);
+    put_u8(
+        out,
+        u8::try_from(pushes.len()).map_err(|_| proto::ProtoError::TooLarge)?,
+    );
     for p in pushes {
         match p.target {
             Target::AllAgents => put_u8(out, 1),
