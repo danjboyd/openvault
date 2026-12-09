@@ -1,0 +1,205 @@
+//! vaultctl: the admin client (spec § Admin interface).
+//!
+//! ```text
+//! vaultctl keygen OUTPREFIX            # writes OUTPREFIX.key (0600) and OUTPREFIX.spki
+//! vaultctl [conn] status
+//! vaultctl [conn] unseal               # reads one share (hex) from stdin
+//! vaultctl [conn] put NAME             # reads the value from stdin
+//! vaultctl [conn] get NAME [VERSION]
+//! vaultctl [conn] delete NAME
+//! vaultctl [conn] list [PREFIX]
+//!
+//! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -C ADMIN.crt -K ADMIN.key
+//!       (or OPENVAULT_ADDR, OPENVAULT_NAME, OPENVAULT_CA, OPENVAULT_CERT,
+//!        OPENVAULT_KEY)
+//! ```
+//!
+//! In M1 the admin key is a software P-256 key; YubiKey PIV comes later and
+//! changes only where the key lives.
+
+use proto::vault::{
+    AdminDelete, AdminGet, AdminList, AdminPut, AdminSimple, AdminUnseal, UnsealKind, VaultMsg,
+};
+use proto::{SecretBytes, SecretName};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::process::ExitCode;
+use vaultd::tls::Client;
+use zeroize::Zeroizing;
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|get NAME [VERSION]|delete NAME|list [PREFIX]"
+    );
+    ExitCode::from(2)
+}
+
+fn rid() -> [u8; 16] {
+    crypto::rng::array()
+}
+
+fn unhex(s: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(s.len() / 2));
+    for [h, l] in s.as_bytes().as_chunks::<2>().0 {
+        let hi = char::from(*h).to_digit(16)?;
+        let lo = char::from(*l).to_digit(16)?;
+        out.push(u8::try_from(hi.checked_mul(16)?.checked_add(lo)?).ok()?);
+    }
+    Some(out)
+}
+
+fn read_stdin() -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut buf = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take(
+            u64::try_from(proto::MAX_SECRET)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > proto::MAX_SECRET {
+        return Err("value too large".into());
+    }
+    Ok(buf)
+}
+
+fn keygen(prefix: &str) -> Result<(), String> {
+    let (key, spki) = vaultd::pki::generate_admin_key().map_err(|e| e.to_string())?;
+    let key_path = format!("{prefix}.key");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(&key_path)
+        .and_then(|mut f| f.write_all(&key))
+        .map_err(|e| format!("{key_path}: {e}"))?;
+    std::fs::write(format!("{prefix}.spki"), spki).map_err(|e| e.to_string())?;
+    println!("wrote {key_path} (keep private) and {prefix}.spki (give to the vault operator)");
+    Ok(())
+}
+
+struct Conn {
+    addr: String,
+    name: String,
+    ca: String,
+    cert: String,
+    key: String,
+}
+
+fn env(k: &str) -> String {
+    std::env::var(k).unwrap_or_default()
+}
+
+fn connect(c: &Conn) -> Result<Client, String> {
+    let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let key = Zeroizing::new(read(&c.key)?);
+    let cfg = vaultd::tls::client_config(&read(&c.ca)?, &read(&c.cert)?, &key)
+        .map_err(|e| e.to_string())?;
+    let tcp = TcpStream::connect(&c.addr).map_err(|e| format!("{}: {e}", c.addr))?;
+    Client::connect(tcp, cfg, &c.name).map_err(|e| format!("handshake: {e}"))
+}
+
+fn show(reply: VaultMsg) -> Result<(), String> {
+    match reply {
+        VaultMsg::AdminOk(_) => println!("ok"),
+        VaultMsg::AdminStatusInfo(s) => println!(
+            "{} counter={}",
+            if s.sealed { "sealed" } else { "unsealed" },
+            s.counter
+        ),
+        VaultMsg::AdminSecretValue(v) => {
+            let mut out = std::io::stdout().lock();
+            out.write_all(v.value.expose()).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            eprintln!("(version {})", v.version);
+        }
+        VaultMsg::AdminListResult(l) => {
+            for e in l.entries {
+                println!("{}\t{}", e.name.as_str(), e.latest_version);
+            }
+        }
+        VaultMsg::Error(e) => return Err(format!("vault error {}", e.code.0)),
+        other => return Err(format!("unexpected reply {:?}", other.msg_type())),
+    }
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<Option<()>, String> {
+    let mut c = Conn {
+        addr: env("OPENVAULT_ADDR"),
+        name: env("OPENVAULT_NAME"),
+        ca: env("OPENVAULT_CA"),
+        cert: env("OPENVAULT_CERT"),
+        key: env("OPENVAULT_KEY"),
+    };
+    let mut rest = args;
+    while let [flag, val, tail @ ..] = rest {
+        let slot = match flag.as_str() {
+            "-H" => &mut c.addr,
+            "-N" => &mut c.name,
+            "-c" => &mut c.ca,
+            "-C" => &mut c.cert,
+            "-K" => &mut c.key,
+            _ => break,
+        };
+        val.clone_into(slot);
+        rest = tail;
+    }
+    let name = |s: &String| SecretName::new(s).map_err(|_| format!("bad secret name {s:?}"));
+    let req = match rest {
+        [cmd, prefix] if cmd == "keygen" => return keygen(prefix).map(Some),
+        [cmd] if cmd == "status" => VaultMsg::AdminStatus(AdminSimple { request_id: rid() }),
+        [cmd] if cmd == "unseal" => {
+            let input = read_stdin()?;
+            let text = std::str::from_utf8(&input).map_err(|_| "share is not hex")?;
+            let share = unhex(text).ok_or("share is not hex")?;
+            VaultMsg::AdminUnseal(AdminUnseal {
+                request_id: rid(),
+                kind: UnsealKind::Share,
+                material: SecretBytes::from_slice(&share),
+            })
+        }
+        [cmd, n] if cmd == "put" => VaultMsg::AdminPut(AdminPut {
+            request_id: rid(),
+            name: name(n)?,
+            value: SecretBytes::from_slice(&read_stdin()?),
+        }),
+        [cmd, n, rest @ ..] if cmd == "get" && rest.len() <= 1 => VaultMsg::AdminGet(AdminGet {
+            request_id: rid(),
+            name: name(n)?,
+            version: match rest.first() {
+                Some(v) => Some(v.parse().map_err(|_| "bad version")?),
+                None => None,
+            },
+        }),
+        [cmd, n] if cmd == "delete" => VaultMsg::AdminDelete(AdminDelete {
+            request_id: rid(),
+            name: name(n)?,
+        }),
+        [cmd, rest @ ..] if cmd == "list" && rest.len() <= 1 => VaultMsg::AdminList(AdminList {
+            request_id: rid(),
+            prefix: rest.first().cloned().unwrap_or_default(),
+        }),
+        _ => return Ok(None),
+    };
+    let mut client = connect(&c)?;
+    let reply = client.call(&req).map_err(|e| e.to_string())?;
+    show(reply).map(Some)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(Some(())) => ExitCode::SUCCESS,
+        Ok(None) => usage(),
+        Err(e) => {
+            eprintln!("vaultctl: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

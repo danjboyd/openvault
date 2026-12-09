@@ -794,6 +794,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvault-vaultctl"
+version = "0.0.1"
+dependencies = [
+ "openvault-crypto",
+ "openvault-proto",
+ "openvault-vaultd",
+ "zeroize",
+]
+
+[[package]]
 name = "openvault-vaultd"
 version = "0.0.1"
 dependencies = [

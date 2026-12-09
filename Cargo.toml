@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/crypto", "crates/memlock", "crates/vaultd"]
+members = ["crates/proto", "crates/crypto", "crates/memlock", "crates/vaultd", "crates/vaultctl"]
 
 [workspace.package]
 version = "0.0.1"
