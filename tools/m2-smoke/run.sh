@@ -1,0 +1,72 @@
+#!/bin/sh
+# M2 end-to-end smoke with the real binaries (OpenBSD build VM or Linux):
+# vaultd serve (privsep), vaultctl enroll/approve/policy/rotate/revoke,
+# vault-agent enroll + run, and a C program linked against libvaultclient.
+# Usage: tools/m2-smoke/run.sh TARGETDIR   (after cargo build --release --workspace)
+set -eu
+B=${1:?target/release dir}
+R=$(cd "$(dirname "$0")" && pwd)
+W=$(mktemp -d /tmp/ov-m2.XXXXXX)
+PORT=17543
+cd "$W"
+SUDO=doas; command -v doas >/dev/null || SUDO=sudo
+AGENT=
+cleanup() {
+    [ -n "$AGENT" ] && kill "$AGENT" 2>/dev/null
+    $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
+    sleep 1
+    $SUDO rm -rf "$W"
+}
+trap cleanup EXIT
+
+"$B/vaultctl" keygen alice >/dev/null
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -o "$W/out" > init.out
+$SUDO chown -R "$(id -u)" "$W/out" init.out
+export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
+    OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
+$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT > $W/serve.log 2>&1 < /dev/null &"
+sleep 2
+grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
+grep '^share' init.out | sed -n 2p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
+
+echo "--- policy, secret, enrollment"
+# Native libraries Rust's std needs (from rustc --print native-static-libs).
+case $(uname) in
+OpenBSD) LIBS="-lc -lm -lutil -lexecinfo -lpthread -lc++abi" ;;
+*) LIBS="-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc" ;;
+esac
+cc -O2 -I"$R/../../crates/client-ffi/include" -o fetch "$R/fetch.c" "$B/libvaultclient.a" $LIBS
+ME=$(id -un)
+APP=""; [ "$(uname)" = Linux ] && APP=" app \"$W/fetch\""
+cat > policy.conf <<P
+secret "app/key" {
+    allow host web01 account "$ME"$APP tier T3
+    lease soft 5m hard 1h
+}
+P
+"$B/vaultctl" policy policy.conf
+printf 'hunter2' | "$B/vaultctl" put app/key
+"$B/vaultctl" enroll web01 > enroll.out
+ID=$(awk '$1=="id"{print $2}' enroll.out); CODE=$(awk '$1=="code"{print $2}' enroll.out)
+"$B/vault-agent" -d "$W/agent" enroll "$ID" "$CODE"
+"$B/vaultctl" pending
+"$B/vaultctl" approve "$ID"
+
+echo "--- agent"
+mkdir -p "$W/run"
+nohup "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D > agent.log 2>&1 < /dev/null &
+AGENT=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$W/run/agent.sock" ] && break; sleep 0.5; done
+sleep 1
+export OPENVAULT_AGENT_SOCKET=$W/run/agent.sock
+./fetch app/key
+./fetch app/nope || true
+echo "--- rotate (agent must drop its cached copy)"
+printf 'hunter3' | "$B/vaultctl" rotate app/key
+sleep 0.5
+./fetch app/key
+echo "--- revoke"
+"$B/vaultctl" revoke "$ID"
+sleep 0.5
+./fetch app/key || true
+echo "--- logs"; cat agent.log; cat serve.log

@@ -785,6 +785,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvault-client-ffi"
+version = "0.0.1"
+dependencies = [
+ "openvault-client",
+ "openvault-proto",
+]
+
+[[package]]
 name = "openvault-crypto"
 version = "0.0.1"
 dependencies = [
