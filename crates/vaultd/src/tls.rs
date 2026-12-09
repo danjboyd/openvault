@@ -7,7 +7,9 @@
 //! `admin:<name>`. Agent connections arrive with enrollment (M2/M3).
 
 use crate::admin::State;
+use crate::ipc::KeeperClient;
 use crate::pki::ADMIN_URI_PREFIX;
+use crate::storage::Storage;
 use proto::frame::{self, HEADER_LEN};
 use proto::vault::{Error as ErrMsg, ErrorCode, VaultMsg};
 use rustls::crypto::{CryptoProvider, aws_lc_rs as prov};
@@ -154,16 +156,66 @@ fn send(w: &mut impl Write, msg: &VaultMsg) -> std::io::Result<()> {
     w.flush()
 }
 
+/// What the TLS frontend hands each authenticated request to: the keeper,
+/// in-process ([`State`]) or over its channel ([`KeeperClient`]).
+pub trait AdminHandler {
+    /// Handle one request frame from `admin`; return the response frame.
+    /// An error stops the frontend (the vault halted or the keeper is gone).
+    ///
+    /// # Errors
+    /// I/O-style errors that end the connection and the frontend.
+    fn handle_frame(
+        &mut self,
+        admin: &str,
+        frame: &[u8],
+        now: u64,
+    ) -> std::io::Result<Zeroizing<Vec<u8>>>;
+}
+
+impl<S: Storage> AdminHandler for State<S> {
+    fn handle_frame(
+        &mut self,
+        admin: &str,
+        frame: &[u8],
+        now: u64,
+    ) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        if self.is_halted() {
+            return Err(std::io::Error::other("vault halted"));
+        }
+        let reply = match VaultMsg::decode_frame(frame) {
+            Ok(req) => self.handle(admin, req, now),
+            Err(_) => VaultMsg::Error(ErrMsg {
+                request_id: [0; 16],
+                code: ErrorCode::BAD_REQUEST,
+            }),
+        };
+        reply
+            .encode_frame()
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
+    }
+}
+
+impl<T: Read + Write> AdminHandler for KeeperClient<T> {
+    fn handle_frame(
+        &mut self,
+        admin: &str,
+        frame: &[u8],
+        _now: u64,
+    ) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        self.admin(admin, frame).map_err(std::io::Error::other)
+    }
+}
+
 /// Serve one admin connection until EOF, error or timeout. The handshake,
-/// the certificate check and every request run here; `state` is shared
+/// the certificate check and every request run here; `handler` is shared
 /// with other connections, one request at a time.
 ///
 /// # Errors
 /// I/O and TLS errors (the connection is dropped).
-pub fn serve(
+pub fn serve<H: AdminHandler + ?Sized>(
     tcp: TcpStream,
     cfg: Arc<ServerConfig>,
-    state: &Mutex<State>,
+    handler: &Mutex<H>,
     now: impl Fn() -> u64,
 ) -> std::io::Result<()> {
     tcp.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -180,23 +232,14 @@ pub fn serve(
         .and_then(|c| admin_name(c))
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
     while let Some(buf) = read_frame(&mut tls)? {
-        let reply = match VaultMsg::decode_frame(&buf) {
-            Ok(req) => {
-                let mut st = state
-                    .lock()
-                    .map_err(|_| std::io::Error::other("state lock"))?;
-                if st.is_halted() {
-                    // Fail closed: stop serving; the operator restarts vaultd.
-                    return Err(std::io::Error::other("vault halted"));
-                }
-                st.handle(&admin, req, now())
-            }
-            Err(_) => VaultMsg::Error(ErrMsg {
-                request_id: [0; 16],
-                code: ErrorCode::BAD_REQUEST,
-            }),
+        let reply = {
+            let mut h = handler
+                .lock()
+                .map_err(|_| std::io::Error::other("handler lock"))?;
+            h.handle_frame(&admin, &buf, now())?
         };
-        send(&mut tls, &reply)?;
+        tls.write_all(&reply)?;
+        tls.flush()?;
     }
     tls.conn.send_close_notify();
     let _ = tls.conn.complete_io(&mut tls.sock);

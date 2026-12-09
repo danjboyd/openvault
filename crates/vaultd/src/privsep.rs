@@ -1,0 +1,268 @@
+//! Process separation (spec § vaultd server, docs/m1-plan.md step 5).
+//!
+//! `vaultd serve` is the parent. It binds the listening socket, creates two
+//! socketpairs and re-executes itself once per role, passing each child its
+//! channels as stdin and stdout (so no file-descriptor plumbing needs
+//! `unsafe`):
+//!
+//! | role     | stdin                 | stdout            | restrictions (OpenBSD) |
+//! | -------- | --------------------- | ----------------- | ---------------------- |
+//! | store    | channel to keeper     | /dev/null         | unveil data dir `rwc`; `pledge("stdio rpath wpath cpath flock")` |
+//! | keeper   | channel to frontend   | channel to store  | `pledge("stdio")` before reading anything |
+//! | frontend | listening TCP socket  | channel to keeper | reads its TLS files, then `pledge("stdio inet")` |
+//!
+//! Every child disables core dumps and locks its memory first. If any child
+//! exits, the parent stops the others and starts a fresh set after a pause:
+//! the vault comes back sealed, which is the fail-closed outcome the spec
+//! asks for ("the parent restarts that child"). Restarting only the failed
+//! child would need re-unsealing anyway when it is the keeper, and a
+//! restarted store must be re-verified by the keeper, so M1 restarts the set.
+//! Policy, attest and logger children arrive in M2/M3.
+
+use crate::admin::State;
+use crate::ipc::{Channel, KeeperClient, StoreClient, serve_keeper, serve_store};
+use crate::service::{CA_CERT, ROOT_PUB, SealedVault, TLS_CERT, TLS_KEY};
+use crate::store::Store;
+use crate::tls;
+use crypto::sign::DualPublicKey;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Stack size for frontend connection threads; small so `mlockall` fits.
+const THREAD_STACK: usize = 256 * 1024;
+/// Concurrent admin connections; more are refused.
+const MAX_CONNECTIONS: usize = 16;
+/// Pause before restarting the process set.
+const RESTART_DELAY: Duration = Duration::from_secs(1);
+
+type Res = Result<(), String>;
+
+/// The current time in seconds.
+#[must_use]
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Core dumps off and memory locked; refuse to continue unless `dev`.
+///
+/// # Errors
+/// The hardening failure, when `dev` is false.
+pub fn harden(role: &str, dev: bool) -> Res {
+    match sandbox::harden() {
+        Ok(()) => Ok(()),
+        Err(e) if dev => {
+            eprintln!("vaultd[{role}]: WARNING: {e}; continuing because of -D (development only)");
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "{e}: run as root or raise the memlock limit (-D skips this, development only)"
+        )),
+    }
+}
+
+fn restrict(res: Result<(), sandbox::Error>) -> Res {
+    match res {
+        Ok(()) | Err(sandbox::Error::Unsupported) => Ok(()),
+        Err(e) => Err(format!("sandbox: {e}")),
+    }
+}
+
+fn stdin_fd() -> Result<OwnedFd, String> {
+    std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| format!("stdin: {e}"))
+}
+
+fn stdout_fd() -> Result<OwnedFd, String> {
+    std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| format!("stdout: {e}"))
+}
+
+/// The store child.
+///
+/// # Errors
+/// Startup, sandbox or channel failures.
+pub fn run_store(dir: &Path, dev: bool) -> Res {
+    harden("store", dev)?;
+    let path = dir.to_str().ok_or("data directory path is not UTF-8")?;
+    restrict(sandbox::unveil(path, "rwc").and_then(|()| sandbox::unveil_lock()))?;
+    restrict(sandbox::pledge("stdio rpath wpath cpath flock"))?;
+    let pk = std::fs::read(dir.join(ROOT_PUB)).map_err(|e| format!("{ROOT_PUB}: {e}"))?;
+    let pk = DualPublicKey::decode(&pk).map_err(|_| "root.pub is malformed")?;
+    let mut store = Store::open(dir, &pk).map_err(|e| format!("store: {e}"))?;
+    let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
+    serve_store(&mut chan, &mut store).map_err(|e| format!("store channel: {e}"))
+}
+
+/// The keeper child: no filesystem, no network, ever.
+///
+/// # Errors
+/// Startup, sandbox or channel failures.
+pub fn run_keeper(dev: bool) -> Res {
+    harden("keeper", dev)?;
+    restrict(sandbox::pledge("stdio"))?;
+    let store = StoreClient::new(UnixStream::from(stdout_fd()?));
+    let sealed = SealedVault::with_storage(store).map_err(|e| format!("keeper: {e}"))?;
+    let mut state = State::Sealed(sealed);
+    let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
+    serve_keeper(&mut chan, &mut state, now).map_err(|e| format!("keeper channel: {e}"))?;
+    if state.is_halted() {
+        // Fail closed; the parent restarts the set, sealed.
+        std::process::abort();
+    }
+    Ok(())
+}
+
+/// The frontend child: TLS and framing only.
+///
+/// # Errors
+/// Startup, sandbox or TLS configuration failures.
+pub fn run_frontend(dir: &Path, dev: bool) -> Res {
+    harden("frontend", dev)?;
+    let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{f}: {e}"));
+    let cfg = tls::server_config(&read(CA_CERT)?, &read(TLS_CERT)?, &read(TLS_KEY)?)
+        .map_err(|e| e.to_string())?;
+    restrict(sandbox::pledge("stdio inet"))?;
+    let listener = TcpListener::from(stdin_fd()?);
+    let keeper = Arc::new(Mutex::new(KeeperClient::new(
+        UnixStream::from(stdout_fd()?),
+    )));
+    let active = Arc::new(AtomicUsize::new(0));
+    for conn in listener.incoming() {
+        let Ok(tcp) = conn else { continue };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (cfg, keeper, slot) = (cfg.clone(), keeper.clone(), active.clone());
+        let spawned = std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(move || connection(tcp, cfg, &keeper, &slot));
+        if spawned.is_err() {
+            active.fetch_sub(1, Ordering::SeqCst);
+            eprintln!("vaultd[frontend]: cannot start a connection thread");
+        }
+    }
+    Ok(())
+}
+
+fn connection(
+    tcp: TcpStream,
+    cfg: Arc<rustls::ServerConfig>,
+    keeper: &Mutex<KeeperClient<UnixStream>>,
+    slot: &AtomicUsize,
+) {
+    let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let res = tls::serve(tcp, cfg, keeper, now);
+    slot.fetch_sub(1, Ordering::SeqCst);
+    if let Err(e) = res {
+        eprintln!("vaultd[frontend]: {peer}: {e}");
+        if e.kind() == std::io::ErrorKind::Other {
+            // The keeper is gone or halted: stop so the parent restarts the set.
+            std::process::exit(1);
+        }
+    }
+}
+
+fn spawn(exe: &Path, args: &[String], stdin: OwnedFd, stdout: Stdio) -> Result<Child, String> {
+    Command::new(exe)
+        .args(args)
+        .stdin(Stdio::from(stdin))
+        .stdout(stdout)
+        .spawn()
+        .map_err(|e| format!("spawn {args:?}: {e}"))
+}
+
+fn start_set(
+    exe: &Path,
+    dir: &str,
+    listener: &TcpListener,
+    dev: bool,
+) -> Result<Vec<Child>, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let (front_k, keeper_f) = UnixStream::pair().map_err(io)?;
+    let (keeper_s, store_k) = UnixStream::pair().map_err(io)?;
+    let dev_flag: &[&str] = if dev { &["-D"] } else { &[] };
+    let with = |base: &[&str]| -> Vec<String> {
+        base.iter()
+            .chain(dev_flag)
+            .map(|s| (*s).to_owned())
+            .collect()
+    };
+    let s = with(&["role", "store", "-d", dir]);
+    let k = with(&["role", "keeper"]);
+    let f = with(&["role", "frontend", "-d", dir]);
+    let mut kids = Vec::new();
+    kids.push(spawn(exe, &s, OwnedFd::from(store_k), Stdio::null())?);
+    kids.push(spawn(
+        exe,
+        &k,
+        OwnedFd::from(keeper_f),
+        Stdio::from(OwnedFd::from(keeper_s)),
+    )?);
+    let lfd = OwnedFd::from(listener.try_clone().map_err(io)?);
+    kids.push(spawn(exe, &f, lfd, Stdio::from(OwnedFd::from(front_k)))?);
+    Ok(kids)
+}
+
+fn stop_set(kids: &mut [Child]) {
+    for c in kids.iter_mut() {
+        let _ = c.kill();
+    }
+    for c in kids.iter_mut() {
+        let _ = c.wait();
+    }
+}
+
+/// The parent: start the children and restart the set when any exits.
+///
+/// # Errors
+/// Startup failures (bind, spawn).
+pub fn run_parent(dir: &Path, listen: &str, dev: bool) -> Res {
+    harden("parent", dev)?;
+    let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+    let dir_s = dir.to_str().ok_or("data directory path is not UTF-8")?;
+    let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+    restrict(sandbox::pledge("stdio rpath proc exec"))?;
+    eprintln!("vaultd: listening on {listen}; starting store, keeper, frontend (sealed)");
+    loop {
+        let mut kids = start_set(&exe, dir_s, &listener, dev)?;
+        loop {
+            if kids
+                .iter_mut()
+                .any(|c| c.try_wait().map_or(true, |s| s.is_some()))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // Let a cascade settle so the log names everything that went down.
+        std::thread::sleep(Duration::from_millis(200));
+        let gone: Vec<String> = ["store", "keeper", "frontend"]
+            .iter()
+            .zip(kids.iter_mut())
+            .filter_map(|(role, c)| match c.try_wait() {
+                Ok(Some(st)) => Some(format!("{role} ({st})")),
+                Ok(None) => None,
+                Err(_) => Some(format!("{role} (unknown)")),
+            })
+            .collect();
+        eprintln!(
+            "vaultd: exited: {}; restarting all children (vault will be sealed)",
+            gone.join(", ")
+        );
+        stop_set(&mut kids);
+        std::thread::sleep(RESTART_DELAY);
+    }
+}
