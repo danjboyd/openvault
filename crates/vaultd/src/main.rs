@@ -2,8 +2,13 @@
 //!
 //! ```text
 //! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]
-//! vaultd serve -d DIR -l ADDR:PORT
+//! vaultd serve -d DIR -l ADDR:PORT [-D]
 //! ```
+//!
+//! `serve` disables core dumps and locks all memory first, and refuses to
+//! run if it cannot (`-D`, for development only, continues with a warning).
+//! On OpenBSD it then unveils only DIR and pledges
+//! `stdio rpath wpath cpath inet` before accepting connections.
 //!
 //! `init` runs the key ceremony, prints one share per line (hand each to its
 //! holder, then clear the terminal), and issues the first admin
@@ -20,6 +25,9 @@ use vaultd::admin::State;
 use vaultd::service::{self, CA_CERT, SealedVault, TLS_CERT, TLS_KEY};
 use vaultd::tls;
 
+/// Stack size for connection threads; small so `mlockall(MCL_FUTURE)` fits.
+const THREAD_STACK: usize = 256 * 1024;
+
 /// Concurrent admin connections served at once; more are refused.
 const MAX_CONNECTIONS: usize = 16;
 
@@ -31,7 +39,7 @@ fn now() -> u64 {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]\n       vaultd serve -d DIR -l ADDR:PORT"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]\n       vaultd serve -d DIR -l ADDR:PORT [-D]"
     );
     ExitCode::from(2)
 }
@@ -56,12 +64,17 @@ struct Opts {
     admins: Vec<(String, PathBuf)>,
     out: Option<PathBuf>,
     listen: Option<String>,
+    dev: bool,
 }
 
 fn parse(args: &[String]) -> Option<Opts> {
     let mut o = Opts::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        if flag == "-D" {
+            o.dev = true;
+            continue;
+        }
         let val = it.next()?;
         match flag.as_str() {
             "-d" => o.dir = Some(PathBuf::from(val)),
@@ -128,12 +141,23 @@ fn serve(o: &Opts) -> Result<(), String> {
     let (Some(dir), Some(listen)) = (&o.dir, &o.listen) else {
         return Err("serve needs -d and -l".into());
     };
+    if let Err(e) = sandbox::harden() {
+        if !o.dev {
+            return Err(format!(
+                "{e}: run as root or raise the memlock limit (-D skips this, development only)"
+            ));
+        }
+        eprintln!(
+            "vaultd: WARNING: {e}; continuing because of -D. Secrets may reach swap or core files."
+        );
+    }
     let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{f}: {e}"));
     let cfg = tls::server_config(&read(CA_CERT)?, &read(TLS_CERT)?, &read(TLS_KEY)?)
         .map_err(|e| e.to_string())?;
     let sealed = SealedVault::open(dir).map_err(|e| e.to_string())?;
     let state = Arc::new(Mutex::new(State::Sealed(sealed)));
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+    restrict(dir)?;
     eprintln!("vaultd: sealed, listening on {listen}");
     let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
@@ -142,21 +166,40 @@ fn serve(o: &Opts) -> Result<(), String> {
             active.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (cfg, state, active) = (cfg.clone(), state.clone(), active.clone());
-        std::thread::spawn(move || {
-            let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-            if let Err(e) = tls::serve(tcp, cfg, &state, now) {
-                eprintln!("vaultd: {peer}: {e}");
-            }
+        let (cfg, state, slot) = (cfg.clone(), state.clone(), active.clone());
+        let spawned = std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(move || {
+                let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                if let Err(e) = tls::serve(tcp, cfg, &state, now) {
+                    eprintln!("vaultd: {peer}: {e}");
+                }
+                slot.fetch_sub(1, Ordering::SeqCst);
+                // Fail closed: a halted vault exits so the operator restarts it.
+                if state.lock().map_or(true, |s| s.is_halted()) {
+                    eprintln!("vaultd: halted after a failed write; exiting");
+                    std::process::abort();
+                }
+            });
+        if spawned.is_err() {
             active.fetch_sub(1, Ordering::SeqCst);
-            // Fail closed: a halted vault exits so the operator restarts it.
-            if state.lock().map_or(true, |s| s.is_halted()) {
-                eprintln!("vaultd: halted after a failed write; exiting");
-                std::process::abort();
-            }
-        });
+            eprintln!("vaultd: cannot start a connection thread");
+        }
     }
     Ok(())
+}
+
+/// OpenBSD: see only the data directory, and only the syscalls serving needs.
+/// Elsewhere this is a no-op until seccomp and Landlock arrive.
+fn restrict(dir: &std::path::Path) -> Result<(), String> {
+    let path = dir.to_str().ok_or("data directory path is not UTF-8")?;
+    let res = sandbox::unveil(path, "rwc")
+        .and_then(|()| sandbox::unveil_lock())
+        .and_then(|()| sandbox::pledge("stdio rpath wpath cpath inet"));
+    match res {
+        Ok(()) | Err(sandbox::Error::Unsupported) => Ok(()),
+        Err(e) => Err(format!("sandbox: {e}")),
+    }
 }
 
 fn main() -> ExitCode {

@@ -22,6 +22,7 @@ workspace = true
 openvault-crypto = { path = "../crypto" }
 openvault-memlock = { path = "../memlock" }
 openvault-proto = { path = "../proto" }
+openvault-sandbox = { path = "../sandbox" }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }

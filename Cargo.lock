@@ -794,6 +794,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvault-sandbox"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "openvault-vaultctl"
 version = "0.0.1"
 dependencies = [
@@ -810,6 +817,7 @@ dependencies = [
  "openvault-crypto",
  "openvault-memlock",
  "openvault-proto",
+ "openvault-sandbox",
  "proptest",
  "rcgen",
  "rustls",
