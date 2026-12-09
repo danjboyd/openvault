@@ -200,6 +200,12 @@ impl Vault {
         }
     }
 
+    /// Whether a failed write has halted the vault.
+    #[must_use]
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
     fn live(&self) -> Result<()> {
         if self.halted {
             Err(ServiceError::Halted)
