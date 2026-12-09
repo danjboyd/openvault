@@ -37,7 +37,9 @@ use std::time::Duration;
 /// Stack size for frontend connection threads; small so `mlockall` fits.
 const THREAD_STACK: usize = 256 * 1024;
 /// Concurrent admin connections; more are refused.
-const MAX_CONNECTIONS: usize = 16;
+// Agent sessions are long-lived (one per host), so this bounds hosts plus
+// admin connections. Each thread's stack is locked memory (mlockall).
+const MAX_CONNECTIONS: usize = 128;
 /// Pause before restarting the process set.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -197,16 +199,17 @@ pub fn run_frontend(dir: &Path, dev: bool) -> Res {
         UnixStream::from(stdout_fd()?),
     )));
     let active = Arc::new(AtomicUsize::new(0));
+    let hub = Arc::new(tls::Hub::default());
     for conn in listener.incoming() {
         let Ok(tcp) = conn else { continue };
         if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             active.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (cfg, keeper, slot) = (cfg.clone(), keeper.clone(), active.clone());
+        let (cfg, keeper, slot, hub) = (cfg.clone(), keeper.clone(), active.clone(), hub.clone());
         let spawned = std::thread::Builder::new()
             .stack_size(THREAD_STACK)
-            .spawn(move || connection(tcp, cfg, &keeper, &slot));
+            .spawn(move || connection(tcp, cfg, &keeper, &hub, &slot));
         if spawned.is_err() {
             active.fetch_sub(1, Ordering::SeqCst);
             eprintln!("vaultd[frontend]: cannot start a connection thread");
@@ -219,10 +222,11 @@ fn connection(
     tcp: TcpStream,
     cfg: Arc<rustls::ServerConfig>,
     keeper: &Mutex<KeeperClient<UnixStream>>,
+    hub: &tls::Hub,
     slot: &AtomicUsize,
 ) {
     let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let res = tls::serve(tcp, cfg, keeper, now);
+    let res = tls::serve(tcp, cfg, keeper, hub, now);
     slot.fetch_sub(1, Ordering::SeqCst);
     if let Err(e) = res {
         eprintln!("vaultd[frontend]: {peer}: {e}");

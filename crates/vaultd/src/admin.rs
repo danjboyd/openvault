@@ -6,16 +6,19 @@
 //! per-admin roles and the multi-admin approval flow (`NEEDS_APPROVAL`) come
 //! with the policy engine in M2.
 
+use crate::agents::{Agents, Attest, Fetched, is_reserved};
 use crate::keeper::{KeeperError, Progress};
+use crate::session::{Principal, Push, Target};
 use crate::service::{SealedVault, ServiceError, Vault};
 use crate::storage::Storage;
 use crate::store::Store;
 use crate::store::StoreError;
-use proto::SecretBytes;
 use proto::vault::{
-    AdminListResult, AdminOk, AdminSecretValue, AdminStatusInfo, Error as ErrMsg, ErrorCode,
-    ListEntry, NodeRole, UnsealKind, VaultMsg,
+    AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminSecretValue,
+    AdminStatusInfo, AttestChallenge, CertIssue, Error as ErrMsg, ErrorCode, Invalidate,
+    InvalidateEntry, ListEntry, NodeRole, Revoked, UnsealKind, VaultMsg,
 };
+use proto::{SecretBytes, SecretName};
 
 /// Names per `ADMIN_LIST` page. The largest entry is 2 + 255 + 8 bytes, so a
 /// full page stays under the 128 KiB frame limit.
@@ -33,8 +36,8 @@ pub const NO_POLICY: [u8; 32] = [0u8; 32];
 pub enum State<S: Storage = Store> {
     /// Waiting for unseal shares.
     Sealed(SealedVault<S>),
-    /// Serving.
-    Unsealed(Vault<S>),
+    /// Serving, with the keeper's agent state.
+    Unsealed(Vault<S>, Agents),
     /// Transitional placeholder while ownership moves; never observed.
     Poisoned,
 }
@@ -47,7 +50,9 @@ fn code_for(e: ServiceError) -> ErrorCode {
     match e {
         ServiceError::NotFound | ServiceError::Store(StoreError::NotFound) => ErrorCode::NOT_FOUND,
         ServiceError::Keeper(KeeperError::BadShare | KeeperError::WrongKey) => ErrorCode::DENIED,
-        ServiceError::Store(StoreError::Conflict | StoreError::Invalid) => ErrorCode::BAD_REQUEST,
+        ServiceError::Store(StoreError::Conflict | StoreError::Invalid) | ServiceError::Policy => {
+            ErrorCode::BAD_REQUEST
+        }
         ServiceError::NotInitialised => ErrorCode::SEALED,
         _ => ErrorCode::INTERNAL,
     }
@@ -57,44 +62,90 @@ impl<S: Storage> State<S> {
     /// Whether the vault is serving.
     #[must_use]
     pub fn is_unsealed(&self) -> bool {
-        matches!(self, Self::Unsealed(_))
+        matches!(self, Self::Unsealed(..))
     }
 
     /// Whether a write failed after its append and the vault must restart.
     #[must_use]
     pub fn is_halted(&self) -> bool {
-        matches!(self, Self::Unsealed(v) if v.is_halted())
+        matches!(self, Self::Unsealed(v, _) if v.is_halted())
     }
 
-    /// Handle one admin request from authenticated admin `_admin`.
-    pub fn handle(&mut self, _admin: &str, req: VaultMsg, now: u64) -> VaultMsg {
-        match req {
+    /// The unsealed vault, if any (tests and in-process callers).
+    pub fn vault_mut(&mut self) -> Option<&mut Vault<S>> {
+        match self {
+            Self::Unsealed(v, _) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Handle one admin request (no pushes); kept for callers and tests that
+    /// only speak the admin protocol.
+    pub fn handle(&mut self, admin: &str, req: VaultMsg, now: u64) -> VaultMsg {
+        self.dispatch(&Principal::Admin(admin.to_owned()), req, now).0
+    }
+
+    /// Handle one request from `who`; returns the reply and any pushes.
+    pub fn dispatch(&mut self, who: &Principal, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
+        match who {
+            Principal::Admin(_) if is_admin_msg(&req) => self.admin(req, now),
+            Principal::Agent(id) => (self.agent(Some(*id), req, now), Vec::new()),
+            Principal::Anonymous => (self.agent(None, req, now), Vec::new()),
+            Principal::Admin(_) => (err(*req.request_id(), ErrorCode::BAD_REQUEST), Vec::new()),
+        }
+    }
+
+    /// The frontend saw one enrollment on two live sessions from different
+    /// addresses: revoke it and tell its sessions (spec § Moves, clones).
+    pub fn clone_detected(&mut self, id: &[u8; 16], now: u64) -> Vec<Push> {
+        let Self::Unsealed(v, _) = self else {
+            return Vec::new();
+        };
+        match Agents::revoke(v, id, now) {
+            Ok(()) => revoked_push(*id).into_iter().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn admin(&mut self, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
+        let rid = *req.request_id();
+        if let Some(name) = admin_target_name(&req)
+            && is_reserved(name)
+        {
+            return (err(rid, ErrorCode::DENIED), Vec::new());
+        }
+        let mut pushes = Vec::new();
+        let ok = || VaultMsg::AdminOk(AdminOk { request_id: rid });
+        let reply = match req {
             VaultMsg::AdminStatus(m) => self.status(m.request_id),
             VaultMsg::AdminUnseal(m) => self.unseal(m.request_id, m.kind, m.material.expose()),
-            VaultMsg::AdminPut(m) | VaultMsg::AdminRotate(m) => {
-                self.with_vault(m.request_id, |v| {
-                    v.put(&m.name, m.value.expose(), NO_POLICY, now).map(|_| {
-                        VaultMsg::AdminOk(AdminOk {
-                            request_id: m.request_id,
-                        })
-                    })
-                })
+            VaultMsg::AdminPut(m) => {
+                self.with_vault(rid, |v, _| v.put(&m.name, m.value.expose(), NO_POLICY, now).map(|_| ok()))
             }
-            VaultMsg::AdminDelete(m) => self.with_vault(m.request_id, |v| {
-                v.delete(&m.name, now).map(|_| {
-                    VaultMsg::AdminOk(AdminOk {
-                        request_id: m.request_id,
-                    })
-                })
-            }),
-            VaultMsg::AdminGet(m) if !matches!(self, Self::Unsealed(v) if v.admin_get_allowed()) => {
+            VaultMsg::AdminRotate(m) => {
+                let r = self.with_vault(rid, |v, _| {
+                    v.put(&m.name, m.value.expose(), NO_POLICY, now).map(|_| ok())
+                });
+                if matches!(r, VaultMsg::AdminOk(_)) {
+                    pushes.extend(invalidate_push(&m.name));
+                }
+                r
+            }
+            VaultMsg::AdminDelete(m) => {
+                let r = self.with_vault(rid, |v, _| v.delete(&m.name, now).map(|_| ok()));
+                if matches!(r, VaultMsg::AdminOk(_)) {
+                    pushes.extend(invalidate_push(&m.name));
+                }
+                r
+            }
+            VaultMsg::AdminGet(m) if !matches!(self, Self::Unsealed(v, _) if v.admin_get_allowed()) => {
                 // Break-glass reads are off unless vaultd runs with -g.
                 match self {
-                    Self::Unsealed(_) => err(m.request_id, ErrorCode::DENIED),
+                    Self::Unsealed(..) => err(m.request_id, ErrorCode::DENIED),
                     _ => err(m.request_id, ErrorCode::SEALED),
                 }
             }
-            VaultMsg::AdminGet(m) => self.with_vault(m.request_id, |v| {
+            VaultMsg::AdminGet(m) => self.with_vault(rid, |v, _| {
                 v.get(&m.name, m.version).map(|s| {
                     VaultMsg::AdminSecretValue(AdminSecretValue {
                         request_id: m.request_id,
@@ -104,47 +155,156 @@ impl<S: Storage> State<S> {
                     })
                 })
             }),
-            VaultMsg::AdminList(m) => self.with_vault(m.request_id, |v| {
-                // One extra entry tells us whether another page follows.
-                v.list_page(&m.prefix, m.after.as_ref(), LIST_PAGE.saturating_add(1))
-                    .map(|mut entries| {
-                        let more = entries.len() > LIST_PAGE;
-                        entries.truncate(LIST_PAGE);
-                        VaultMsg::AdminListResult(AdminListResult {
-                            request_id: m.request_id,
-                            entries: entries
-                                .into_iter()
-                                .map(|(name, latest_version)| ListEntry {
-                                    name,
-                                    latest_version,
-                                })
-                                .collect(),
-                            more,
-                        })
-                    })
+            VaultMsg::AdminList(m) if is_reserved(&m.prefix) => {
+                VaultMsg::AdminListResult(AdminListResult {
+                    request_id: rid,
+                    entries: Vec::new(),
+                    more: false,
+                })
+            }
+            VaultMsg::AdminList(m) => self.list(&m),
+            VaultMsg::AdminPolicyPush(m) => self.with_vault(rid, |v, a| {
+                // The admin's YubiKey signature over the policy is checked
+                // once admin hardware keys exist (M3); see DECISIONS N11.
+                a.push_policy(v, &m.policy, now).map(|_| ok())
             }),
-            other => match request_id_of(&other) {
-                // Recognised admin operations from later milestones.
-                Some(rid) => err(rid, ErrorCode::UNAVAILABLE),
-                None => err([0; 16], ErrorCode::BAD_REQUEST),
-            },
+            VaultMsg::AdminEnrollBegin(m) => self.with_vault(rid, |v, a| {
+                a.begin(v, &m.hostname, m.max_tier, now).map(|e| {
+                    VaultMsg::AdminEnrollCode(AdminEnrollCode {
+                        request_id: rid,
+                        enrollment_id: e.id,
+                        code: SecretBytes::from_slice(e.code.as_slice()),
+                        expires_at: e.expires,
+                    })
+                })
+            }),
+            VaultMsg::AdminEnrollPending(_) => self.with_vault(rid, |v, _| {
+                Agents::pending(v).map(|entries| {
+                    VaultMsg::AdminEnrollList(AdminEnrollList {
+                        request_id: rid,
+                        entries,
+                    })
+                })
+            }),
+            VaultMsg::AdminEnrollApprove(m) => {
+                self.with_vault(rid, |v, _| Agents::approve(v, &m.id, now).map(|()| ok()))
+            }
+            VaultMsg::AdminEnrollRevoke(m) => {
+                let r = self.with_vault(rid, |v, _| Agents::revoke(v, &m.id, now).map(|()| ok()));
+                if matches!(r, VaultMsg::AdminOk(_)) {
+                    pushes.extend(revoked_push(m.id));
+                }
+                r
+            }
+            // Recognised admin operations from later milestones.
+            _ => err(rid, ErrorCode::UNAVAILABLE),
+        };
+        (reply, pushes)
+    }
+
+    fn agent(&mut self, cert_id: Option<[u8; 16]>, req: VaultMsg, now: u64) -> VaultMsg {
+        let rid = *req.request_id();
+        let Self::Unsealed(v, a) = self else {
+            return err(rid, ErrorCode::SEALED);
+        };
+        match req {
+            VaultMsg::Hello(m) => {
+                let Some(id) = m.enrollment_id else {
+                    return err(rid, ErrorCode::BAD_REQUEST);
+                };
+                // An agent certificate may only renew its own enrollment.
+                if cert_id.is_some_and(|c| c != id) {
+                    return err(rid, ErrorCode::DENIED);
+                }
+                VaultMsg::AttestChallenge(AttestChallenge {
+                    request_id: rid,
+                    nonce: a.challenge(id, now),
+                })
+            }
+            VaultMsg::AttestResponse(m) => {
+                match a.attest(v, &m.nonce, m.kind, &m.quote, &m.enrollment_evidence, now) {
+                    Ok(Attest::Cert(cert_der)) => VaultMsg::CertIssue(CertIssue {
+                        request_id: rid,
+                        cert_der,
+                    }),
+                    Ok(Attest::NeedsApproval) => err(rid, ErrorCode::NEEDS_APPROVAL),
+                    Ok(Attest::Revoked) => err(rid, ErrorCode::REVOKED),
+                    Ok(Attest::Denied) => err(rid, ErrorCode::ATTESTATION_FAILED),
+                    Err(e) => err(rid, code_for(e)),
+                }
+            }
+            VaultMsg::Fetch(m) => {
+                let Some(id) = cert_id else {
+                    return err(rid, ErrorCode::DENIED);
+                };
+                match a.fetch(
+                    v,
+                    &id,
+                    &rid,
+                    &m.name,
+                    m.version,
+                    &m.claims.account,
+                    &m.claims.exe_path,
+                    now,
+                ) {
+                    Ok(Fetched::Secret {
+                        version,
+                        wrapped,
+                        soft_expiry,
+                        hard_expiry,
+                    }) => VaultMsg::Secret(proto::vault::Secret {
+                        request_id: rid,
+                        name: m.name,
+                        version,
+                        wrapped,
+                        soft_expiry,
+                        hard_expiry,
+                    }),
+                    Ok(Fetched::Denied) => err(rid, ErrorCode::DENIED),
+                    Ok(Fetched::Revoked) => err(rid, ErrorCode::REVOKED),
+                    Err(e) => err(rid, code_for(e)),
+                }
+            }
+            _ => err(rid, ErrorCode::BAD_REQUEST),
         }
+    }
+
+    fn list(&mut self, m: &proto::vault::AdminList) -> VaultMsg {
+        self.with_vault(m.request_id, |v, _| {
+            // One extra entry tells us whether another page follows.
+            v.list_page(&m.prefix, m.after.as_ref(), LIST_PAGE.saturating_add(1))
+                .map(|mut entries| {
+                    let more = entries.len() > LIST_PAGE;
+                    entries.truncate(LIST_PAGE);
+                    VaultMsg::AdminListResult(AdminListResult {
+                        request_id: m.request_id,
+                        entries: entries
+                            .into_iter()
+                            .map(|(name, latest_version)| ListEntry {
+                                name,
+                                latest_version,
+                            })
+                            .collect(),
+                        more,
+                    })
+                })
+        })
     }
 
     fn with_vault(
         &mut self,
         rid: [u8; 16],
-        f: impl FnOnce(&mut Vault<S>) -> Result<VaultMsg, ServiceError>,
+        f: impl FnOnce(&mut Vault<S>, &mut Agents) -> Result<VaultMsg, ServiceError>,
     ) -> VaultMsg {
         match self {
-            Self::Unsealed(v) => f(v).unwrap_or_else(|e| err(rid, code_for(e))),
+            Self::Unsealed(v, a) => f(v, a).unwrap_or_else(|e| err(rid, code_for(e))),
             _ => err(rid, ErrorCode::SEALED),
         }
     }
 
     fn status(&mut self, request_id: [u8; 16]) -> VaultMsg {
         let (sealed, counter) = match self {
-            Self::Unsealed(v) => (false, v.root().ok().flatten().map_or(0, |r| r.body.counter)),
+            Self::Unsealed(v, _) => (false, v.root().ok().flatten().map_or(0, |r| r.body.counter)),
             _ => (true, 0),
         };
         VaultMsg::AdminStatusInfo(AdminStatusInfo {
@@ -174,7 +334,7 @@ impl<S: Storage> State<S> {
         };
         match sv.unseal() {
             Ok(v) => {
-                *self = Self::Unsealed(v);
+                *self = Self::Unsealed(v, Agents::new());
                 self.status(rid)
             }
             Err(b) => {
@@ -184,6 +344,48 @@ impl<S: Storage> State<S> {
             }
         }
     }
+}
+
+fn invalidate_push(name: &SecretName) -> Option<Push> {
+    let msg = VaultMsg::Invalidate(Invalidate {
+        request_id: crypto::rng::array(),
+        entries: vec![InvalidateEntry {
+            name: name.clone(),
+            version: None,
+        }],
+    });
+    Some(Push {
+        target: Target::AllAgents,
+        frame: msg.encode_frame().ok()?.to_vec(),
+    })
+}
+
+fn revoked_push(id: [u8; 16]) -> Option<Push> {
+    let msg = VaultMsg::Revoked(Revoked {
+        request_id: crypto::rng::array(),
+    });
+    Some(Push {
+        target: Target::Agent(id),
+        frame: msg.encode_frame().ok()?.to_vec(),
+    })
+}
+
+/// The secret name an admin request targets, if any.
+fn admin_target_name(m: &VaultMsg) -> Option<&str> {
+    Some(match m {
+        VaultMsg::AdminPut(x) | VaultMsg::AdminRotate(x) => x.name.as_str(),
+        VaultMsg::AdminDelete(x) => x.name.as_str(),
+        VaultMsg::AdminGet(x) => x.name.as_str(),
+        _ => return None,
+    })
+}
+
+/// Whether `m` is an admin-protocol request.
+fn is_admin_msg(m: &VaultMsg) -> bool {
+    matches!(m, VaultMsg::AdminStatus(_) | VaultMsg::AdminUnseal(_) | VaultMsg::AdminPut(_)
+        | VaultMsg::AdminRotate(_) | VaultMsg::AdminDelete(_) | VaultMsg::AdminList(_)
+        | VaultMsg::AdminGet(_))
+        || request_id_of(m).is_some()
 }
 
 fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
@@ -267,7 +469,7 @@ mod tests {
         assert!(
             matches!(st.handle("alice", get.clone(), 4), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
-        if let State::Unsealed(v) = &mut st {
+        if let State::Unsealed(v, _) = &mut st {
             v.set_admin_get(true);
         }
         match st.handle("alice", get, 4) {

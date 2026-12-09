@@ -173,3 +173,23 @@ behind its seam until the owner decides otherwise.
      and counter itself, checks every record the store returns against its
      leaf hash, and halts if the store disagrees. `ADMIN_LIST` is paged
      (400 names per page, `after` + `more`).
+- **N11. M2 agent path: interim placements.**
+  1. Enrollment, policy and FETCH decisions run in the keeper (`vaultd::agents`),
+     not in separate attest/policy processes yet. They need the master key and
+     CA key, which live there; splitting them out is planned with the TPM
+     attestation work (M3).
+  2. Names under `sys/` are the vault's own (enrollment records, the policy).
+     Admins can't put, get, delete or list them, and policy can't grant them.
+     They are sealed, signed and logged like any secret.
+  3. Interim T3 enrollment: proof of possession of a software ECDSA P-256
+     identity key plus a one-time 15-minute code (stored only as a hash),
+     then admin approval. Hosts are T3 only until TPM evidence (M3).
+  4. Hosts default to location OnPrem until the location rule has an input.
+  5. The admin's signature on a pushed policy is not verified until admin
+     hardware keys exist (M3). Pushing a policy needs an admin certificate.
+  6. Client certificates are optional at the TLS layer; without one a
+     connection can only enroll or renew. A certificate must carry exactly one
+     URI SAN, so it can't be both an admin's and an agent's.
+  7. Clone detection: one enrollment on live sessions from two different
+     source addresses revokes it and pushes REVOKED to its sessions.
+     Reconnects from the same address are not clones.

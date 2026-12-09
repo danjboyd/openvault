@@ -3,12 +3,14 @@
 //! authentication against the internal CA. A classical-only or TLS 1.2 peer
 //! fails the handshake (tools/pq-tls-probe checks the same configuration).
 //!
-//! M1 serves admin connections only: the client certificate must carry CN
-//! `admin:<name>`. Agent connections arrive with enrollment (M2/M3).
+//! A client certificate, when present, must chain to the CA and carry exactly
+//! one URI SAN: an admin's or an agent's. Without one, a connection may only
+//! enroll or renew (see `session::Principal`).
 
 use crate::admin::State;
 use crate::ipc::KeeperClient;
 use crate::pki::ADMIN_URI_PREFIX;
+use crate::session::{Principal, Push, Reply, Target};
 use crate::storage::Storage;
 use proto::frame::{self, HEADER_LEN};
 use proto::vault::{Error as ErrMsg, ErrorCode, VaultMsg};
@@ -17,8 +19,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::net::{IpAddr, TcpStream};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -68,7 +71,8 @@ fn key(pkcs8: &[u8]) -> PrivateKeyDer<'static> {
     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.to_vec()))
 }
 
-/// Server configuration: client certificates required, chained to the CA.
+/// Server configuration: client certificates optional, and chained to the
+/// CA when present.
 ///
 /// # Errors
 /// [`TlsError::Config`].
@@ -78,7 +82,11 @@ pub fn server_config(
     key_pkcs8: &[u8],
 ) -> Result<Arc<ServerConfig>, TlsError> {
     let provider = pq_provider();
+    // Client certificates are optional: enrollment and expired-certificate
+    // renewal arrive without one (docs/m2-plan.md). What a connection may do
+    // depends on the certificate it presents.
     let verifier = WebPkiClientVerifier::builder_with_provider(roots(ca_der)?, provider.clone())
+        .allow_unauthenticated()
         .build()
         .map_err(|e| TlsError::Config(e.to_string()))?;
     let cfg = ServerConfig::builder_with_provider(provider)
@@ -111,6 +119,20 @@ pub fn client_config(
             key(key_pkcs8),
         )
         .map_err(|e| TlsError::Config(e.to_string()))?;
+    Ok(Arc::new(cfg))
+}
+
+/// Client configuration without a client certificate: enrollment and
+/// renewal of an expired certificate.
+///
+/// # Errors
+/// [`TlsError::Config`].
+pub fn anonymous_client_config(ca_der: &[u8]) -> Result<Arc<ClientConfig>, TlsError> {
+    let cfg = ClientConfig::builder_with_provider(pq_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| TlsError::Config(e.to_string()))?
+        .with_root_certificates(roots(ca_der)?)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
@@ -169,41 +191,40 @@ fn send(w: &mut impl Write, msg: &VaultMsg) -> std::io::Result<()> {
     w.flush()
 }
 
-/// What the TLS frontend hands each authenticated request to: the keeper,
-/// in-process ([`State`]) or over its channel ([`KeeperClient`]).
-pub trait AdminHandler {
-    /// Handle one request frame from `admin`; return the response frame.
+/// What the TLS frontend hands each request to: the keeper, in-process
+/// ([`State`]) or over its channel ([`KeeperClient`]).
+pub trait Handler {
+    /// Handle one request frame from `who`; return the reply and pushes.
     /// An error stops the frontend (the vault halted or the keeper is gone).
     ///
     /// # Errors
     /// I/O-style errors that end the connection and the frontend.
-    fn handle_frame(
-        &mut self,
-        admin: &str,
-        frame: &[u8],
-        now: u64,
-    ) -> std::io::Result<Zeroizing<Vec<u8>>>;
+    fn request(&mut self, who: &Principal, frame: &[u8], now: u64) -> std::io::Result<Reply>;
+
+    /// One enrollment holds sessions from two addresses: revoke it.
+    ///
+    /// # Errors
+    /// As for [`Handler::request`].
+    fn clone_detected(&mut self, id: &[u8; 16], now: u64) -> std::io::Result<Vec<Push>>;
 }
 
-impl<S: Storage> AdminHandler for State<S> {
-    fn handle_frame(
-        &mut self,
-        admin: &str,
-        frame: &[u8],
-        now: u64,
-    ) -> std::io::Result<Zeroizing<Vec<u8>>> {
+impl<S: Storage> Handler for State<S> {
+    fn request(&mut self, who: &Principal, frame: &[u8], now: u64) -> std::io::Result<Reply> {
         if self.is_halted() {
             return Err(std::io::Error::other("vault halted"));
         }
-        let reply = match VaultMsg::decode_frame(frame) {
-            Ok(req) => self.handle(admin, req, now),
-            Err(_) => VaultMsg::Error(ErrMsg {
-                request_id: [0; 16],
-                code: ErrorCode::BAD_REQUEST,
-            }),
+        let (reply, pushes) = match VaultMsg::decode_frame(frame) {
+            Ok(req) => self.dispatch(who, req, now),
+            Err(_) => (
+                VaultMsg::Error(ErrMsg {
+                    request_id: [0; 16],
+                    code: ErrorCode::BAD_REQUEST,
+                }),
+                Vec::new(),
+            ),
         };
         // Too large for one frame: answer with an error, as the keeper does.
-        reply
+        let frame = reply
             .encode_frame()
             .or_else(|_| {
                 VaultMsg::Error(ErrMsg {
@@ -212,33 +233,150 @@ impl<S: Storage> AdminHandler for State<S> {
                 })
                 .encode_frame()
             })
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        Ok(Reply { frame, pushes })
+    }
+
+    fn clone_detected(&mut self, id: &[u8; 16], now: u64) -> std::io::Result<Vec<Push>> {
+        Ok(State::clone_detected(self, id, now))
     }
 }
 
-impl<T: Read + Write> AdminHandler for KeeperClient<T> {
-    fn handle_frame(
-        &mut self,
-        admin: &str,
-        frame: &[u8],
-        _now: u64,
-    ) -> std::io::Result<Zeroizing<Vec<u8>>> {
-        self.admin(admin, frame).map_err(std::io::Error::other)
+impl<T: Read + Write> Handler for KeeperClient<T> {
+    fn request(&mut self, who: &Principal, frame: &[u8], _now: u64) -> std::io::Result<Reply> {
+        KeeperClient::request(self, who, frame).map_err(std::io::Error::other)
+    }
+
+    fn clone_detected(&mut self, id: &[u8; 16], _now: u64) -> std::io::Result<Vec<Push>> {
+        KeeperClient::clone_detected(self, id).map_err(std::io::Error::other)
     }
 }
 
-/// Serve one admin connection until EOF, error or timeout. The handshake,
-/// the certificate check and every request run here; `handler` is shared
-/// with other connections, one request at a time.
+/// How often an agent session checks for pushes while idle.
+pub const AGENT_POLL: Duration = Duration::from_millis(50);
+/// Longest agent session: its certificate's life plus slack. The agent
+/// reconnects with a renewed certificate.
+pub const AGENT_SESSION_MAX: Duration = Duration::from_secs(crate::pki::AGENT_CERT_SECS + 300);
+
+struct Session {
+    sid: u64,
+    peer: IpAddr,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+/// Sessions by enrollment ID.
+type Sessions = HashMap<[u8; 16], Vec<Session>>;
+
+/// Live agent sessions, for pushes and clone detection.
+#[derive(Default)]
+pub struct Hub {
+    inner: Mutex<(u64, Sessions)>,
+}
+
+impl core::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Hub")
+    }
+}
+
+impl Hub {
+    /// Register a session. Returns its ID, its push queue, and whether the
+    /// same enrollment already has a session from another address.
+    fn register(&self, id: [u8; 16], peer: IpAddr) -> (u64, mpsc::Receiver<Vec<u8>>, bool) {
+        let (tx, rx) = mpsc::channel();
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.0 = g.0.wrapping_add(1);
+        let sid = g.0;
+        let list = g.1.entry(id).or_default();
+        let clone = list.iter().any(|s| s.peer != peer);
+        list.push(Session { sid, peer, tx });
+        (sid, rx, clone)
+    }
+
+    fn unregister(&self, id: &[u8; 16], sid: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = g.1.get_mut(id) {
+            list.retain(|s| s.sid != sid);
+            if list.is_empty() {
+                g.1.remove(id);
+            }
+        }
+    }
+
+    /// Queue pushes for their sessions.
+    pub fn deliver(&self, pushes: &[Push]) {
+        if pushes.is_empty() {
+            return;
+        }
+        let g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for p in pushes {
+            match p.target {
+                Target::AllAgents => {
+                    for s in g.1.values().flatten() {
+                        let _ = s.tx.send(p.frame.clone());
+                    }
+                }
+                Target::Agent(id) => {
+                    for s in g.1.get(&id).into_iter().flatten() {
+                        let _ = s.tx.send(p.frame.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Number of live agent sessions (tests, status).
+    #[must_use]
+    pub fn sessions(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.1.values().map(Vec::len).sum()
+    }
+}
+
+fn principal_of(conn: &ServerConnection) -> std::io::Result<Principal> {
+    let Some(cert) = conn.peer_certificates().and_then(|c| c.first()) else {
+        return Ok(Principal::Anonymous);
+    };
+    if let Some(name) = admin_name(cert) {
+        return Ok(Principal::Admin(name));
+    }
+    if let Some(id) = agent_id(cert) {
+        return Ok(Principal::Agent(id));
+    }
+    // A CA-signed certificate that is neither: refuse.
+    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+}
+
+/// Split one complete frame off the front of `buf`, if there is one.
+fn take_frame(buf: &mut Zeroizing<Vec<u8>>) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(header) = buf.get(..HEADER_LEN) else {
+        return Ok(None);
+    };
+    let (_, _, len) = frame::decode_header(header)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    let total = HEADER_LEN.saturating_add(len);
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let out = Zeroizing::new(buf.get(..total).unwrap_or_default().to_vec());
+    buf.drain(..total);
+    Ok(Some(out))
+}
+
+/// Serve one connection until EOF, error or timeout. The handshake, the
+/// certificate check and every request run here; `handler` is shared with
+/// other connections, one request at a time.
 ///
 /// # Errors
 /// I/O and TLS errors (the connection is dropped).
-pub fn serve<H: AdminHandler + ?Sized>(
+pub fn serve<H: Handler + ?Sized>(
     tcp: TcpStream,
     cfg: Arc<ServerConfig>,
     handler: &Mutex<H>,
+    hub: &Hub,
     now: impl Fn() -> u64,
 ) -> std::io::Result<()> {
+    let peer = tcp.peer_addr()?.ip();
     tcp.set_read_timeout(Some(IO_TIMEOUT))?;
     tcp.set_write_timeout(Some(IO_TIMEOUT))?;
     let conn = ServerConnection::new(cfg).map_err(std::io::Error::other)?;
@@ -255,24 +393,87 @@ pub fn serve<H: AdminHandler + ?Sized>(
         tls.conn.complete_io(&mut tls.sock)?;
     }
     tls.sock.set_read_timeout(Some(IO_TIMEOUT))?;
-    let admin = tls
-        .conn
-        .peer_certificates()
-        .and_then(|c| c.first())
-        .and_then(|c| admin_name(c))
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
-    while let Some(buf) = read_frame(&mut tls)? {
-        let reply = {
-            let mut h = handler
-                .lock()
-                .map_err(|_| std::io::Error::other("handler lock"))?;
-            h.handle_frame(&admin, &buf, now())?
+    let who = principal_of(&tls.conn)?;
+    let call = |frame: &[u8]| -> std::io::Result<Reply> {
+        let mut h = handler
+            .lock()
+            .map_err(|_| std::io::Error::other("handler lock"))?;
+        h.request(&who, frame, now())
+    };
+    if let Principal::Agent(id) = who {
+        let (sid, rx, clone) = hub.register(id, peer);
+        let res = if clone {
+            let pushes = {
+                let mut h = handler
+                    .lock()
+                    .map_err(|_| std::io::Error::other("handler lock"))?;
+                h.clone_detected(&id, now())
+            };
+            hub.deliver(&pushes.unwrap_or_default());
+            // Let the REVOKED push reach this session too, then close.
+            while let Ok(f) = rx.try_recv() {
+                let _ = tls.write_all(&f);
+            }
+            let _ = tls.flush();
+            Ok(())
+        } else {
+            agent_loop(&mut tls, &rx, hub, call)
         };
-        tls.write_all(&reply)?;
-        tls.flush()?;
+        hub.unregister(&id, sid);
+        res?;
+    } else {
+        while let Some(buf) = read_frame(&mut tls)? {
+            let reply = call(&buf)?;
+            tls.write_all(&reply.frame)?;
+            tls.flush()?;
+            hub.deliver(&reply.pushes);
+        }
     }
     tls.conn.send_close_notify();
     let _ = tls.conn.complete_io(&mut tls.sock);
+    Ok(())
+}
+
+/// An agent session: requests from the agent interleaved with pushes.
+fn agent_loop(
+    tls: &mut StreamOwned<ServerConnection, TcpStream>,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    hub: &Hub,
+    call: impl Fn(&[u8]) -> std::io::Result<Reply>,
+) -> std::io::Result<()> {
+    tls.sock.set_read_timeout(Some(AGENT_POLL))?;
+    let start = std::time::Instant::now();
+    let mut buf = Zeroizing::new(Vec::new());
+    let mut tmp = Zeroizing::new([0u8; 16 * 1024]);
+    while start.elapsed() < AGENT_SESSION_MAX {
+        let mut wrote = false;
+        while let Ok(f) = rx.try_recv() {
+            tls.write_all(&f)?;
+            wrote = true;
+        }
+        if wrote {
+            tls.flush()?;
+        }
+        match tls.read(tmp.as_mut_slice()) {
+            Ok(0) => return Ok(()),
+            Ok(n) => buf.extend_from_slice(tmp.get(..n).unwrap_or_default()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        while let Some(frame) = take_frame(&mut buf)? {
+            let reply = call(&frame)?;
+            tls.write_all(&reply.frame)?;
+            tls.flush()?;
+            hub.deliver(&reply.pushes);
+        }
+    }
     Ok(())
 }
 
@@ -329,6 +530,20 @@ impl Client {
         VaultMsg::decode_frame(&buf)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
     }
+
+    /// Wait for one unsolicited frame (a push), up to `timeout`.
+    ///
+    /// # Errors
+    /// I/O errors (including the timeout), EOF, or an undecodable frame.
+    pub fn recv(&mut self, timeout: Duration) -> std::io::Result<VaultMsg> {
+        self.tls.sock.set_read_timeout(Some(timeout))?;
+        let res = read_frame(&mut self.tls).and_then(|b| {
+            b.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+        });
+        self.tls.sock.set_read_timeout(Some(IO_TIMEOUT))?;
+        VaultMsg::decode_frame(&res?)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
+    }
 }
 
 #[cfg(test)]
@@ -360,7 +575,7 @@ mod tests {
             service::initialise(&dir, 2, 3, now, &["vault.test".to_string()]).unwrap();
         let mut vault = vault;
         vault.set_admin_get(true);
-        let state = Arc::new(Mutex::new(State::Unsealed(vault)));
+        let state = Arc::new(Mutex::new(State::Unsealed(vault, crate::agents::Agents::new())));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -370,7 +585,7 @@ mod tests {
             // Connection 1: admin. Connection 2: server cert used as a client cert.
             for _ in 0..2 {
                 let (tcp, _) = listener.accept().unwrap();
-                let _ = serve(tcp, scfg.clone(), &st, move || now);
+                let _ = serve(tcp, scfg.clone(), &st, &Hub::default(), move || now);
             }
         });
 
@@ -448,7 +663,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (tcp, _) = listener.accept().unwrap();
                 let state = Mutex::new(State::Poisoned);
-                serve::<State>(tcp, scfg, &state, || 0).is_err()
+                serve::<State>(tcp, scfg, &state, &Hub::default(), || 0).is_err()
             });
             let res = Client::connect(TcpStream::connect(addr).unwrap(), cfg, "vault.test");
             assert!(res.is_err(), "non-hybrid client was accepted");
@@ -457,5 +672,216 @@ mod tests {
                 "server accepted a non-hybrid handshake"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one end-to-end scenario")]
+    fn agent_enrolls_fetches_and_gets_pushes() {
+        use crate::agents::ATTEST_LABEL;
+        use crypto::e2e::{self, AgentKemSecret};
+        use crypto::ident::IdentityKey;
+        use proto::vault::{
+            AdminById, AdminEnrollBegin, AdminPolicyPush, AttestResponse, CallerClaims, EvidenceKind,
+            Fetch, Hello,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let r: [u8; 8] = crypto::rng::array();
+        let dir = std::env::temp_dir().join(format!("ov-tls-agent-{}", u64::from_be_bytes(r)));
+        let (_shares, mut vault) =
+            service::initialise(&dir, 2, 3, now, &["vault.test".to_string()]).unwrap();
+        // The vault's own CA signs agent certificates, so serve with its files.
+        let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
+        let ca_der = read(service::CA_CERT);
+        let (akey, spki) = generate_admin_key().unwrap();
+        let acert = vault.issue_admin("alice", &spki, now).unwrap();
+        let state = Arc::new(Mutex::new(State::Unsealed(
+            vault,
+            crate::agents::Agents::new(),
+        )));
+        let hub = Arc::new(Hub::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scfg = server_config(&ca_der, &read(service::TLS_CERT), &read(service::TLS_KEY)).unwrap();
+        let (st, h2) = (state.clone(), hub.clone());
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let (scfg, st, h2) = (scfg.clone(), st.clone(), h2.clone());
+                std::thread::spawn(move || {
+                    let _ = serve(tcp.unwrap(), scfg, &st, &h2, move || now);
+                });
+            }
+        });
+        let connect = |cfg| Client::connect(TcpStream::connect(addr).unwrap(), cfg, "vault.test");
+        let mut admin = connect(client_config(&ca_der, &acert, &akey).unwrap()).unwrap();
+
+        // Admin starts an enrollment and pushes a policy.
+        let VaultMsg::AdminEnrollCode(code) = admin
+            .call(&VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
+                request_id: [1; 16],
+                hostname: "web01".into(),
+                max_tier: proto::vault::Tier::T3,
+            }))
+            .unwrap()
+        else {
+            panic!("no code");
+        };
+        let id = code.enrollment_id;
+        let policy = br#"secret "app/key" { allow host web01 account "svc" tier T3 lease soft 5m hard 1h }"#;
+        assert!(matches!(
+            admin
+                .call(&VaultMsg::AdminPolicyPush(AdminPolicyPush {
+                    request_id: [2; 16],
+                    policy: policy.to_vec(),
+                    signature: Vec::new(),
+                }))
+                .unwrap(),
+            VaultMsg::AdminOk(_)
+        ));
+        // sys/ names are the vault's own.
+        let sys_put = VaultMsg::AdminPut(AdminPut {
+            request_id: [3; 16],
+            name: SecretName::new("sys/policy").unwrap(),
+            value: SecretBytes::from_slice(b"x"),
+        });
+        assert!(matches!(admin.call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED));
+
+        // The host enrolls without a client certificate.
+        let ident = IdentityKey::generate().unwrap();
+        let kem = AgentKemSecret::generate().unwrap();
+        let attest = |c: &mut Client, evidence: Vec<u8>| {
+            let VaultMsg::AttestChallenge(ch) = c
+                .call(&VaultMsg::Hello(Hello {
+                    request_id: [4; 16],
+                    versions: vec![1],
+                    agent_version: "test".into(),
+                    enrollment_id: Some(id),
+                }))
+                .unwrap()
+            else {
+                panic!("no challenge");
+            };
+            let mut t = id.to_vec();
+            t.extend_from_slice(&ch.nonce);
+            t.extend_from_slice(&crypto::hash::sha512_256(&[&evidence]));
+            c.call(&VaultMsg::AttestResponse(AttestResponse {
+                request_id: [5; 16],
+                nonce: ch.nonce,
+                kind: EvidenceKind::Possession,
+                quote: ident.sign(ATTEST_LABEL, &t).unwrap(),
+                event_log: Vec::new(),
+                enrollment_evidence: evidence,
+            }))
+            .unwrap()
+        };
+        let anon = || connect(anonymous_client_config(&ca_der).unwrap()).unwrap();
+        let mut ev = code.code.expose().to_vec();
+        ev.extend_from_slice(&ident.public_key());
+        ev.extend_from_slice(&kem.public_key().unwrap());
+        assert!(matches!(attest(&mut anon(), ev), VaultMsg::Error(e) if e.code == ErrorCode::NEEDS_APPROVAL));
+        // Anonymous callers can't fetch or administer.
+        let fetch = |rid: [u8; 16]| {
+            VaultMsg::Fetch(Fetch {
+                request_id: rid,
+                name: SecretName::new("app/key").unwrap(),
+                version: None,
+                claims: CallerClaims {
+                    account: "svc".into(),
+                    app_name: "app".into(),
+                    exe_path: "/usr/local/bin/app".into(),
+                    exe_hash: Vec::new(),
+                },
+            })
+        };
+        assert!(matches!(anon().call(&fetch([6; 16])).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED));
+        assert!(matches!(anon().call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::BAD_REQUEST));
+
+        // Admin approves; the host renews and receives its certificate.
+        assert!(matches!(
+            admin
+                .call(&VaultMsg::AdminEnrollApprove(AdminById {
+                    request_id: [7; 16],
+                    id,
+                }))
+                .unwrap(),
+            VaultMsg::AdminOk(_)
+        ));
+        let VaultMsg::CertIssue(cert) = attest(&mut anon(), Vec::new()) else {
+            panic!("no certificate");
+        };
+
+        // With its certificate the agent fetches, then sees INVALIDATE.
+        let agent_cfg =
+            client_config(&ca_der, &cert.cert_der, ident.expose_pkcs8())
+                .unwrap();
+        let mut agent = connect(agent_cfg.clone()).unwrap();
+        let put = VaultMsg::AdminPut(AdminPut {
+            request_id: [8; 16],
+            name: SecretName::new("app/key").unwrap(),
+            value: SecretBytes::from_slice(b"v1"),
+        });
+        assert!(matches!(admin.call(&put).unwrap(), VaultMsg::AdminOk(_)));
+        let rid = [9; 16];
+        let VaultMsg::Secret(sec) = agent.call(&fetch(rid)).unwrap() else {
+            panic!("no secret");
+        };
+        let ctx = e2e::Context {
+            request_id: &rid,
+            enrollment_id: &id,
+            name: "app/key",
+            version: sec.version,
+        };
+        assert_eq!(e2e::open_from_vault(&kem, &ctx, &sec.wrapped).unwrap().as_slice(), b"v1");
+        let rotate = VaultMsg::AdminRotate(AdminPut {
+            request_id: [10; 16],
+            name: SecretName::new("app/key").unwrap(),
+            value: SecretBytes::from_slice(b"v2"),
+        });
+        assert!(matches!(admin.call(&rotate).unwrap(), VaultMsg::AdminOk(_)));
+        match agent.recv(Duration::from_secs(5)).unwrap() {
+            VaultMsg::Invalidate(inv) => assert_eq!(inv.entries[0].name.as_str(), "app/key"),
+            other => panic!("{other:?}"),
+        }
+
+        // Revocation is pushed to the agent's session.
+        assert!(matches!(
+            admin
+                .call(&VaultMsg::AdminEnrollRevoke(AdminById {
+                    request_id: [11; 16],
+                    id,
+                }))
+                .unwrap(),
+            VaultMsg::AdminOk(_)
+        ));
+        assert!(matches!(agent.recv(Duration::from_secs(5)).unwrap(), VaultMsg::Revoked(_)));
+        assert!(matches!(agent.call(&fetch([12; 16])).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::REVOKED));
+        drop(agent);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while hub.sessions() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(hub.sessions(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hub_flags_clones_by_address() {
+        let hub = Hub::default();
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let (s1, rx1, c1) = hub.register([1; 16], a);
+        let (_s2, _rx2, c2) = hub.register([1; 16], a);
+        let (_s3, _rx3, c3) = hub.register([1; 16], b);
+        assert!(!c1 && !c2, "same address is a reconnect, not a clone");
+        assert!(c3, "second address is a clone");
+        hub.deliver(&[Push {
+            target: Target::Agent([1; 16]),
+            frame: vec![1],
+        }]);
+        assert_eq!(rx1.try_recv().unwrap(), vec![1]);
+        hub.unregister(&[1; 16], s1);
+        assert_eq!(hub.sessions(), 2);
     }
 }

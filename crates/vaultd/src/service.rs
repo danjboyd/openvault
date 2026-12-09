@@ -529,10 +529,11 @@ impl<S: Storage> Vault<S> {
     /// [`ServiceError::Halted`].
     pub fn list(&mut self, prefix: &str) -> Result<Vec<(SecretName, u64)>> {
         self.live()?;
-        Ok(self.ledger.list(prefix, None, usize::MAX))
+        Ok(self.ledger.list(prefix, None, usize::MAX, None))
     }
 
-    /// One page of [`Vault::list`]: names after `after`, at most `limit`.
+    /// One page of [`Vault::list`] for admins: names after `after`, at most
+    /// `limit`, without the vault's own `sys/` records.
     ///
     /// # Errors
     /// [`ServiceError::Halted`].
@@ -543,7 +544,9 @@ impl<S: Storage> Vault<S> {
         limit: usize,
     ) -> Result<Vec<(SecretName, u64)>> {
         self.live()?;
-        Ok(self.ledger.list(prefix, after, limit))
+        Ok(self
+            .ledger
+            .list(prefix, after, limit, Some(crate::agents::SYS_PREFIX)))
     }
 }
 

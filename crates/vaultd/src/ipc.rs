@@ -15,6 +15,7 @@
 //! the receiving side drops the channel, and the parent restarts the set.
 
 use crate::admin::State;
+use crate::session::{Principal, Push, Reply, encode_pushes, read_pushes};
 use crate::root::SignedRoot;
 use crate::storage::{KeyFile, Storage, TreeState};
 use crate::store::StoreError;
@@ -440,12 +441,37 @@ impl<T: Read + Write> Storage for StoreClient<T> {
 
 // ---- frontend ↔ keeper ----
 
-const K_ADMIN: u8 = 1;
+/// A request: principal, then the frame.
+const K_REQ: u8 = 1;
+/// The frontend saw a cloned identity: revoke it.
+const K_CLONE: u8 = 2;
 const K_REPLY: u8 = 0x80;
 /// The keeper halted after a failed write; the frontend must stop.
 const K_HALTED: u8 = 0x82;
 
-/// The keeper process's loop: one admin request at a time.
+fn encode_reply(frame: &[u8], pushes: &[Push]) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+    let mut out = Zeroizing::new(Vec::new());
+    put_blob(&mut out, frame, MAX_FRAME)?;
+    encode_pushes(&mut out, pushes)?;
+    Ok(out)
+}
+
+/// Encode a reply message, turning one too large for a frame (a list of
+/// thousands of names) into an error reply: the keeper must not exit over
+/// it, since a restart reseals the vault.
+fn reply_frame(reply: &VaultMsg) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+    match reply.encode_frame() {
+        Ok(b) => Ok(b),
+        Err(_) => VaultMsg::Error(proto::vault::Error {
+            request_id: *reply.request_id(),
+            code: proto::vault::ErrorCode::UNAVAILABLE,
+        })
+        .encode_frame()
+        .map_err(|_| IpcError::Protocol),
+    }
+}
+
+/// The keeper process's loop: one request at a time.
 ///
 /// # Errors
 /// [`IpcError`] when the channel breaks or the frontend misbehaves. Returns
@@ -456,33 +482,32 @@ pub fn serve_keeper<S: Storage, T: Read + Write>(
     now: impl Fn() -> u64,
 ) -> Result<(), IpcError> {
     while let Some((op, body)) = chan.recv()? {
-        if op != K_ADMIN {
-            return Err(IpcError::Protocol);
-        }
         let mut r = Reader::new(&body);
-        let admin = r.string()?;
-        let frame = r.blob(MAX_FRAME)?;
-        r.finish()?;
-        let reply = match VaultMsg::decode_frame(frame) {
-            Ok(req) => state.handle(&admin, req, now()),
-            Err(_) => VaultMsg::Error(proto::vault::Error {
-                request_id: [0; 16],
-                code: proto::vault::ErrorCode::BAD_REQUEST,
-            }),
+        let (frame, pushes) = match op {
+            K_REQ => {
+                let who = Principal::read(&mut r)?;
+                let frame = r.blob(MAX_FRAME)?;
+                r.finish()?;
+                let (reply, pushes) = match VaultMsg::decode_frame(frame) {
+                    Ok(req) => state.dispatch(&who, req, now()),
+                    Err(_) => (
+                        VaultMsg::Error(proto::vault::Error {
+                            request_id: [0; 16],
+                            code: proto::vault::ErrorCode::BAD_REQUEST,
+                        }),
+                        Vec::new(),
+                    ),
+                };
+                (reply_frame(&reply)?, pushes)
+            }
+            K_CLONE => {
+                let id = r.array::<16>()?;
+                r.finish()?;
+                (Zeroizing::new(Vec::new()), state.clone_detected(&id, now()))
+            }
+            _ => return Err(IpcError::Protocol),
         };
-        // A reply too large for one frame (a list of thousands of names)
-        // becomes an error reply: the keeper must not exit over it, since
-        // a restart reseals the vault.
-        let bytes = match reply.encode_frame() {
-            Ok(b) => b,
-            Err(_) => VaultMsg::Error(proto::vault::Error {
-                request_id: *reply.request_id(),
-                code: proto::vault::ErrorCode::UNAVAILABLE,
-            })
-            .encode_frame()
-            .map_err(|_| IpcError::Protocol)?,
-        };
-        chan.send(K_REPLY, &bytes)?;
+        chan.send(K_REPLY, &encode_reply(&frame, &pushes)?)?;
         if state.is_halted() {
             chan.send(K_HALTED, &[])?;
             return Ok(());
@@ -505,18 +530,44 @@ impl<T: Read + Write> KeeperClient<T> {
         }
     }
 
+    fn reply(&mut self, op: u8, body: &[u8]) -> Result<Reply, IpcError> {
+        match self.chan.call(op, body)? {
+            (K_REPLY, out) => {
+                let mut r = Reader::new(&out);
+                let frame = Zeroizing::new(r.blob(MAX_FRAME)?.to_vec());
+                let pushes = read_pushes(&mut r)?;
+                r.finish()?;
+                Ok(Reply { frame, pushes })
+            }
+            _ => Err(IpcError::Protocol),
+        }
+    }
+
+    /// Forward one request from `who`; returns the reply and pushes.
+    ///
+    /// # Errors
+    /// [`IpcError`].
+    pub fn request(&mut self, who: &Principal, frame: &[u8]) -> Result<Reply, IpcError> {
+        let mut b = Zeroizing::new(Vec::new());
+        who.encode(&mut b)?;
+        put_blob(&mut b, frame, MAX_FRAME)?;
+        self.reply(K_REQ, &b)
+    }
+
     /// Forward one admin request; returns the response frame.
     ///
     /// # Errors
     /// [`IpcError`].
     pub fn admin(&mut self, admin: &str, frame: &[u8]) -> Result<Zeroizing<Vec<u8>>, IpcError> {
-        let mut b = Zeroizing::new(Vec::new());
-        put_string(&mut b, admin)?;
-        put_blob(&mut b, frame, MAX_FRAME)?;
-        match self.chan.call(K_ADMIN, &b)? {
-            (K_REPLY, out) => Ok(out),
-            _ => Err(IpcError::Protocol),
-        }
+        Ok(self.request(&Principal::Admin(admin.to_owned()), frame)?.frame)
+    }
+
+    /// Report a cloned identity; returns the pushes for its sessions.
+    ///
+    /// # Errors
+    /// [`IpcError`].
+    pub fn clone_detected(&mut self, id: &[u8; 16]) -> Result<Vec<Push>, IpcError> {
+        Ok(self.reply(K_CLONE, id)?.pushes)
     }
 }
 

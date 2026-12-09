@@ -188,19 +188,25 @@ impl Ledger {
     }
 
     /// Live names under `prefix` with their latest versions, in name order,
-    /// starting after `after` and at most `limit` of them.
+    /// starting after `after`, at most `limit` of them, leaving out names
+    /// under `skip`.
     #[must_use]
     pub fn list(
         &self,
         prefix: &str,
         after: Option<&SecretName>,
         limit: usize,
+        skip: Option<&str>,
     ) -> Vec<(SecretName, u64)> {
         use core::ops::Bound;
         let start = after.map_or(Bound::Unbounded, |a| Bound::Excluded(a.clone()));
         self.names
             .range((start, Bound::Unbounded))
-            .filter(|(n, v)| !v.deleted && n.as_str().starts_with(prefix))
+            .filter(|(n, v)| {
+                !v.deleted
+                    && n.as_str().starts_with(prefix)
+                    && skip.is_none_or(|s| !n.as_str().starts_with(s))
+            })
             .take(limit)
             .map(|(n, v)| (n.clone(), v.latest))
             .collect()

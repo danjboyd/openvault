@@ -18,6 +18,7 @@ pub mod policy;
 pub mod privsep;
 pub mod root;
 pub mod service;
+pub mod session;
 pub mod storage;
 pub mod store;
 pub mod tls;
