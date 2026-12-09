@@ -5,4 +5,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
+pub mod keeper;
+pub mod pki;
 pub mod root;
+pub mod store;

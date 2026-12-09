@@ -23,6 +23,10 @@ openvault-crypto = { path = "../crypto" }
 openvault-memlock = { path = "../memlock" }
 openvault-proto = { path = "../proto" }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+x509-parser = { version = "0.18.1", default-features = false }
+rustls-pki-types = { version = "1.12", features = ["std"] }
 
 [dev-dependencies]
 proptest = "1.12"

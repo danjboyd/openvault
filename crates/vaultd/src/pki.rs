@@ -1,0 +1,294 @@
+//! The vault's internal CA (spec § Algorithms "Client identity", § Key
+//! hierarchy item 4: the internal CA key and TLS server key are separate keys,
+//! never derived from MK).
+//!
+//! All certificates use ECDSA P-256, because that is what TPMs, the Secure
+//! Enclave and YubiKey PIV slots support. Certificate generation uses `rcgen`
+//! on the aws-lc-rs provider.
+//!
+//! - CA: self-signed, path length 0, key usages keyCertSign + cRLSign.
+//! - TLS server certificate: serverAuth, SANs from configuration.
+//! - Admin client certificates: clientAuth, CN `admin:<name>`. In M1 the
+//!   admin supplies a public key (`SPKI` DER); with YubiKeys the SPKI comes
+//!   from the token's PIV slot, so nothing changes here.
+//! - Agent client certificates (1 hour) arrive in M2/M3.
+
+use core::fmt;
+use crypto::rng;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SerialNumber,
+    SubjectPublicKeyInfo,
+};
+use std::time::{Duration, SystemTime};
+
+/// CN prefix that marks an admin client certificate.
+pub const ADMIN_CN_PREFIX: &str = "admin:";
+const CA_CN: &str = "OpenVault internal CA";
+const CA_YEARS: u64 = 20;
+const SERVER_DAYS: u64 = 397;
+const ADMIN_DAYS: u64 = 365;
+const DAY: u64 = 86_400;
+
+/// PKI failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PkiError {
+    /// Key generation or parsing failed.
+    Key,
+    /// Certificate construction or signing failed.
+    Cert,
+    /// An input (name, SAN, SPKI) was invalid.
+    Invalid,
+}
+
+impl fmt::Display for PkiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Key => "key error",
+            Self::Cert => "certificate error",
+            Self::Invalid => "invalid certificate request",
+        })
+    }
+}
+
+impl std::error::Error for PkiError {}
+
+/// A freshly generated P-256 key and its certificate.
+#[derive(Debug)]
+pub struct KeyAndCert {
+    /// PKCS#8 private key (store sealed; wipe after use).
+    pub key_pkcs8: zeroize::Zeroizing<Vec<u8>>,
+    /// DER certificate.
+    pub cert_der: Vec<u8>,
+}
+
+fn serial() -> SerialNumber {
+    let mut s: [u8; 16] = rng::array();
+    // Positive, non-zero leading byte (RFC 5280 § 4.1.2.2).
+    if let Some(first) = s.first_mut() {
+        *first = (*first & 0x7f) | 0x01;
+    }
+    SerialNumber::from_slice(&s)
+}
+
+fn validity(params: &mut CertificateParams, now: u64, secs: u64) {
+    // Back-date by an hour to tolerate small clock skew on the verifier.
+    let at = |t: u64| {
+        SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(t))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    };
+    let start = at(now.saturating_sub(3600));
+    let end = at(now.saturating_add(secs));
+    params.not_before = start.into();
+    params.not_after = end.into();
+}
+
+fn new_key() -> Result<KeyPair, PkiError> {
+    KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|_| PkiError::Key)
+}
+
+/// The internal CA: its key and certificate.
+pub struct Ca {
+    key: KeyPair,
+    cert_der: Vec<u8>,
+}
+
+impl fmt::Debug for Ca {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ca").finish_non_exhaustive()
+    }
+}
+
+impl Ca {
+    /// Generate a new CA key and self-signed certificate.
+    ///
+    /// # Errors
+    /// [`PkiError::Key`] or [`PkiError::Cert`].
+    pub fn generate(now: u64) -> Result<Self, PkiError> {
+        let key = new_key()?;
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, CA_CN);
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.serial_number = Some(serial());
+        validity(
+            &mut params,
+            now,
+            CA_YEARS.saturating_mul(365).saturating_mul(DAY),
+        );
+        let cert = params.self_signed(&key).map_err(|_| PkiError::Cert)?;
+        Ok(Self {
+            key,
+            cert_der: cert.der().to_vec(),
+        })
+    }
+
+    /// Rebuild from the sealed key and the certificate.
+    ///
+    /// # Errors
+    /// [`PkiError::Key`] if the key does not parse or does not match.
+    pub fn from_parts(key_pkcs8: &[u8], cert_der: &[u8]) -> Result<Self, PkiError> {
+        use rcgen::PublicKeyData;
+        let key = KeyPair::try_from(key_pkcs8).map_err(|_| PkiError::Key)?;
+        // Confirm the key belongs to the certificate before trusting either.
+        let (rest, cert) =
+            x509_parser::parse_x509_certificate(cert_der).map_err(|_| PkiError::Key)?;
+        if !rest.is_empty()
+            || cert.tbs_certificate.subject_pki.raw != key.subject_public_key_info().as_slice()
+        {
+            return Err(PkiError::Key);
+        }
+        Ok(Self {
+            key,
+            cert_der: cert_der.to_vec(),
+        })
+    }
+
+    /// The CA private key as PKCS#8, for sealing under RK.
+    #[must_use]
+    pub fn key_pkcs8(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        zeroize::Zeroizing::new(self.key.serialize_der())
+    }
+
+    /// The CA certificate (DER). Agents and vaultctl pin its public key.
+    #[must_use]
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    fn issuer(&self) -> Result<Issuer<'_, &KeyPair>, PkiError> {
+        let der = rustls_pki_types::CertificateDer::from(self.cert_der.as_slice());
+        Issuer::from_ca_cert_der(&der, &self.key).map_err(|_| PkiError::Cert)
+    }
+
+    /// Generate the TLS server key and issue its certificate.
+    ///
+    /// # Errors
+    /// [`PkiError::Invalid`] for empty or unparsable names; key or cert errors.
+    pub fn issue_server(&self, names: &[String], now: u64) -> Result<KeyAndCert, PkiError> {
+        if names.is_empty() {
+            return Err(PkiError::Invalid);
+        }
+        let key = new_key()?;
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(
+            DnType::CommonName,
+            names.first().map_or("vaultd", String::as_str),
+        );
+        params.distinguished_name = dn;
+        params.subject_alt_names = names
+            .iter()
+            .map(|n| match n.parse::<std::net::IpAddr>() {
+                Ok(ip) => Ok(SanType::IpAddress(ip)),
+                Err(_) => n
+                    .clone()
+                    .try_into()
+                    .map(SanType::DnsName)
+                    .map_err(|_| PkiError::Invalid),
+            })
+            .collect::<Result<_, _>>()?;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.serial_number = Some(serial());
+        validity(&mut params, now, SERVER_DAYS.saturating_mul(DAY));
+        let cert = params
+            .signed_by(&key, &self.issuer()?)
+            .map_err(|_| PkiError::Cert)?;
+        Ok(KeyAndCert {
+            key_pkcs8: zeroize::Zeroizing::new(key.serialize_der()),
+            cert_der: cert.der().to_vec(),
+        })
+    }
+
+    /// Issue an admin client certificate for a P-256 public key (SPKI DER).
+    ///
+    /// # Errors
+    /// [`PkiError::Invalid`] for a bad name or SPKI; [`PkiError::Cert`].
+    pub fn issue_admin(&self, name: &str, spki_der: &[u8], now: u64) -> Result<Vec<u8>, PkiError> {
+        let ok_name = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !ok_name {
+            return Err(PkiError::Invalid);
+        }
+        let spki = SubjectPublicKeyInfo::from_der(spki_der).map_err(|_| PkiError::Invalid)?;
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, format!("{ADMIN_CN_PREFIX}{name}"));
+        params.distinguished_name = dn;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.serial_number = Some(serial());
+        validity(&mut params, now, ADMIN_DAYS.saturating_mul(DAY));
+        let cert = params
+            .signed_by(&spki, &self.issuer()?)
+            .map_err(|_| PkiError::Cert)?;
+        Ok(cert.der().to_vec())
+    }
+}
+
+/// Generate a P-256 key pair for an admin (M1 software key; YubiKey later).
+/// Returns `(pkcs8, spki_der)`.
+///
+/// # Errors
+/// [`PkiError::Key`].
+pub fn generate_admin_key() -> Result<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>), PkiError> {
+    use rcgen::PublicKeyData;
+    let key = new_key()?;
+    Ok((
+        zeroize::Zeroizing::new(key.serialize_der()),
+        key.subject_public_key_info(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn ca_round_trips_and_issues() {
+        let ca = Ca::generate(NOW).unwrap();
+        let ca2 = Ca::from_parts(&ca.key_pkcs8(), ca.cert_der()).unwrap();
+        let srv = ca2
+            .issue_server(&["vault.test".into(), "127.0.0.1".into()], NOW)
+            .unwrap();
+        assert!(!srv.cert_der.is_empty());
+        let (_k, spki) = generate_admin_key().unwrap();
+        assert!(!ca2.issue_admin("alice", &spki, NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mismatched_ca_key_refused() {
+        let a = Ca::generate(NOW).unwrap();
+        let b = Ca::generate(NOW).unwrap();
+        assert_eq!(
+            Ca::from_parts(&a.key_pkcs8(), b.cert_der()).unwrap_err(),
+            PkiError::Key
+        );
+    }
+
+    #[test]
+    fn bad_admin_names_and_keys() {
+        let ca = Ca::generate(NOW).unwrap();
+        let (_k, spki) = generate_admin_key().unwrap();
+        for bad in ["", "Alice", "a b", "x/y", &"a".repeat(65)] {
+            assert_eq!(
+                ca.issue_admin(bad, &spki, NOW).unwrap_err(),
+                PkiError::Invalid
+            );
+        }
+        assert_eq!(
+            ca.issue_admin("bob", b"junk", NOW).unwrap_err(),
+            PkiError::Invalid
+        );
+        assert_eq!(ca.issue_server(&[], NOW).unwrap_err(), PkiError::Invalid);
+    }
+}

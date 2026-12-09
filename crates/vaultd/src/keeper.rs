@@ -1,0 +1,580 @@
+//! The keeper's key handling (spec § Key hierarchy, § Unseal, § Integrity).
+//!
+//! The keeper is the only process that ever holds RK, MK or the signing keys.
+//! This module is the keeper's logic; process separation and the sandbox
+//! wrap it later in M1 (docs/m1-plan.md).
+//!
+//! Key hierarchy as built here:
+//!
+//! 1. Shamir shares (held by people) reconstruct **RK** at unseal. RK is
+//!    dropped (wiped) as soon as the two blobs below are open.
+//! 2. `mk.blob`: **MK**, sealed under RK.
+//! 3. `keys.blob`: the root-signing and audit-signing seeds, sealed under RK
+//!    (CA and TLS keys join this bundle with the transport step).
+//! 4. MK wraps every secret's DEK (`crypto::record`).
+//!
+//! Blob layout: `magic "OVKB" | version u8 | kind u8 | mk_kcv [32] |
+//! nonce [24] | sealed`. AAD is everything before `nonce`, so the kind and the
+//! KCV cannot be swapped. `mk_kcv` is the KCV of MK (in both blobs, so either
+//! can be checked against the other); it lets the keeper confirm MK after
+//! unseal and recheck it before every write (spec write path step 1).
+
+use crate::root::{RootBody, SignedRoot};
+use core::fmt;
+use crypto::keys::{KEY_LEN, Key32};
+use crypto::record::{self, RecordAad, SealedRecord};
+use crypto::sign::{DualPublicKey, DualSigningKey};
+use crypto::{aead, ct_eq, kcv, rng, shamir};
+use memlock::LockedBuf;
+
+const MAGIC: &[u8; 4] = b"OVKB";
+const BLOB_VERSION: u8 = 1;
+const KIND_MK: u8 = 1;
+const KIND_KEYS: u8 = 2;
+const HEADER_LEN: usize = 4 + 1 + 1 + kcv::KCV_LEN;
+const MK_KCV_LABEL: &[u8] = b"openvault/mk";
+const TAG_ROOT_SEEDS: u8 = 1;
+const TAG_AUDIT_SEEDS: u8 = 2;
+
+/// Keeper failures. Messages carry no key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperError {
+    /// A cryptographic operation failed.
+    Crypto(crypto::Error),
+    /// A blob was malformed, of the wrong kind, or did not open.
+    BadBlob,
+    /// The shares reconstruct a key that does not open the blobs.
+    WrongKey,
+    /// A share failed its checksum or does not belong with the others.
+    BadShare,
+    /// MK no longer matches its KCV: memory corruption. Fatal.
+    MkCorrupt,
+}
+
+impl fmt::Display for KeeperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Crypto(e) => write!(f, "crypto: {e}"),
+            Self::BadBlob => f.write_str("bad key blob"),
+            Self::WrongKey => f.write_str("shares do not open this vault"),
+            Self::BadShare => f.write_str("bad share"),
+            Self::MkCorrupt => f.write_str("master key failed its check value"),
+        }
+    }
+}
+
+impl std::error::Error for KeeperError {}
+
+impl From<crypto::Error> for KeeperError {
+    fn from(e: crypto::Error) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+type Result<T> = core::result::Result<T, KeeperError>;
+
+fn header(kind: u8, mk_kcv: &[u8; kcv::KCV_LEN]) -> Vec<u8> {
+    let mut h = Vec::with_capacity(HEADER_LEN);
+    h.extend_from_slice(MAGIC);
+    h.push(BLOB_VERSION);
+    h.push(kind);
+    h.extend_from_slice(mk_kcv);
+    h
+}
+
+fn seal_blob(
+    rk: &Key32,
+    kind: u8,
+    mk_kcv: &[u8; kcv::KCV_LEN],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let mut out = header(kind, mk_kcv);
+    let nonce: [u8; aead::NONCE_LEN] = rng::array();
+    let sealed = aead::seal(rk.expose(), &nonce, &out, plaintext)?;
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Returns the plaintext and the blob's MK KCV.
+fn open_blob(rk: &Key32, kind: u8, blob: &[u8]) -> Result<(LockedBuf, [u8; kcv::KCV_LEN])> {
+    if blob.len() < HEADER_LEN + aead::NONCE_LEN + aead::TAG_LEN {
+        return Err(KeeperError::BadBlob);
+    }
+    let (head, rest) = blob.split_at(HEADER_LEN);
+    let (magic, rest_h) = head.split_at(4);
+    let (ver_kind, kcv_bytes) = rest_h.split_at(2);
+    if magic != MAGIC || ver_kind != [BLOB_VERSION, kind] {
+        return Err(KeeperError::BadBlob);
+    }
+    let mk_kcv: [u8; kcv::KCV_LEN] = kcv_bytes.try_into().map_err(|_| KeeperError::BadBlob)?;
+    let (nonce, sealed) = rest.split_at(aead::NONCE_LEN);
+    let nonce: [u8; aead::NONCE_LEN] = nonce.try_into().map_err(|_| KeeperError::BadBlob)?;
+    let pt = aead::open_locked(rk.expose(), &nonce, head, sealed).map_err(|e| match e {
+        crypto::Error::Decrypt => KeeperError::WrongKey,
+        other => KeeperError::Crypto(other),
+    })?;
+    Ok((pt, mk_kcv))
+}
+
+/// Encode the key bundle: repeated `tag u8 | len u16be | bytes`.
+fn encode_bundle(items: &[(u8, &[u8])]) -> Result<LockedBuf> {
+    let total: usize = items
+        .iter()
+        .map(|(_, b)| 3usize.saturating_add(b.len()))
+        .sum();
+    let mut buf = LockedBuf::new(total).map_err(crypto::Error::from)?;
+    let out = buf.as_mut_slice();
+    let mut pos = 0usize;
+    for (tag, bytes) in items {
+        let len = u16::try_from(bytes.len()).map_err(|_| KeeperError::BadBlob)?;
+        let end = pos.saturating_add(3).saturating_add(bytes.len());
+        let dst = out.get_mut(pos..end).ok_or(KeeperError::BadBlob)?;
+        let (hdr, body) = dst.split_at_mut(3);
+        hdr.copy_from_slice(&[*tag, len.to_be_bytes()[0], len.to_be_bytes()[1]]);
+        body.copy_from_slice(bytes);
+        pos = end;
+    }
+    Ok(buf)
+}
+
+/// Find one tag in a bundle. Every tag must appear exactly once.
+fn bundle_item(bundle: &[u8], want: u8) -> Result<&[u8]> {
+    let mut rest = bundle;
+    let mut found: Option<&[u8]> = None;
+    while !rest.is_empty() {
+        let (hdr, tail) = rest.split_at_checked(3).ok_or(KeeperError::BadBlob)?;
+        let [tag, hi, lo] = <[u8; 3]>::try_from(hdr).map_err(|_| KeeperError::BadBlob)?;
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        let (body, tail) = tail.split_at_checked(len).ok_or(KeeperError::BadBlob)?;
+        if tag == want {
+            if found.is_some() {
+                return Err(KeeperError::BadBlob);
+            }
+            found = Some(body);
+        }
+        rest = tail;
+    }
+    found.ok_or(KeeperError::BadBlob)
+}
+
+/// Everything the first-install key ceremony produces (spec § Key ceremony).
+#[derive(Debug)]
+pub struct CeremonyOutput {
+    /// One share per holder, each shown once and then wiped.
+    pub shares: Vec<LockedBuf>,
+    /// MK sealed under RK, for the store.
+    pub mk_blob: Vec<u8>,
+    /// Signing seeds sealed under RK, for the store.
+    pub keys_blob: Vec<u8>,
+    /// The first signed root: empty tree, counter 1.
+    pub genesis_root: SignedRoot,
+}
+
+/// Generate RK, MK and the signing keys, seal them, split RK `k`-of-`n`.
+/// Returns the ceremony output and the unsealed keeper (RK already wiped).
+///
+/// # Errors
+/// Crypto or locked-memory failures; invalid `k`/`n`.
+pub fn ceremony(k: u8, n: u8, now: u64) -> Result<(CeremonyOutput, Unsealed)> {
+    let rk = Key32::generate()?;
+    let mk = Key32::generate()?;
+    let root_key = DualSigningKey::generate()?;
+    let audit_key = DualSigningKey::generate()?;
+    let mk_kcv = kcv::compute(mk.expose(), MK_KCV_LABEL)?;
+
+    let mk_blob = seal_blob(&rk, KIND_MK, &mk_kcv, mk.expose())?;
+    let bundle = encode_bundle(&[
+        (TAG_ROOT_SEEDS, root_key.expose_seeds()),
+        (TAG_AUDIT_SEEDS, audit_key.expose_seeds()),
+    ])?;
+    let keys_blob = seal_blob(&rk, KIND_KEYS, &mk_kcv, bundle.as_slice())?;
+    let shares = shamir::split(&rk, k, n)?;
+    drop(rk);
+
+    let keeper = Unsealed {
+        mk,
+        mk_kcv,
+        root_key,
+        audit_key,
+    };
+    let genesis_root = keeper.sign_root(RootBody {
+        tree_size: 0,
+        merkle_root: crypto::hash::merkle_root(&[]),
+        counter: 1,
+        timestamp: now,
+    })?;
+    Ok((
+        CeremonyOutput {
+            shares,
+            mk_blob,
+            keys_blob,
+            genesis_root,
+        },
+        keeper,
+    ))
+}
+
+/// Unseal progress after a share is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// More shares are needed.
+    NeedMore {
+        /// Distinct shares held.
+        have: u8,
+        /// Threshold.
+        need: u8,
+    },
+    /// Enough shares are held; call [`Sealed::unseal`].
+    Ready,
+}
+
+/// The sealed keeper: collects shares until it reaches the threshold.
+#[derive(Debug, Default)]
+pub struct Sealed {
+    shares: Vec<LockedBuf>,
+}
+
+impl Sealed {
+    /// A keeper holding no shares.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accept one share (checksum verified, duplicates ignored, all shares
+    /// must belong to the same split).
+    ///
+    /// # Errors
+    /// [`KeeperError::BadShare`].
+    pub fn submit(&mut self, share: &[u8]) -> Result<Progress> {
+        shamir::check_share(share).map_err(|_| KeeperError::BadShare)?;
+        // Layout (crypto::shamir): version, threshold, set_id[8], x, ...
+        let need = *share.get(1).ok_or(KeeperError::BadShare)?;
+        let set_id = share.get(2..10).ok_or(KeeperError::BadShare)?;
+        if let Some(first) = self.shares.first() {
+            let s = first.as_slice();
+            if s.get(1) != Some(&need) || !ct_eq(s.get(2..10).unwrap_or_default(), set_id) {
+                return Err(KeeperError::BadShare);
+            }
+        }
+        let x = share.get(10).ok_or(KeeperError::BadShare)?;
+        let dup = self.shares.iter().any(|s| s.as_slice().get(10) == Some(x));
+        if !dup {
+            self.shares
+                .push(LockedBuf::from_slice(share).map_err(crypto::Error::from)?);
+        }
+        let have = u8::try_from(self.shares.len()).unwrap_or(u8::MAX);
+        Ok(if have >= need {
+            Progress::Ready
+        } else {
+            Progress::NeedMore { have, need }
+        })
+    }
+
+    /// Discard every held share (operator abort, or after a failed unseal).
+    pub fn reset(&mut self) {
+        self.shares.clear();
+    }
+
+    /// Reconstruct RK, open both blobs, verify MK, wipe RK and the shares.
+    ///
+    /// On failure the shares are discarded, so a bad share cannot poison
+    /// later attempts.
+    ///
+    /// # Errors
+    /// [`KeeperError::BadShare`] if reconstruction fails;
+    /// [`KeeperError::WrongKey`] if RK does not open the blobs;
+    /// [`KeeperError::BadBlob`] / [`KeeperError::MkCorrupt`] for damaged blobs.
+    pub fn unseal(&mut self, mk_blob: &[u8], keys_blob: &[u8]) -> Result<Unsealed> {
+        let result = self.unseal_inner(mk_blob, keys_blob);
+        self.reset();
+        result
+    }
+
+    fn unseal_inner(&self, mk_blob: &[u8], keys_blob: &[u8]) -> Result<Unsealed> {
+        let views: Vec<&[u8]> = self.shares.iter().map(LockedBuf::as_slice).collect();
+        let rk = shamir::combine(&views).map_err(|_| KeeperError::BadShare)?;
+        let (mk_bytes, mk_kcv) = open_blob(&rk, KIND_MK, mk_blob)?;
+        let (bundle, keys_kcv) = open_blob(&rk, KIND_KEYS, keys_blob)?;
+        drop(rk);
+        if mk_bytes.len() != KEY_LEN || !ct_eq(&mk_kcv, &keys_kcv) {
+            return Err(KeeperError::BadBlob);
+        }
+        if !kcv::verify(mk_bytes.as_slice(), MK_KCV_LABEL, &mk_kcv)? {
+            return Err(KeeperError::MkCorrupt);
+        }
+        let mk = Key32::from_slice(mk_bytes.as_slice())?;
+        let root_key = DualSigningKey::from_seeds(bundle_item(bundle.as_slice(), TAG_ROOT_SEEDS)?)?;
+        let audit_key =
+            DualSigningKey::from_seeds(bundle_item(bundle.as_slice(), TAG_AUDIT_SEEDS)?)?;
+        Ok(Unsealed {
+            mk,
+            mk_kcv,
+            root_key,
+            audit_key,
+        })
+    }
+}
+
+/// The unsealed keeper. Dropping it wipes every key it holds.
+#[derive(Debug)]
+pub struct Unsealed {
+    mk: Key32,
+    mk_kcv: [u8; kcv::KCV_LEN],
+    root_key: DualSigningKey,
+    audit_key: DualSigningKey,
+}
+
+impl Unsealed {
+    /// The root-signing public key (for the store and the standby).
+    #[must_use]
+    pub fn root_public(&self) -> &DualPublicKey {
+        self.root_key.public()
+    }
+
+    /// The audit-signing public key.
+    #[must_use]
+    pub fn audit_public(&self) -> &DualPublicKey {
+        self.audit_key.public()
+    }
+
+    /// Write-path step 1: MK still matches its KCV.
+    ///
+    /// # Errors
+    /// [`KeeperError::MkCorrupt`] (fatal: the caller aborts).
+    pub fn check_mk(&self) -> Result<()> {
+        if kcv::verify(self.mk.expose(), MK_KCV_LABEL, &self.mk_kcv)? {
+            Ok(())
+        } else {
+            Err(KeeperError::MkCorrupt)
+        }
+    }
+
+    /// Write-path steps 1 and 2: check MK, then encrypt the secret with a
+    /// fresh DEK wrapped twice under MK.
+    ///
+    /// # Errors
+    /// [`KeeperError::MkCorrupt`], or a crypto error (including
+    /// `IntegrityFault` if the two wraps differ).
+    pub fn seal_record(&self, aad: &RecordAad<'_>, plaintext: &[u8]) -> Result<SealedRecord> {
+        self.check_mk()?;
+        Ok(record::seal(&self.mk, aad, plaintext)?)
+    }
+
+    /// Write-path step 4: decrypt what the store read back from disk and
+    /// compare with the original plaintext.
+    ///
+    /// # Errors
+    /// `IntegrityFault` on any mismatch.
+    pub fn verify_readback(
+        &self,
+        aad: &RecordAad<'_>,
+        rec: &SealedRecord,
+        original: &[u8],
+    ) -> Result<()> {
+        Ok(record::verify_readback(&self.mk, aad, rec, original)?)
+    }
+
+    /// Decrypt a stored record.
+    ///
+    /// # Errors
+    /// `Decrypt` for any damaged or mismatched record.
+    pub fn open_record(&self, aad: &RecordAad<'_>, rec: &SealedRecord) -> Result<LockedBuf> {
+        Ok(record::open(&self.mk, aad, rec)?)
+    }
+
+    /// Write-path step 6: sign a new database root.
+    ///
+    /// # Errors
+    /// Signing failure (including self-verification failure).
+    pub fn sign_root(&self, body: RootBody) -> Result<SignedRoot> {
+        body.sign(&self.root_key)
+            .map_err(|_| KeeperError::Crypto(crypto::Error::IntegrityFault))
+    }
+
+    /// Sign an audit entry.
+    ///
+    /// # Errors
+    /// Signing failure.
+    pub fn sign_audit(&self, entry: &[u8]) -> Result<crypto::sign::DualSignature> {
+        Ok(self.audit_key.sign("audit", entry)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PH: [u8; 32] = [1u8; 32];
+
+    fn aad(name: &str, version: u64) -> RecordAad<'_> {
+        RecordAad {
+            format_version: record::FORMAT_VERSION,
+            name,
+            version,
+            policy_hash: &PH,
+        }
+    }
+
+    fn unseal_with(out: &CeremonyOutput, idx: &[usize]) -> Result<Unsealed> {
+        let mut s = Sealed::new();
+        for i in idx {
+            s.submit(out.shares[*i].as_slice())?;
+        }
+        s.unseal(&out.mk_blob, &out.keys_blob)
+    }
+
+    #[test]
+    fn ceremony_then_quorum_unseal_round_trips() {
+        let (out, k1) = ceremony(3, 5, 1).unwrap();
+        out.genesis_root.verify(k1.root_public()).unwrap();
+        assert_eq!(out.genesis_root.body.counter, 1);
+        let rec = k1.seal_record(&aad("a/b", 1), b"value").unwrap();
+
+        let k2 = unseal_with(&out, &[4, 0, 2]).unwrap();
+        assert_eq!(k2.root_public(), k1.root_public());
+        assert_eq!(k2.audit_public(), k1.audit_public());
+        assert_eq!(
+            k2.open_record(&aad("a/b", 1), &rec).unwrap().as_slice(),
+            b"value"
+        );
+    }
+
+    #[test]
+    fn progress_and_duplicates() {
+        let (out, _) = ceremony(3, 5, 1).unwrap();
+        let mut s = Sealed::new();
+        assert_eq!(
+            s.submit(out.shares[0].as_slice()).unwrap(),
+            Progress::NeedMore { have: 1, need: 3 }
+        );
+        assert_eq!(
+            s.submit(out.shares[0].as_slice()).unwrap(),
+            Progress::NeedMore { have: 1, need: 3 }
+        );
+        assert_eq!(
+            s.submit(out.shares[1].as_slice()).unwrap(),
+            Progress::NeedMore { have: 2, need: 3 }
+        );
+        assert_eq!(s.submit(out.shares[2].as_slice()).unwrap(), Progress::Ready);
+    }
+
+    #[test]
+    fn too_few_shares_fail_and_reset() {
+        let (out, _) = ceremony(3, 5, 1).unwrap();
+        let mut s = Sealed::new();
+        s.submit(out.shares[0].as_slice()).unwrap();
+        s.submit(out.shares[1].as_slice()).unwrap();
+        assert_eq!(
+            s.unseal(&out.mk_blob, &out.keys_blob).unwrap_err(),
+            KeeperError::BadShare
+        );
+        // Shares were discarded: a fresh full set still works.
+        unseal_with(&out, &[0, 1, 2]).unwrap();
+    }
+
+    #[test]
+    fn shares_from_another_vault_are_refused() {
+        let (a, _) = ceremony(2, 3, 1).unwrap();
+        let (b, _) = ceremony(2, 3, 1).unwrap();
+        let mut s = Sealed::new();
+        s.submit(a.shares[0].as_slice()).unwrap();
+        assert_eq!(
+            s.submit(b.shares[1].as_slice()).unwrap_err(),
+            KeeperError::BadShare
+        );
+        // A complete set of B's shares does not open A's blobs.
+        let mut s = Sealed::new();
+        s.submit(b.shares[0].as_slice()).unwrap();
+        s.submit(b.shares[1].as_slice()).unwrap();
+        assert_eq!(
+            s.unseal(&a.mk_blob, &a.keys_blob).unwrap_err(),
+            KeeperError::WrongKey
+        );
+    }
+
+    #[test]
+    fn typo_in_share_refused() {
+        let (out, _) = ceremony(2, 3, 1).unwrap();
+        let mut bad = out.shares[0].as_slice().to_vec();
+        bad[20] ^= 0x10;
+        assert_eq!(
+            Sealed::new().submit(&bad).unwrap_err(),
+            KeeperError::BadShare
+        );
+    }
+
+    #[test]
+    fn damaged_or_swapped_blobs_refused() {
+        let (out, _) = ceremony(2, 3, 1).unwrap();
+        for i in 0..out.mk_blob.len() {
+            let mut b = out.mk_blob.clone();
+            b[i] ^= 1;
+            assert!(
+                unseal_with(&out_with(&out, Some(b), None), &[0, 1]).is_err(),
+                "mk byte {i}"
+            );
+        }
+        // Swapping the two blobs fails on the kind byte.
+        let swapped = out_with(&out, Some(out.keys_blob.clone()), Some(out.mk_blob.clone()));
+        assert_eq!(
+            unseal_with(&swapped, &[0, 1]).unwrap_err(),
+            KeeperError::BadBlob
+        );
+    }
+
+    fn out_with(o: &CeremonyOutput, mk: Option<Vec<u8>>, keys: Option<Vec<u8>>) -> CeremonyOutput {
+        CeremonyOutput {
+            shares: o
+                .shares
+                .iter()
+                .map(|s| LockedBuf::from_slice(s.as_slice()).unwrap())
+                .collect(),
+            mk_blob: mk.unwrap_or_else(|| o.mk_blob.clone()),
+            keys_blob: keys.unwrap_or_else(|| o.keys_blob.clone()),
+            genesis_root: o.genesis_root.clone(),
+        }
+    }
+
+    #[test]
+    fn write_path_crypto_steps() {
+        let (_, k) = ceremony(2, 3, 1).unwrap();
+        let a = aad("db/x", 2);
+        k.check_mk().unwrap();
+        let rec = k.seal_record(&a, b"pw").unwrap();
+        k.verify_readback(&a, &rec, b"pw").unwrap();
+        assert!(k.verify_readback(&a, &rec, b"pX").is_err());
+        let root = k
+            .sign_root(RootBody {
+                tree_size: 1,
+                merkle_root: [3u8; 32],
+                counter: 2,
+                timestamp: 5,
+            })
+            .unwrap();
+        root.verify(k.root_public()).unwrap();
+        let sig = k.sign_audit(b"entry").unwrap();
+        crypto::sign::verify(k.audit_public(), "audit", b"entry", &sig).unwrap();
+    }
+
+    #[test]
+    fn bundle_rejects_duplicates_and_truncation() {
+        let b = encode_bundle(&[(1, b"aa"), (2, b"bbb")]).unwrap();
+        assert_eq!(bundle_item(b.as_slice(), 2).unwrap(), b"bbb");
+        assert_eq!(
+            bundle_item(b.as_slice(), 3).unwrap_err(),
+            KeeperError::BadBlob
+        );
+        let dup = encode_bundle(&[(1, b"aa"), (1, b"cc")]).unwrap();
+        assert_eq!(
+            bundle_item(dup.as_slice(), 1).unwrap_err(),
+            KeeperError::BadBlob
+        );
+        let s = b.as_slice();
+        assert_eq!(
+            bundle_item(&s[..s.len() - 1], 2).unwrap_err(),
+            KeeperError::BadBlob
+        );
+    }
+}

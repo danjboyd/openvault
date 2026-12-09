@@ -1,0 +1,402 @@
+use super::*;
+use crate::root::RootBody;
+use crypto::keys::Key32;
+use crypto::record::RecordAad;
+use crypto::sign::DualSigningKey;
+use std::fs;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let r: [u8; 8] = crypto::rng::array();
+        let name = u64::from_be_bytes(r);
+        let p = std::env::temp_dir().join(format!("ov-store-test-{name:016x}"));
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn name(s: &str) -> SecretName {
+    SecretName::new(s).unwrap()
+}
+
+fn value(n: &str, version: u64, pt: &[u8]) -> Record {
+    let mk = Key32::from_slice(&[4u8; 32]).unwrap();
+    let ph = [1u8; 32];
+    let aad = RecordAad {
+        format_version: record::RECORD_FORMAT,
+        name: n,
+        version,
+        policy_hash: &ph,
+    };
+    let sealed = crypto::record::seal(&mk, &aad, pt).unwrap();
+    Record::value(&name(n), version, ph, 1_800_000_000, &sealed).unwrap()
+}
+
+fn commit(s: &mut Store, k: &DualSigningKey) {
+    let root = RootBody {
+        tree_size: s.tree_size(),
+        merkle_root: s.merkle_root(),
+        counter: s.next_counter(),
+        timestamp: 1_800_000_000,
+    }
+    .sign(k)
+    .unwrap();
+    s.commit_root(&root).unwrap();
+}
+
+fn put(s: &mut Store, k: &DualSigningKey, rec: &Record) {
+    let i = s.append(rec).unwrap();
+    assert_eq!(&s.read_back(i).unwrap(), rec);
+    commit(s, k);
+}
+
+/// A store with `a` v1, `a` v2, `b` v1 committed.
+fn populated(dir: &Path, k: &DualSigningKey) -> Store {
+    let mut s = Store::open(dir, k.public()).unwrap();
+    put(&mut s, k, &value("a", 1, b"one"));
+    put(&mut s, k, &value("a", 2, b"two"));
+    put(&mut s, k, &value("b", 1, b"bee"));
+    s
+}
+
+fn assert_committed_state(s: &Store) {
+    assert_eq!(s.committed_size(), 3);
+    assert!(!s.has_pending());
+    assert_eq!(s.latest(&name("a")).unwrap().version(), 2);
+    assert_eq!(s.latest(&name("b")).unwrap().version(), 1);
+    assert_eq!(s.list(""), vec![(name("a"), 2), (name("b"), 1)]);
+}
+
+#[test]
+fn fresh_directory_is_empty() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let s = Store::open(&d.0.join("data"), k.public()).unwrap();
+    assert_eq!(s.committed_size(), 0);
+    assert_eq!(s.next_counter(), 1);
+    assert!(s.root().is_none());
+    // Reopening an initialised but empty directory also works.
+    Store::open(&d.0.join("data"), k.public()).unwrap();
+}
+
+#[test]
+fn put_get_list_delete_and_versions() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    assert_committed_state(&s);
+    assert_eq!(s.get(&name("a"), 1).unwrap().version(), 1);
+    assert_eq!(s.list("a"), vec![(name("a"), 2)]);
+    assert_eq!(s.next_counter(), 4);
+
+    // Wrong versions conflict; tombstones need a live name.
+    assert_eq!(
+        s.append(&value("a", 2, b"x")).unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(
+        s.append(&value("c", 2, b"x")).unwrap_err(),
+        StoreError::Conflict
+    );
+    let tomb_missing = Record::tombstone(&name("zz"), 1, [0u8; 32], 0);
+    assert_eq!(s.append(&tomb_missing).unwrap_err(), StoreError::NotFound);
+
+    put(&mut s, &k, &Record::tombstone(&name("a"), 3, [0u8; 32], 0));
+    assert!(s.latest(&name("a")).is_none());
+    assert!(s.get(&name("a"), 2).is_some(), "old versions stay");
+    assert!(s.get(&name("a"), 3).is_none(), "tombstone is not a value");
+    assert_eq!(s.list(""), vec![(name("b"), 1)]);
+    let again = Record::tombstone(&name("a"), 4, [0u8; 32], 0);
+    assert_eq!(s.append(&again).unwrap_err(), StoreError::NotFound);
+
+    // Re-creating after delete continues the version sequence.
+    put(&mut s, &k, &value("a", 4, b"back"));
+    assert_eq!(s.latest(&name("a")).unwrap().version(), 4);
+}
+
+#[test]
+fn only_one_pending_write() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = Store::open(&d.0, k.public()).unwrap();
+    s.append(&value("a", 1, b"x")).unwrap();
+    assert!(s.has_pending());
+    assert!(s.latest(&name("a")).is_none(), "pending is not visible");
+    assert_eq!(
+        s.append(&value("b", 1, b"y")).unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(s.compact().unwrap_err(), StoreError::Conflict);
+}
+
+#[test]
+fn reopen_preserves_committed_state() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    drop(populated(&d.0, &k));
+    let s = Store::open(&d.0, k.public()).unwrap();
+    assert_committed_state(&s);
+    assert_eq!(s.next_counter(), 4);
+}
+
+#[test]
+fn commit_root_checks() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let other = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    s.append(&value("c", 1, b"x")).unwrap();
+    let good = RootBody {
+        tree_size: s.tree_size(),
+        merkle_root: s.merkle_root(),
+        counter: s.next_counter(),
+        timestamp: 0,
+    };
+    let bad = [
+        RootBody {
+            counter: good.counter + 1,
+            ..good
+        },
+        RootBody {
+            counter: good.counter - 1,
+            ..good
+        },
+        RootBody {
+            tree_size: good.tree_size - 1,
+            ..good
+        },
+        RootBody {
+            merkle_root: [0u8; 32],
+            ..good
+        },
+    ];
+    for b in bad {
+        assert_eq!(
+            s.commit_root(&b.sign(&k).unwrap()).unwrap_err(),
+            StoreError::Conflict
+        );
+    }
+    assert_eq!(
+        s.commit_root(&good.sign(&other).unwrap()).unwrap_err(),
+        StoreError::Corrupt
+    );
+    s.commit_root(&good.sign(&k).unwrap()).unwrap();
+    assert_eq!(s.committed_size(), 4);
+}
+
+#[test]
+fn uncommitted_append_is_discarded_at_every_truncation_point() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    s.append(&value("c", 1, b"never committed")).unwrap();
+    drop(s);
+    let log_path = d.0.join(log::LOG_FILE);
+    let full = fs::read(&log_path).unwrap();
+    let scan = log::scan(&full).unwrap();
+    let last = scan.entries.last().unwrap().offset;
+    let committed_end = usize::try_from(last).unwrap();
+    for cut in committed_end..=full.len() {
+        fs::write(&log_path, &full[..cut]).unwrap();
+        let s = Store::open(&d.0, k.public()).unwrap();
+        assert_committed_state(&s);
+        assert!(s.latest(&name("c")).is_none());
+        assert_eq!(
+            fs::read(&log_path).unwrap().len(),
+            committed_end,
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn torn_garbage_after_committed_records_is_dropped() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    drop(populated(&d.0, &k));
+    let log_path = d.0.join(log::LOG_FILE);
+    let clean = fs::read(&log_path).unwrap();
+    let mut dirty = clean.clone();
+    dirty.extend_from_slice(&[0xff, 0x00, 0x13]);
+    fs::write(&log_path, &dirty).unwrap();
+    assert_committed_state(&Store::open(&d.0, k.public()).unwrap());
+    assert_eq!(fs::read(&log_path).unwrap(), clean);
+}
+
+#[test]
+fn any_flip_in_committed_log_is_fatal() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    drop(populated(&d.0, &k));
+    let log_path = d.0.join(log::LOG_FILE);
+    let clean = fs::read(&log_path).unwrap();
+    for i in 0..clean.len() {
+        let mut bad = clean.clone();
+        bad[i] ^= 0x01;
+        fs::write(&log_path, &bad).unwrap();
+        assert_eq!(
+            Store::open(&d.0, k.public()).unwrap_err(),
+            StoreError::Corrupt,
+            "byte {i}"
+        );
+    }
+    fs::write(&log_path, &clean).unwrap();
+    assert_committed_state(&Store::open(&d.0, k.public()).unwrap());
+}
+
+#[test]
+fn missing_or_bad_root_is_fatal() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let other = DualSigningKey::generate().unwrap();
+    drop(populated(&d.0, &k));
+    let root_path = d.0.join(ROOT_FILE);
+    let root = fs::read(&root_path).unwrap();
+
+    assert_eq!(
+        Store::open(&d.0, other.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+
+    for i in [0usize, 5, 20, 60, 100, root.len() - 1] {
+        let mut bad = root.clone();
+        bad[i] ^= 0x80;
+        fs::write(&root_path, &bad).unwrap();
+        assert_eq!(
+            Store::open(&d.0, k.public()).unwrap_err(),
+            StoreError::Corrupt,
+            "byte {i}"
+        );
+    }
+    fs::write(&root_path, &root[..root.len() - 1]).unwrap();
+    assert_eq!(
+        Store::open(&d.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+    fs::remove_file(&root_path).unwrap();
+    assert_eq!(
+        Store::open(&d.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+}
+
+#[test]
+fn rolled_back_log_with_newer_root_is_fatal() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = Store::open(&d.0, k.public()).unwrap();
+    put(&mut s, &k, &value("a", 1, b"one"));
+    let old_log = fs::read(d.0.join(log::LOG_FILE)).unwrap();
+    put(&mut s, &k, &value("a", 2, b"two"));
+    drop(s);
+    fs::write(d.0.join(log::LOG_FILE), &old_log).unwrap();
+    assert_eq!(
+        Store::open(&d.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+}
+
+#[test]
+fn compact_then_reopen_and_continue() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    s.compact().unwrap();
+    assert_eq!(
+        fs::read(d.0.join(log::LOG_FILE)).unwrap().len(),
+        usize::try_from(log::HEADER_LEN).unwrap()
+    );
+    assert_eq!(s.read_back(0).unwrap(), value_like(&s, "a", 1));
+    put(&mut s, &k, &value("c", 1, b"after"));
+    drop(s);
+    let s = Store::open(&d.0, k.public()).unwrap();
+    assert_eq!(s.committed_size(), 4);
+    assert_eq!(s.latest(&name("c")).unwrap().version(), 1);
+    assert_eq!(s.latest(&name("a")).unwrap().version(), 2);
+}
+
+fn value_like(s: &Store, n: &str, v: u64) -> Record {
+    s.get(&name(n), v).unwrap().clone()
+}
+
+#[test]
+fn crash_between_snapshot_rename_and_log_reset() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let s = populated(&d.0, &k);
+    // Step 1 of compaction only: new snapshot, old log still full.
+    snapshot::write(&d.0, &s.records, &s.frontier).unwrap();
+    drop(s);
+    let mut s = Store::open(&d.0, k.public()).unwrap();
+    assert_committed_state(&s);
+    // Open finished step 2: the log now starts after the snapshot.
+    let scan = log::scan(&fs::read(d.0.join(log::LOG_FILE)).unwrap()).unwrap();
+    assert_eq!(scan.base, 3);
+    assert!(scan.entries.is_empty());
+    put(&mut s, &k, &value("c", 1, b"x"));
+    drop(s);
+    assert_eq!(Store::open(&d.0, k.public()).unwrap().committed_size(), 4);
+}
+
+#[test]
+fn snapshot_overlap_mismatch_is_fatal() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let s = populated(&d.0, &k);
+    // A snapshot whose records differ from the log it overlaps.
+    let mut other = s.records.clone();
+    other[1] = value("a", 2, b"different");
+    let mut f = Frontier::new();
+    for r in &other {
+        f.push_record(&r.encode()).unwrap();
+    }
+    snapshot::write(&d.0, &other, &f).unwrap();
+    drop(s);
+    assert_eq!(
+        Store::open(&d.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+}
+
+#[test]
+fn snapshot_without_log_is_fatal() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    s.compact().unwrap();
+    drop(s);
+    fs::remove_file(d.0.join(log::LOG_FILE)).unwrap();
+    assert_eq!(
+        Store::open(&d.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+}
+
+#[test]
+fn corrupt_snapshot_is_fatal() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    s.compact().unwrap();
+    drop(s);
+    let p = d.0.join(snapshot::SNAPSHOT_FILE);
+    let clean = fs::read(&p).unwrap();
+    for i in (0..clean.len()).step_by(7) {
+        let mut bad = clean.clone();
+        bad[i] ^= 0x01;
+        fs::write(&p, &bad).unwrap();
+        assert_eq!(
+            Store::open(&d.0, k.public()).unwrap_err(),
+            StoreError::Corrupt,
+            "byte {i}"
+        );
+    }
+}
