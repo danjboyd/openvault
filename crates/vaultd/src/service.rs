@@ -10,6 +10,7 @@
 //! the uncommitted record (docs/m1-plan.md "Recovery").
 
 use crate::keeper::{self, CeremonyOutput, KeeperError, Sealed, Unsealed};
+use crate::pki::{Ca, PkiError};
 use crate::root::{RootBody, SignedRoot};
 use crate::store::record::{Kind, RECORD_FORMAT, Record};
 use crate::store::{Store, StoreError, fsutil};
@@ -28,6 +29,12 @@ pub const KEYS_BLOB: &str = "keys.blob";
 /// File holding the root-signing public key (needed to verify the store
 /// before unseal).
 pub const ROOT_PUB: &str = "root.pub";
+/// The internal CA certificate (DER). Admins and agents pin it.
+pub const CA_CERT: &str = "ca.crt";
+/// The TLS server certificate (DER).
+pub const TLS_CERT: &str = "tls.crt";
+/// The TLS server key (PKCS#8, unencrypted, 0600): DECISIONS F4.
+pub const TLS_KEY: &str = "tls.key";
 
 /// Service failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +49,8 @@ pub enum ServiceError {
     AlreadyInitialised,
     /// The vault has no key ceremony output yet.
     NotInitialised,
+    /// Certificate generation or issuance failed.
+    Pki(PkiError),
     /// An earlier write failed after its record was appended. Restart.
     Halted,
 }
@@ -54,6 +63,7 @@ impl fmt::Display for ServiceError {
             Self::NotFound => f.write_str("not found"),
             Self::AlreadyInitialised => f.write_str("vault already initialised"),
             Self::NotInitialised => f.write_str("vault not initialised"),
+            Self::Pki(e) => write!(f, "pki: {e}"),
             Self::Halted => f.write_str("vault halted after a failed write; restart it"),
         }
     }
@@ -64,6 +74,12 @@ impl std::error::Error for ServiceError {}
 impl From<StoreError> for ServiceError {
     fn from(e: StoreError) -> Self {
         Self::Store(e)
+    }
+}
+
+impl From<PkiError> for ServiceError {
+    fn from(e: PkiError) -> Self {
+        Self::Pki(e)
     }
 }
 
@@ -79,19 +95,43 @@ fn read_required(dir: &Path, name: &str) -> Result<Vec<u8>> {
     fsutil::read_opt(&dir.join(name))?.ok_or(ServiceError::NotInitialised)
 }
 
-/// First install: run the key ceremony and write blobs and the genesis root.
-/// Returns the shares (show each once to its holder) and the running vault.
+/// First install: generate the internal CA and the TLS server certificate
+/// for `server_names`, run the key ceremony, and write blobs, certificates
+/// and the genesis root. Returns the shares (show each once to its holder)
+/// and the running vault.
 ///
 /// # Errors
-/// [`ServiceError::AlreadyInitialised`] if blobs or a root exist.
-pub fn initialise(dir: &Path, k: u8, n: u8, now: u64) -> Result<(Vec<LockedBuf>, Vault)> {
-    std::fs::create_dir_all(dir).map_err(|e| ServiceError::Store(StoreError::from(e)))?;
-    for f in [MK_BLOB, KEYS_BLOB, ROOT_PUB, crate::store::ROOT_FILE] {
+/// [`ServiceError::AlreadyInitialised`] if blobs or a root exist;
+/// [`ServiceError::Pki`] for bad server names.
+pub fn initialise(
+    dir: &Path,
+    k: u8,
+    n: u8,
+    now: u64,
+    server_names: &[String],
+) -> Result<(Vec<LockedBuf>, Vault)> {
+    let io = |e: std::io::Error| ServiceError::Store(StoreError::from(e));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+    }
+    for f in [
+        MK_BLOB,
+        KEYS_BLOB,
+        ROOT_PUB,
+        CA_CERT,
+        TLS_KEY,
+        crate::store::ROOT_FILE,
+    ] {
         if dir.join(f).exists() {
             return Err(ServiceError::AlreadyInitialised);
         }
     }
-    let (out, keeper) = keeper::ceremony(k, n, now)?;
+    let ca = Ca::generate(now)?;
+    let tls = ca.issue_server(server_names, now)?;
+    let (out, keeper) = keeper::ceremony(k, n, now, &ca.key_pkcs8())?;
     let CeremonyOutput {
         shares,
         mk_blob,
@@ -101,6 +141,9 @@ pub fn initialise(dir: &Path, k: u8, n: u8, now: u64) -> Result<(Vec<LockedBuf>,
     fsutil::replace(dir, MK_BLOB, &mk_blob)?;
     fsutil::replace(dir, KEYS_BLOB, &keys_blob)?;
     fsutil::replace(dir, ROOT_PUB, &keeper.root_public().encode())?;
+    fsutil::replace(dir, CA_CERT, ca.cert_der())?;
+    fsutil::replace(dir, TLS_CERT, &tls.cert_der)?;
+    fsutil::replace(dir, TLS_KEY, &tls.key_pkcs8)?;
     let mut store = Store::open(dir, keeper.root_public())?;
     store.commit_root(&genesis_root)?;
     Ok((shares, Vault::new(dir, store, keeper)))
@@ -183,7 +226,6 @@ pub struct Secret {
 /// The running, unsealed vault.
 #[derive(Debug)]
 pub struct Vault {
-    #[allow(dead_code, reason = "used by compaction and audit in later steps")]
     dir: PathBuf,
     store: Store,
     keeper: Unsealed,
@@ -218,6 +260,17 @@ impl Vault {
     #[must_use]
     pub fn root_public(&self) -> &DualPublicKey {
         self.keeper.root_public()
+    }
+
+    /// Issue an admin client certificate (DER) for a P-256 public key.
+    ///
+    /// # Errors
+    /// [`ServiceError::Pki`], or a missing `ca.crt`.
+    pub fn issue_admin(&self, name: &str, spki_der: &[u8], now: u64) -> Result<Vec<u8>> {
+        self.live()?;
+        let ca_cert = read_required(&self.dir, CA_CERT)?;
+        let ca = Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?;
+        Ok(ca.issue_admin(name, spki_der, now)?)
     }
 
     /// The current signed root.
@@ -341,6 +394,10 @@ impl Vault {
 mod tests {
     use super::*;
 
+    fn names() -> Vec<String> {
+        vec!["vault.test".into()]
+    }
+
     fn name(s: &str) -> SecretName {
         SecretName::new(s).unwrap()
     }
@@ -362,7 +419,7 @@ mod tests {
     #[test]
     fn put_get_delete_list_and_reopen() {
         let dir = tmp();
-        let (shares, mut v) = initialise(&dir, 2, 3, 10).unwrap();
+        let (shares, mut v) = initialise(&dir, 2, 3, 10, &names()).unwrap();
         let n = name("app/db/password");
         assert_eq!(v.put(&n, b"one", [0; 32], 11).unwrap(), 1);
         assert_eq!(v.put(&n, b"two", [0; 32], 12).unwrap(), 2);
@@ -370,6 +427,17 @@ mod tests {
         assert_eq!(v.get(&n, Some(1)).unwrap().value.as_slice(), b"one");
         assert_eq!(v.list("app/").unwrap().len(), 1);
         assert_eq!(v.root().unwrap().body.counter, 3);
+        let (_k, spki) = crate::pki::generate_admin_key().unwrap();
+        assert!(!v.issue_admin("alice", &spki, 11).unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(TLS_KEY))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         drop(v);
 
         let mut s = SealedVault::open(&dir).unwrap();
@@ -388,12 +456,12 @@ mod tests {
     fn initialise_twice_refused_and_wrong_vault_shares_refused() {
         let a = tmp();
         let b = tmp();
-        let (_, _va) = initialise(&a, 2, 3, 1).unwrap();
+        let (_, _va) = initialise(&a, 2, 3, 1, &names()).unwrap();
         assert_eq!(
-            initialise(&a, 2, 3, 1).unwrap_err(),
+            initialise(&a, 2, 3, 1, &names()).unwrap_err(),
             ServiceError::AlreadyInitialised
         );
-        let (sb, _vb) = initialise(&b, 2, 3, 1).unwrap();
+        let (sb, _vb) = initialise(&b, 2, 3, 1, &names()).unwrap();
         let mut s = SealedVault::open(&a).unwrap();
         s.submit(sb[0].as_slice()).unwrap();
         s.submit(sb[1].as_slice()).unwrap();

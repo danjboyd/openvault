@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn sealed_refuses_then_unseals_then_serves() {
         let dir = tmp();
-        let (shares, v) = service::initialise(&dir, 2, 3, 1).unwrap();
+        let (shares, v) = service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
         drop(v);
         let mut st = State::Sealed(SealedVault::open(&dir).unwrap());
         let name = SecretName::new("a/b").unwrap();

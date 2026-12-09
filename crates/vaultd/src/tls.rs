@@ -283,7 +283,8 @@ mod tests {
 
         let r: [u8; 8] = crypto::rng::array();
         let dir = std::env::temp_dir().join(format!("ov-tls-{}", u64::from_be_bytes(r)));
-        let (_shares, vault) = service::initialise(&dir, 2, 3, now).unwrap();
+        let (_shares, vault) =
+            service::initialise(&dir, 2, 3, now, &["vault.test".to_string()]).unwrap();
         let state = Arc::new(Mutex::new(State::Unsealed(vault)));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

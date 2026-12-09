@@ -61,6 +61,22 @@ behind its seam until the owner decides otherwise.
   mandatory hybrid TLS group. In force: build and test aws-lc-rs + rustls on
   OpenBSD amd64 first (M0 item); if it fails, stop and report rather than
   change the transport. Status: OpenBSD check pending.
+- **F4. The TLS server key cannot be sealed under RK.** Spec § Key hierarchy
+  item 4 stores the TLS server key "encrypted under RK or held in the HSM".
+  But § Unseal says a sealed vaultd answers unseal requests, and § Protocol
+  sends `ADMIN_UNSEAL` from vaultctl over TLS. A sealed vault cannot open RK,
+  so it cannot complete a TLS handshake and could never be unsealed.
+  **Decided by the owner (ask #11551, option A):** the TLS server key lives on disk
+  unencrypted, mode 0600, readable only by the network process, and admins
+  pin the internal CA. The internal CA key, root and audit signing keys stay
+  under RK as specified. Rationale: someone holding the disk can already
+  impersonate the server's network identity, but the protocol gives them
+  nothing: shares are useless without the sealed blobs plus k of them, and
+  admins authenticate with their own certificates. Alternatives: a separate
+  "sealed-mode" TLS key used only for status and unseal (more moving
+  parts, same exposure), or unseal over a local console or Unix socket only
+  (no remote unseal). Seam: `vaultd::service` key files. Reported 2026-12-09
+  in AIManager ask #11551; the owner chose option A the same day.
 
 ## Implementation notes (not owner decisions; recorded for review)
 
