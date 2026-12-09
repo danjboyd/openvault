@@ -456,7 +456,18 @@ pub fn serve_keeper<S: Storage, T: Read + Write>(
                 code: proto::vault::ErrorCode::BAD_REQUEST,
             }),
         };
-        let bytes = reply.encode_frame().map_err(|_| IpcError::Protocol)?;
+        // A reply too large for one frame (a list of thousands of names)
+        // becomes an error reply: the keeper must not exit over it, since
+        // a restart reseals the vault.
+        let bytes = match reply.encode_frame() {
+            Ok(b) => b,
+            Err(_) => VaultMsg::Error(proto::vault::Error {
+                request_id: *reply.request_id(),
+                code: proto::vault::ErrorCode::UNAVAILABLE,
+            })
+            .encode_frame()
+            .map_err(|_| IpcError::Protocol)?,
+        };
         chan.send(K_REPLY, &bytes)?;
         if state.is_halted() {
             chan.send(K_HALTED, &[])?;

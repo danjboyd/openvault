@@ -112,6 +112,9 @@ pub struct Store {
     root: Option<SignedRoot>,
     /// Committed records only.
     index: BTreeMap<SecretName, NameState>,
+    /// An append failed at the I/O level: after a failed `fsync` the page
+    /// cache can't be trusted, so no further appends until restart.
+    failed: bool,
 }
 
 fn to_u64(n: usize) -> Result<u64, StoreError> {
@@ -158,6 +161,7 @@ impl Store {
             committed: 0,
             root: None,
             index: BTreeMap::new(),
+            failed: false,
         }
     }
 
@@ -198,6 +202,11 @@ impl Store {
             return Err(StoreError::Corrupt);
         }
         let keep = tree_size.saturating_sub(snap_len);
+        // At most one write is ever pending, so at most one valid entry may
+        // follow the signed root. More means tampering or a bug: refuse.
+        if tail.len() > keep.saturating_add(1) {
+            return Err(StoreError::Corrupt);
+        }
         let cut_at = tail.get(keep).map_or(scan.valid_end, |e| e.offset);
         tail.truncate(keep);
         records.extend(tail.iter().map(|e| e.record.clone()));
@@ -230,6 +239,7 @@ impl Store {
             committed: 0,
             root,
             index: BTreeMap::new(),
+            failed: false,
         };
         store.index_through(tree_size)?;
         Ok(store)
@@ -288,11 +298,16 @@ impl Store {
     /// is not the next one for the name; [`StoreError::NotFound`] for a
     /// tombstone on a missing or deleted name; [`StoreError::Io`].
     pub fn append(&mut self, rec: &Record) -> Result<u64, StoreError> {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
         if self.has_pending() {
             return Err(StoreError::Conflict);
         }
         self.check_version(rec)?;
-        let offset = log::append(&self.dir.join(log::LOG_FILE), rec)?;
+        let offset = log::append(&self.dir.join(log::LOG_FILE), rec).inspect_err(|_| {
+            self.failed = true;
+        })?;
         self.frontier.push_record(&rec.encode())?;
         self.records.push(rec.clone());
         self.log_offsets.push(offset);

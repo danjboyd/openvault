@@ -2,18 +2,20 @@
 //!
 //! ```text
 //! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]
-//! vaultd serve -d DIR -l ADDR:PORT [-D]
+//! vaultd serve -d DIR -l ADDR:PORT [-g] [-D]
 //! ```
 //!
 //! `init` runs the key ceremony, prints one share per line (hand each to its
 //! holder, then clear the terminal), and issues the first admin
-//! certificates into OUTDIR.
+//! certificates into OUTDIR. Like `serve`, it refuses to run if it cannot
+//! lock memory, unless `-D` is given.
 //!
 //! `serve` runs the privilege-separated daemon (`vaultd::privsep`): a parent
 //! and store, keeper and frontend children, each hardened and sandboxed. It
 //! starts sealed and waits for `vaultctl unseal`. Every process refuses to
-//! run if it cannot lock memory (`-D`, development only, continues with a
-//! warning).
+//! run if it cannot lock memory or has no sandbox (`-D`, development only,
+//! continues with a warning). `-g` enables break-glass admin reads of
+//! secret values (`vaultctl get`), off by default.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,7 +24,7 @@ use vaultd::service::{self, CA_CERT};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]\n       vaultd serve -d DIR -l ADDR:PORT [-D]"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]\n       vaultd serve -d DIR -l ADDR:PORT [-g] [-D]"
     );
     ExitCode::from(2)
 }
@@ -48,6 +50,7 @@ struct Opts {
     out: Option<PathBuf>,
     listen: Option<String>,
     dev: bool,
+    admin_get: bool,
 }
 
 fn parse(args: &[String]) -> Option<Opts> {
@@ -56,6 +59,10 @@ fn parse(args: &[String]) -> Option<Opts> {
     while let Some(flag) = it.next() {
         if flag == "-D" {
             o.dev = true;
+            continue;
+        }
+        if flag == "-g" {
+            o.admin_get = true;
             continue;
         }
         let val = it.next()?;
@@ -97,6 +104,8 @@ fn init(o: &Opts) -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", p.display()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // The ceremony holds RK, MK and the shares: no core dumps, no swap.
+    privsep::harden("init", o.dev)?;
     let t = now();
     let (shares, mut vault) =
         service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string())?;
@@ -116,7 +125,8 @@ fn init(o: &Opts) -> Result<(), String> {
     );
     println!("Give each line to a different holder, then clear this terminal:");
     for (i, s) in shares.iter().enumerate() {
-        println!("share {}: {}", i.saturating_add(1), hex(s.as_slice()));
+        let line = zeroize::Zeroizing::new(hex(s.as_slice()));
+        println!("share {}: {}", i.saturating_add(1), line.as_str());
     }
     Ok(())
 }
@@ -125,14 +135,14 @@ fn serve(o: &Opts) -> Result<(), String> {
     let (Some(dir), Some(listen)) = (&o.dir, &o.listen) else {
         return Err("serve needs -d and -l".into());
     };
-    privsep::run_parent(dir, listen, o.dev)
+    privsep::run_parent(dir, listen, o.dev, o.admin_get)
 }
 
 /// Internal: run one child role (started by the parent, not by operators).
 fn role(name: &str, o: &Opts) -> Result<(), String> {
     match (name, &o.dir) {
         ("store", Some(dir)) => privsep::run_store(dir, o.dev),
-        ("keeper", _) => privsep::run_keeper(o.dev),
+        ("keeper", _) => privsep::run_keeper(o.dev, o.admin_get),
         ("frontend", Some(dir)) => privsep::run_frontend(dir, o.dev),
         _ => Err(format!("unknown role {name}")),
     }

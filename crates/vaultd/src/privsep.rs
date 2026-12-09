@@ -68,9 +68,46 @@ pub fn harden(role: &str, dev: bool) -> Res {
     }
 }
 
-fn restrict(res: Result<(), sandbox::Error>) -> Res {
+/// Exit when the parent does. Children have no channel to the parent, so
+/// without this, killing the parent (rc.d `stop`) would leave an unsealed
+/// keeper and a listening frontend behind. A thread polls the parent PID
+/// once a second (portable, and allowed under `pledge("stdio")`).
+fn die_with_parent(role: &'static str) -> Res {
+    let parent = std::os::unix::process::parent_id();
+    std::thread::Builder::new()
+        .name("parent-watch".into())
+        .stack_size(THREAD_STACK)
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if std::os::unix::process::parent_id() != parent {
+                    eprintln!("vaultd[{role}]: parent exited; stopping");
+                    std::process::abort();
+                }
+            }
+        })
+        .map(drop)
+        .map_err(|e| format!("parent watch: {e}"))
+}
+
+/// Apply a pledge or unveil. Where the platform has none (everything but
+/// OpenBSD, until seccomp and Landlock exist), refuse to run unless `-D`
+/// was given, and then say loudly that the process is unsandboxed.
+fn restrict(role: &str, dev: bool, res: Result<(), sandbox::Error>) -> Res {
     match res {
-        Ok(()) | Err(sandbox::Error::Unsupported) => Ok(()),
+        Ok(()) => Ok(()),
+        Err(sandbox::Error::Unsupported) if dev => {
+            eprintln!(
+                "vaultd[{role}]: WARNING: no sandbox on this platform (pledge/unveil are \
+                 OpenBSD-only); running UNSANDBOXED because of -D (development only)"
+            );
+            Ok(())
+        }
+        Err(sandbox::Error::Unsupported) => Err(
+            "no sandbox on this platform: vaultd runs sandboxed only on OpenBSD \
+             (-D runs unsandboxed, development only)"
+                .into(),
+        ),
         Err(e) => Err(format!("sandbox: {e}")),
     }
 }
@@ -95,9 +132,18 @@ fn stdout_fd() -> Result<OwnedFd, String> {
 /// Startup, sandbox or channel failures.
 pub fn run_store(dir: &Path, dev: bool) -> Res {
     harden("store", dev)?;
+    die_with_parent("store")?;
     let path = dir.to_str().ok_or("data directory path is not UTF-8")?;
-    restrict(sandbox::unveil(path, "rwc").and_then(|()| sandbox::unveil_lock()))?;
-    restrict(sandbox::pledge("stdio rpath wpath cpath flock"))?;
+    restrict(
+        "store",
+        dev,
+        sandbox::unveil(path, "rwc").and_then(|()| sandbox::unveil_lock()),
+    )?;
+    restrict(
+        "store",
+        dev,
+        sandbox::pledge("stdio rpath wpath cpath flock"),
+    )?;
     let pk = std::fs::read(dir.join(ROOT_PUB)).map_err(|e| format!("{ROOT_PUB}: {e}"))?;
     let pk = DualPublicKey::decode(&pk).map_err(|_| "root.pub is malformed")?;
     let mut store = Store::open(dir, &pk).map_err(|e| format!("store: {e}"))?;
@@ -109,11 +155,14 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
 ///
 /// # Errors
 /// Startup, sandbox or channel failures.
-pub fn run_keeper(dev: bool) -> Res {
+pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
     harden("keeper", dev)?;
-    restrict(sandbox::pledge("stdio"))?;
+    die_with_parent("keeper")?;
+    restrict("keeper", dev, sandbox::pledge("stdio"))?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
-    let sealed = SealedVault::with_storage(store).map_err(|e| format!("keeper: {e}"))?;
+    let sealed = SealedVault::with_storage(store)
+        .map_err(|e| format!("keeper: {e}"))?
+        .allow_admin_get(admin_get);
     let mut state = State::Sealed(sealed);
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     serve_keeper(&mut chan, &mut state, now).map_err(|e| format!("keeper channel: {e}"))?;
@@ -130,10 +179,11 @@ pub fn run_keeper(dev: bool) -> Res {
 /// Startup, sandbox or TLS configuration failures.
 pub fn run_frontend(dir: &Path, dev: bool) -> Res {
     harden("frontend", dev)?;
+    die_with_parent("frontend")?;
     let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{f}: {e}"));
     let cfg = tls::server_config(&read(CA_CERT)?, &read(TLS_CERT)?, &read(TLS_KEY)?)
         .map_err(|e| e.to_string())?;
-    restrict(sandbox::pledge("stdio inet"))?;
+    restrict("frontend", dev, sandbox::pledge("stdio inet"))?;
     let listener = TcpListener::from(stdin_fd()?);
     let keeper = Arc::new(Mutex::new(KeeperClient::new(
         UnixStream::from(stdout_fd()?),
@@ -189,6 +239,7 @@ fn start_set(
     dir: &str,
     listener: &TcpListener,
     dev: bool,
+    admin_get: bool,
 ) -> Result<Vec<Child>, String> {
     let io = |e: std::io::Error| e.to_string();
     let (front_k, keeper_f) = UnixStream::pair().map_err(io)?;
@@ -201,7 +252,10 @@ fn start_set(
             .collect()
     };
     let s = with(&["role", "store", "-d", dir]);
-    let k = with(&["role", "keeper"]);
+    let mut k = with(&["role", "keeper"]);
+    if admin_get {
+        k.push("-g".to_owned());
+    }
     let f = with(&["role", "frontend", "-d", dir]);
     let mut kids = Vec::new();
     kids.push(spawn(exe, &s, OwnedFd::from(store_k), Stdio::null())?);
@@ -229,15 +283,15 @@ fn stop_set(kids: &mut [Child]) {
 ///
 /// # Errors
 /// Startup failures (bind, spawn).
-pub fn run_parent(dir: &Path, listen: &str, dev: bool) -> Res {
+pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
     harden("parent", dev)?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     let dir_s = dir.to_str().ok_or("data directory path is not UTF-8")?;
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
-    restrict(sandbox::pledge("stdio rpath proc exec"))?;
+    restrict("parent", dev, sandbox::pledge("stdio rpath proc exec"))?;
     eprintln!("vaultd: listening on {listen}; starting store, keeper, frontend (sealed)");
     loop {
-        let mut kids = start_set(&exe, dir_s, &listener, dev)?;
+        let mut kids = start_set(&exe, dir_s, &listener, dev, admin_get)?;
         loop {
             if kids
                 .iter_mut()

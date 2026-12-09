@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 
 /// Idle limit for one admin connection.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// Total time a client gets to finish the TLS handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// TLS setup failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,8 +191,16 @@ impl<S: Storage> AdminHandler for State<S> {
                 code: ErrorCode::BAD_REQUEST,
             }),
         };
+        // Too large for one frame: answer with an error, as the keeper does.
         reply
             .encode_frame()
+            .or_else(|_| {
+                VaultMsg::Error(ErrMsg {
+                    request_id: *reply.request_id(),
+                    code: ErrorCode::UNAVAILABLE,
+                })
+                .encode_frame()
+            })
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
     }
 }
@@ -222,9 +232,18 @@ pub fn serve<H: AdminHandler + ?Sized>(
     tcp.set_write_timeout(Some(IO_TIMEOUT))?;
     let conn = ServerConnection::new(cfg).map_err(std::io::Error::other)?;
     let mut tls = StreamOwned::new(conn, tcp);
+    // An overall deadline, not just a per-read timeout, so slow
+    // unauthenticated clients can't hold connection slots indefinitely.
+    let start = std::time::Instant::now();
     while tls.conn.is_handshaking() {
+        let left = HANDSHAKE_TIMEOUT
+            .checked_sub(start.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+        tls.sock.set_read_timeout(Some(left))?;
         tls.conn.complete_io(&mut tls.sock)?;
     }
+    tls.sock.set_read_timeout(Some(IO_TIMEOUT))?;
     let admin = tls
         .conn
         .peer_certificates()
@@ -328,6 +347,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ov-tls-{}", u64::from_be_bytes(r)));
         let (_shares, vault) =
             service::initialise(&dir, 2, 3, now, &["vault.test".to_string()]).unwrap();
+        let mut vault = vault;
+        vault.set_admin_get(true);
         let state = Arc::new(Mutex::new(State::Unsealed(vault)));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

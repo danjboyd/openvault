@@ -118,9 +118,16 @@ pub(crate) fn append(path: &Path, rec: &Record) -> Result<u64, StoreError> {
         f.sync_data()?;
         std::process::abort();
     }
-    f.write_all(&entry)?;
-    crate::failpoint("log.before_sync");
-    f.sync_data()?;
+    let written = f.write_all(&entry).and_then(|()| {
+        crate::failpoint("log.before_sync");
+        f.sync_data()
+    });
+    if let Err(e) = written {
+        // Best effort: drop the partial entry so later appends don't land
+        // after it. The store refuses further appends either way.
+        let _ = f.set_len(offset).and_then(|()| f.sync_data());
+        return Err(e.into());
+    }
     Ok(offset)
 }
 

@@ -248,8 +248,9 @@ impl Sealed {
         Self::default()
     }
 
-    /// Accept one share (checksum verified, duplicates ignored, all shares
-    /// must belong to the same split).
+    /// Accept one share (checksum verified, duplicates ignored). A share
+    /// from a different split, or with a different threshold, replaces the
+    /// shares held so far.
     ///
     /// # Errors
     /// [`KeeperError::BadShare`].
@@ -261,7 +262,10 @@ impl Sealed {
         if let Some(first) = self.shares.first() {
             let s = first.as_slice();
             if s.get(1) != Some(&need) || !ct_eq(s.get(2..10).unwrap_or_default(), set_id) {
-                return Err(KeeperError::BadShare);
+                // Share checksums are unkeyed, so the held shares may be the
+                // forgery. Start over from this one rather than let a bad
+                // first share block every real one until restart.
+                self.shares.clear();
             }
         }
         let x = share.get(10).ok_or(KeeperError::BadShare)?;
@@ -495,12 +499,16 @@ mod tests {
     fn shares_from_another_vault_are_refused() {
         let (a, _) = ceremony(2, 3, 1, b"ca-key").unwrap();
         let (b, _) = ceremony(2, 3, 1, b"ca-key").unwrap();
+        // A share from another split replaces the held ones (the first
+        // could have been a forgery), so it can't block the real set.
         let mut s = Sealed::new();
-        s.submit(a.shares[0].as_slice()).unwrap();
+        s.submit(b.shares[1].as_slice()).unwrap();
         assert_eq!(
-            s.submit(b.shares[1].as_slice()).unwrap_err(),
-            KeeperError::BadShare
+            s.submit(a.shares[0].as_slice()).unwrap(),
+            Progress::NeedMore { have: 1, need: 2 }
         );
+        assert_eq!(s.submit(a.shares[1].as_slice()).unwrap(), Progress::Ready);
+        s.unseal(&a.mk_blob, &a.keys_blob).unwrap();
         // A complete set of B's shares does not open A's blobs.
         let mut s = Sealed::new();
         s.submit(b.shares[0].as_slice()).unwrap();

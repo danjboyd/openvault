@@ -32,6 +32,16 @@ so and why.
 
 ## Pieces, in build order
 
+0. **Keeper-side tree verification (from the M1 security review).** Today
+   the keeper signs the tree size, Merkle root and counter that the store
+   reports, so a compromised store process could get a reordered or
+   truncated history signed. Before per-name policy exists, the keeper
+   rebuilds the Merkle frontier from the records at unseal, checks it
+   against the signed root with its own key, and from then on keeps its own
+   frontier and counter. (`get` already checks that the store returned the
+   record that was asked for.) The same step adds pagination to
+   `ADMIN_LIST` (a proto change), since one reply is capped at 128 KiB.
+
 1. **Policy (`vaultd::policy`).** Parser for the spec's grammar (`group`,
    `secret`, `allow host|group … account … app … tier …`, `lease`,
    `location`). Evaluation is `authorize(enrollment, claims, name) ->

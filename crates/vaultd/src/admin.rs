@@ -83,6 +83,13 @@ impl<S: Storage> State<S> {
                     })
                 })
             }),
+            VaultMsg::AdminGet(m) if !matches!(self, Self::Unsealed(v) if v.admin_get_allowed()) => {
+                // Break-glass reads are off unless vaultd runs with -g.
+                match self {
+                    Self::Unsealed(_) => err(m.request_id, ErrorCode::DENIED),
+                    _ => err(m.request_id, ErrorCode::SEALED),
+                }
+            }
             VaultMsg::AdminGet(m) => self.with_vault(m.request_id, |v| {
                 v.get(&m.name, m.version).map(|s| {
                     VaultMsg::AdminSecretValue(AdminSecretValue {
@@ -247,6 +254,13 @@ mod tests {
             name: name.clone(),
             version: None,
         });
+        // Off by default: denied until enabled.
+        assert!(
+            matches!(st.handle("alice", get.clone(), 4), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
+        if let State::Unsealed(v) = &mut st {
+            v.set_admin_get(true);
+        }
         match st.handle("alice", get, 4) {
             VaultMsg::AdminSecretValue(s) => {
                 assert_eq!((s.version, s.value.expose()), (1, &b"v"[..]));

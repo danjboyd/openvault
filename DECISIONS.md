@@ -149,3 +149,21 @@ behind its seam until the owner decides otherwise.
   4. Groups may be defined after use but must be defined; duplicates of a
      group or secret are errors.
   5. Strings have no escapes; control characters in strings are rejected.
+- **N10. M1 security review outcomes** (independent review, 2026-12-09):
+  1. Any I/O failure on append halts the vault; the store truncates the
+     partial entry and refuses further appends until restart.
+  2. Recovery refuses (Corrupt) when two or more valid entries follow the
+     signed root, since only one write is ever pending.
+  3. Admin reads are off unless `serve -g` (spec: "off by default").
+  4. Without pledge/unveil (non-OpenBSD), `serve` refuses to run unless
+     `-D`. Linux seccomp/Landlock are not built: vaultd's production
+     platform is OpenBSD.
+  5. A share from a different split replaces the held shares instead of
+     being refused, so a forged first share can't block unseal.
+  6. TLS handshakes have a 10 s total deadline. A per-peer connection limit
+     is not built yet.
+  7. Children exit when the parent dies (parent PID poll).
+  8. An oversize reply (a very long list) becomes an UNAVAILABLE error
+     instead of killing the keeper.
+  9. Deferred to M2 step 0: keeper-side Merkle/counter verification and
+     list pagination.

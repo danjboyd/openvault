@@ -400,3 +400,41 @@ fn corrupt_snapshot_is_fatal() {
         );
     }
 }
+
+#[test]
+fn two_records_past_the_root_are_corrupt() {
+    // Only one write is ever pending, so two valid entries past the signed
+    // root mean tampering or a bug: refuse rather than silently truncate.
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let s = populated(&d.0, &k);
+    drop(s);
+    let log_path = d.0.join(log::LOG_FILE);
+    log::append(&log_path, &value("c", 1, b"x")).unwrap();
+    log::append(&log_path, &value("d", 1, b"y")).unwrap();
+    assert_eq!(
+        Store::open(&d.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_append_refuses_further_appends() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    let log_path = d.0.join(log::LOG_FILE);
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o400)).unwrap();
+    if fs::OpenOptions::new().append(true).open(&log_path).is_ok() {
+        return; // running as root: permissions don't stop us
+    }
+    assert_eq!(s.append(&value("c", 1, b"x")).unwrap_err(), StoreError::Io);
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600)).unwrap();
+    // Even with the disk writable again, no more appends until restart.
+    assert_eq!(s.append(&value("c", 1, b"x")).unwrap_err(), StoreError::Io);
+    drop(s);
+    let mut s = Store::open(&d.0, k.public()).unwrap();
+    put(&mut s, &k, &value("c", 1, b"x"));
+}

@@ -156,6 +156,7 @@ pub struct SealedVault<S: Storage = Store> {
     root_pk: DualPublicKey,
     storage: S,
     shares: Sealed,
+    admin_get: bool,
 }
 
 impl SealedVault<Store> {
@@ -189,7 +190,16 @@ impl<S: Storage> SealedVault<S> {
             root_pk,
             storage,
             shares: Sealed::new(),
+            admin_get: false,
         })
+    }
+
+    /// Allow admin reads of secret values (break-glass). Off by default
+    /// (spec § Commands: `get`, "off by default"; open decision 12).
+    #[must_use]
+    pub fn allow_admin_get(mut self, allow: bool) -> Self {
+        self.admin_get = allow;
+        self
     }
 
     /// Give back the verified store (the store process serves it).
@@ -234,7 +244,9 @@ impl<S: Storage> SealedVault<S> {
         };
         match self.shares.unseal(&mk, &keys) {
             Ok(keeper) if keeper.root_public() == &self.root_pk => {
-                Ok(Vault::new(self.storage, keeper))
+                let mut v = Vault::new(self.storage, keeper);
+                v.admin_get = self.admin_get;
+                Ok(v)
             }
             Ok(_) => Err(Box::new((
                 self,
@@ -262,6 +274,7 @@ pub struct Vault<S: Storage = Store> {
     store: S,
     keeper: Unsealed,
     halted: bool,
+    admin_get: bool,
 }
 
 impl<S: Storage> Vault<S> {
@@ -270,6 +283,7 @@ impl<S: Storage> Vault<S> {
             store,
             keeper,
             halted: false,
+            admin_get: false,
         }
     }
 
@@ -326,7 +340,18 @@ impl<S: Storage> Vault<S> {
 
     /// Write path steps 3–6 for an already-built record. Fails closed.
     fn commit(&mut self, rec: &Record, original: Option<&[u8]>, now: u64) -> Result<u64> {
-        let index = self.store.append(rec)?;
+        let index = match self.store.append(rec) {
+            Ok(i) => i,
+            // Refused before anything was written: not fatal.
+            Err(e @ (StoreError::Conflict | StoreError::NotFound | StoreError::Invalid)) => {
+                return Err(e.into());
+            }
+            // I/O or corruption: the log may hold a partial entry. Halt.
+            Err(e) => {
+                self.halted = true;
+                return Err(e.into());
+            }
+        };
         crate::failpoint("write.after_append");
         let after_append = (|| -> Result<()> {
             // Step 4: read back through a fresh handle and verify.
@@ -418,6 +443,11 @@ impl<S: Storage> Vault<S> {
             None => self.store.latest(name)?,
         }
         .ok_or(ServiceError::NotFound)?;
+        // The store is a separate process: don't trust it to have returned
+        // the record that was asked for (the AAD would still open).
+        if rec.name() != name || version.is_some_and(|v| v != rec.version()) {
+            return Err(ServiceError::Store(StoreError::Corrupt));
+        }
         let sealed = rec.sealed().ok_or(ServiceError::NotFound)?;
         let value = self.keeper.open_record(&rec.aad(), &sealed)?;
         Ok(Secret {
@@ -425,6 +455,17 @@ impl<S: Storage> Vault<S> {
             created_at: rec.created_at(),
             value,
         })
+    }
+
+    /// Whether admin reads of values are enabled (`serve -g`).
+    #[must_use]
+    pub fn admin_get_allowed(&self) -> bool {
+        self.admin_get
+    }
+
+    /// Enable or disable admin reads of values.
+    pub fn set_admin_get(&mut self, allow: bool) {
+        self.admin_get = allow;
     }
 
     /// Live names under `prefix` with their latest versions.
@@ -496,6 +537,29 @@ mod tests {
         assert_eq!(v.get(&n, None).unwrap_err(), ServiceError::NotFound);
         assert_eq!(v.delete(&n, 14).unwrap_err(), ServiceError::NotFound);
         assert_eq!(v.put(&n, b"four", [0; 32], 15).unwrap(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_append_halts_the_vault() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp();
+        let (_shares, mut v) = initialise(&dir, 2, 3, 1, &names()).unwrap();
+        let log = dir.join("log");
+        if !log.exists() {
+            std::fs::write(&log, b"").unwrap();
+        }
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o400)).unwrap();
+        if std::fs::OpenOptions::new().append(true).open(&log).is_err() {
+            assert!(v.put(&name("a"), b"x", [0; 32], 2).is_err());
+            assert!(v.is_halted());
+            assert_eq!(
+                v.put(&name("a"), b"x", [0; 32], 3).unwrap_err(),
+                ServiceError::Halted
+            );
+        }
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

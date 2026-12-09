@@ -53,10 +53,15 @@ vaultd serve -d /var/vaultd -l 0.0.0.0:8443
 
 `serve` starts a parent and three children: store, keeper and frontend.
 Every process disables core dumps and locks its memory, and refuses to run
-if it cannot, so run it as root or raise the memlock limit. (`-D` continues
-anyway, with a warning, for development only.) On OpenBSD each child also
-pledges and unveils itself (see `crates/vaultd/src/privsep.rs`). If any
-child dies, the parent restarts all three and the vault comes back sealed.
+if it cannot, so run it as root or raise the memlock limit. On OpenBSD each
+child also pledges and unveils itself (see `crates/vaultd/src/privsep.rs`).
+Elsewhere there is no sandbox yet, so vaultd refuses to serve. `-D` runs
+anyway, with loud warnings, for development only. If any child dies, the
+parent restarts all three and the vault comes back sealed. If the parent
+dies, the children stop within a second.
+
+Admin reads of secret values (`vaultctl get`) are off by default, as the
+spec requires; start `serve` with `-g` to allow them.
 
 ## 4. Admin commands
 
@@ -72,7 +77,7 @@ export OPENVAULT_ADDR=vault.example.org:8443 OPENVAULT_NAME=vault.example.org \
 | `vaultctl status` | `sealed` or `unsealed`, and the signed-root counter |
 | `echo <hex> \| vaultctl unseal` | Submit one share; after k distinct shares the vault unseals |
 | `printf %s "$VALUE" \| vaultctl put app/db/password` | Store a new version (value read from stdin, never argv) |
-| `vaultctl get app/db/password [VERSION]` | Print the latest or a given version to stdout |
+| `vaultctl get app/db/password [VERSION]` | Print the latest or a given version to stdout (needs `serve -g`) |
 | `vaultctl list [PREFIX]` | Names and latest versions |
 | `vaultctl delete app/db/password` | Tombstone the name (old versions stay readable by version) |
 
