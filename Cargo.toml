@@ -7,7 +7,7 @@ version = "0.0.1"
 edition = "2024"
 license = "ISC"
 repository = "https://github.com/danjboyd/openvault"
-rust-version = "1.100"
+rust-version = "1.98"
 publish = false
 
 [workspace.lints.rust]

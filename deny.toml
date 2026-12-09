@@ -1,0 +1,47 @@
+# cargo-deny policy (spec § Coding standards: licenses, advisories, duplicates).
+
+[graph]
+all-features = true
+
+[advisories]
+# Any RustSec advisory, unmaintained or yanked crate fails CI.
+yanked = "deny"
+unmaintained = "all"
+ignore = []
+
+[licenses]
+# Permissive licenses compatible with shipping ISC-licensed binaries.
+allow = [
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Workspace path dependencies (publish = false) are not wildcards in practice.
+allow-wildcard-paths = true
+# Crates the spec rules out (no HTTP/JSON/protobuf on the wire, no parser
+# generators, no OpenSSL) are banned outright.
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "ring" },
+    { name = "hyper" },
+    { name = "reqwest" },
+    { name = "prost" },
+    { name = "lalrpop" },
+    { name = "pest" },
+]
+skip = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

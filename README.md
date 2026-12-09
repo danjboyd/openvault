@@ -13,7 +13,7 @@ seams are tracked in [`DECISIONS.md`](DECISIONS.md).
 
 | Milestone | State |
 | --- | --- |
-| M0 workspace, proto, crypto | not started (awaiting owner go) |
+| M0 workspace, proto, crypto | in progress: crates, KATs and fuzz targets done; 1-hour fuzz run and OpenBSD check underway |
 | M1–M9 | not started |
 
 ## Layout

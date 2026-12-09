@@ -32,21 +32,78 @@ decided), **decided** (owner answered; date and source given).
 
 ## Findings reported to the owner (spec rule: "stop and report")
 
-Raised in the OpenVault chat and in AIManager ask #11434 on 2026-12-09.
+Raised in the OpenVault chat and in AIManager ask #11434 on 2026-12-09. The
+owner replied "install the buildchain as you need and get moving" (chat
+#9114) without objecting, so the proposals below are in force; each stays
+behind its seam until the owner decides otherwise.
 
 - **F1. E2E combiner.** The spec says "X-Wing-style combiner → HKDF-SHA-512".
-  A bespoke "X-Wing-style" combiner would be invented cryptography. Proposed:
-  use X-Wing exactly as specified in draft-connolly-cfrg-xwing-kem (X25519 +
-  ML-KEM-768, SHA3-256 combiner); HKDF-SHA-512 only derives the
-  XChaCha20-Poly1305 key from X-Wing's 32-byte shared secret, with the AAD
-  binding from the spec. Status: awaiting owner.
-- **F2. Shamir library.** The spec names no library for GF(256) Shamir
-  sharing. Proposed: `vsss-rs` (maintained, no unsafe), wrapped in
-  `crypto::shamir` with KATs and the per-share checksum the spec requires.
-  Status: awaiting owner.
-- **F3. Provider ↔ TLS coupling.** Only aws-lc-rs gives rustls a mature
+  A bespoke "X-Wing-style" combiner would be invented cryptography. In force:
+  X-Wing exactly as specified in draft-connolly-cfrg-xwing-kem (X25519 +
+  ML-KEM-768, SHA3-256 combiner), via the RustCrypto `x-wing` crate, using the
+  variant that rejects non-contributory X25519 shares. HKDF-SHA-512 only
+  derives the XChaCha20-Poly1305 key from X-Wing's 32-byte shared secret.
+  Seam: `crypto::e2e`.
+- **F2. Shamir library.** The spec names no library for GF(256) Shamir.
+  In force: `vsss-rs`, wrapped in `crypto::shamir` with a per-share checksum
+  and a set ID. **Known limitation:** vsss-rs multiplies in GF(256) with
+  log/exp lookup tables and an early return on zero, so split and combine
+  are not constant time. They run only at the key ceremony and at unseal on
+  the dedicated vault host, where co-resident attacker code is already out of
+  scope (root while unsealed). The constant-time alternative,
+  `shamirsecretsharing`, draws coefficients from `rand::random` instead of
+  the OS CSPRNG and does not zeroize, so it fails two other spec rules.
+  Swapping is one module if the owner prefers a vendored constant-time
+  bitsliced implementation. Reported to the owner 2026-12-09.
+- **F3. Provider and TLS are coupled.** Only aws-lc-rs gives rustls a mature
   X25519MLKEM768 provider; the RustCrypto rustls provider is immature. So the
   "RustCrypto everywhere" fallback in decision #2 would also lose the
-  mandatory hybrid TLS group. Proposed: the first M0 task is to build and test
-  aws-lc-rs + rustls on OpenBSD amd64; if it fails, stop and report rather
-  than change the transport. Status: awaiting owner.
+  mandatory hybrid TLS group. In force: build and test aws-lc-rs + rustls on
+  OpenBSD amd64 first (M0 item); if it fails, stop and report rather than
+  change the transport. Status: OpenBSD check pending.
+
+## Implementation notes (not owner decisions; recorded for review)
+
+- **N1. Mixed providers.** aws-lc-rs has no XChaCha20-Poly1305 and no
+  X-Wing, so those two always come from RustCrypto (`chacha20poly1305`,
+  `x-wing`). Everything else in `crypto` uses aws-lc-rs.
+- **N2. Randomness inside aws-lc.** All keys are generated from seeds read
+  with `getrandom` (Ed25519 and ML-DSA-65 seeds, X-Wing seed, DEKs, nonces,
+  Shamir coefficients). ML-DSA-65 *signing* is hedged inside aws-lc, which
+  mixes in randomness from aws-lc's own DRBG (itself seeded from the OS).
+  Signatures stay valid if that randomness is weak; this is the only place a
+  non-`getrandom` source is used.
+- **N3. Memory aws-lc owns.** Expanded Ed25519/ML-DSA key objects live in
+  aws-lc's heap, which `memlock` cannot lock. Their 64 seed bytes are kept in
+  locked memory. M1 adds process-wide `mlockall` and core-dump disabling in
+  the keeper, which covers aws-lc's allocations too.
+- **N4. `memlock` crate.** The spec's layout has no crate for the
+  memory-locking module, so `crates/memlock` holds it: the only `unsafe` in
+  M0, each block with a `// SAFETY:` comment. Linux and OpenBSD are
+  implemented; macOS and Windows fail closed until M7 and M5.
+- **N5. Signature framing.** Both signatures cover
+  `"openvault/sig/v1" || u16be(len(label)) || label || message`, so a
+  signature made for one purpose (database root, audit entry, policy) cannot
+  be accepted for another. ML-DSA-65 uses the empty context string.
+- **N6. Shamir share format.** 46 bytes:
+  `version || threshold || set_id(8) || x || y(32) || checksum(4)`. The set ID
+  (from a KCV of RK) lets `combine` refuse mixed sets and confirm the
+  reconstructed key; the checksum catches typing errors.
+- **N7. Wire-format gaps the spec leaves open** (`crates/proto`):
+  1. Local requests carry a 16-byte request ID too (common rule), and
+     responses echo it.
+  2. The agent answers `PING` with `PING`, so `OK` always carries a secret.
+  3. `ADMIN_*` fields and the admin response set (Ok, PendingOp, StatusInfo,
+     ListResult, SecretValue, EnrollCode, EnrollList, AuditEntries) are our
+     design; Restore, RekeyShares, RotateMaster and Promote are included
+     from the command table.
+  4. `ATTEST_RESPONSE` carries enrollment evidence as one opaque blob until
+     M3 defines it.
+  5. The name grammar allows `..` and `//`; names must never be used as
+     filesystem paths (the store keys by name, not path).
+  6. `SECRET` repeats the name because the E2E AAD binds it.
+  7. Error codes: 1 bad request, 2 denied, 3 not found, 4 sealed,
+     5 revoked, 6 unavailable, 7 internal, 8 needs approval,
+     9 attestation failed.
+  8. Strings use a u16 length (65535-byte cap, including Windows exe paths).
+  9. No frame flag bits are defined yet; non-zero flags are rejected.

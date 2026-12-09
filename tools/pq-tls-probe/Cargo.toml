@@ -1,0 +1,15 @@
+[package]
+name = "pq-tls-probe"
+description = "Checks that rustls + aws-lc-rs negotiate X25519MLKEM768 only, on this platform (DECISIONS F3)"
+version = "0.0.0"
+edition = "2024"
+license = "ISC"
+publish = false
+
+# Standalone: not part of the main workspace.
+[workspace]
+
+[dependencies]
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+openvault-crypto = { path = "../../crates/crypto" }
