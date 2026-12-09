@@ -8,6 +8,8 @@
 
 use crate::keeper::{KeeperError, Progress};
 use crate::service::{SealedVault, ServiceError, Vault};
+use crate::storage::Storage;
+use crate::store::Store;
 use crate::store::StoreError;
 use proto::SecretBytes;
 use proto::vault::{
@@ -24,11 +26,11 @@ pub const NO_POLICY: [u8; 32] = [0u8; 32];
     reason = "one long-lived value per process"
 )]
 #[derive(Debug)]
-pub enum State {
+pub enum State<S: Storage = Store> {
     /// Waiting for unseal shares.
-    Sealed(SealedVault),
+    Sealed(SealedVault<S>),
     /// Serving.
-    Unsealed(Vault),
+    Unsealed(Vault<S>),
     /// Transitional placeholder while ownership moves; never observed.
     Poisoned,
 }
@@ -47,7 +49,7 @@ fn code_for(e: ServiceError) -> ErrorCode {
     }
 }
 
-impl State {
+impl<S: Storage> State<S> {
     /// Whether the vault is serving.
     #[must_use]
     pub fn is_unsealed(&self) -> bool {
@@ -116,7 +118,7 @@ impl State {
     fn with_vault(
         &mut self,
         rid: [u8; 16],
-        f: impl FnOnce(&mut Vault) -> Result<VaultMsg, ServiceError>,
+        f: impl FnOnce(&mut Vault<S>) -> Result<VaultMsg, ServiceError>,
     ) -> VaultMsg {
         match self {
             Self::Unsealed(v) => f(v).unwrap_or_else(|e| err(rid, code_for(e))),

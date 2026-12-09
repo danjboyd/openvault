@@ -8,6 +8,7 @@
 pub mod admin;
 #[cfg(test)]
 mod crashtest;
+pub mod ipc;
 pub mod keeper;
 pub mod pki;
 pub mod root;

@@ -192,6 +192,12 @@ impl<S: Storage> SealedVault<S> {
         })
     }
 
+    /// Give back the verified store (the store process serves it).
+    #[must_use]
+    pub fn into_storage(self) -> S {
+        self.storage
+    }
+
     /// Submit one share.
     ///
     /// # Errors
