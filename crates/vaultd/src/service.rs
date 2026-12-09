@@ -273,6 +273,15 @@ impl Vault {
         Ok(ca.issue_admin(name, spki_der, now)?)
     }
 
+    /// Fold the log into a new snapshot (spec § Storage format).
+    ///
+    /// # Errors
+    /// [`ServiceError::Halted`]; store I/O errors.
+    pub fn compact(&mut self) -> Result<()> {
+        self.live()?;
+        Ok(self.store.compact()?)
+    }
+
     /// The current signed root.
     #[must_use]
     pub fn root(&self) -> Option<&SignedRoot> {
@@ -286,6 +295,7 @@ impl Vault {
     /// Write path steps 3–6 for an already-built record. Fails closed.
     fn commit(&mut self, rec: &Record, original: Option<&[u8]>, now: u64) -> Result<u64> {
         let index = self.store.append(rec)?;
+        crate::failpoint("write.after_append");
         let after_append = (|| -> Result<()> {
             // Step 4: read back through a fresh handle and verify.
             let back = self.store.read_back(index)?;
@@ -297,6 +307,7 @@ impl Vault {
             if let (Some(pt), Some(sealed)) = (original, back.sealed()) {
                 self.keeper.verify_readback(&back.aad(), &sealed, pt)?;
             }
+            crate::failpoint("write.after_readback");
             // Step 6: sign and commit the new root.
             let root = self.keeper.sign_root(RootBody {
                 tree_size: self.store.tree_size(),
@@ -304,7 +315,9 @@ impl Vault {
                 counter: self.store.next_counter(),
                 timestamp: now,
             })?;
+            crate::failpoint("write.after_sign");
             self.store.commit_root(&root)?;
+            crate::failpoint("write.after_commit");
             Ok(())
         })();
         if let Err(e) = after_append {

@@ -6,9 +6,24 @@
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
 pub mod admin;
+#[cfg(test)]
+mod crashtest;
 pub mod keeper;
 pub mod pki;
 pub mod root;
 pub mod service;
 pub mod store;
 pub mod tls;
+
+/// Crash-test hook: in test builds, `abort()` when `OPENVAULT_FAILPOINT`
+/// names this point. Compiled out of every other build.
+#[cfg(test)]
+pub(crate) fn failpoint(name: &str) {
+    if std::env::var("OPENVAULT_FAILPOINT").is_ok_and(|v| v == name) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn failpoint(_name: &str) {}

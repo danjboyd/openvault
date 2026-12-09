@@ -111,7 +111,15 @@ pub(crate) fn append(path: &Path, rec: &Record) -> Result<u64, StoreError> {
     push_entry(&mut entry, &rec.encode())?;
     let mut f = OpenOptions::new().append(true).open(path)?;
     let offset = f.seek(SeekFrom::End(0))?;
+    if cfg!(test) && std::env::var("OPENVAULT_FAILPOINT").is_ok_and(|v| v == "log.torn") {
+        // Simulate a torn write: half the entry reaches the disk.
+        let half = entry.get(..entry.len() / 2).unwrap_or_default();
+        f.write_all(half)?;
+        f.sync_data()?;
+        std::process::abort();
+    }
     f.write_all(&entry)?;
+    crate::failpoint("log.before_sync");
     f.sync_data()?;
     Ok(offset)
 }

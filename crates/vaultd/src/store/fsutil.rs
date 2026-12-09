@@ -27,6 +27,7 @@ pub(crate) fn replace(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreE
         f.write_all(bytes)?;
         f.sync_all()?;
     }
+    crate::failpoint(&format!("replace.{name}.before_rename"));
     fs::rename(&tmp, &dst)?;
     sync_dir(dir)
 }
