@@ -13,10 +13,31 @@
 //!
 //! Fail closed: if any of those steps fails, construction returns an error
 //! rather than handing out a weaker buffer.
+//!
+//! A process that has locked all its memory (`mlockall(MCL_CURRENT |
+//! MCL_FUTURE)`) calls [`process_memory_locked`]: buffers then skip their own
+//! `mlock`/`munlock`. Those are redundant then, and OpenBSD's `pledge(2)`
+//! allows them under no promise, so a pledged process must not call them.
 
 #![cfg_attr(not(unix), forbid(unsafe_code))]
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static PROCESS_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Declare that this process's memory is locked as a whole (`mlockall`
+/// with `MCL_FUTURE` succeeded), or that the operator explicitly accepted
+/// unlocked memory (a development flag). From then on, buffers do not call
+/// `mlock`/`munlock` themselves. It cannot be undone.
+pub fn process_memory_locked() {
+    PROCESS_LOCKED.store(true, Ordering::SeqCst);
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn per_buffer_lock() -> bool {
+    !PROCESS_LOCKED.load(Ordering::SeqCst)
+}
 
 /// Why a locked buffer could not be created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +153,8 @@ mod sys {
     pub(super) struct Mapping {
         ptr: NonNull<u8>,
         map_len: usize,
+        /// Locked by this buffer (not by a process-wide `mlockall`).
+        locked: bool,
     }
 
     // SAFETY: the mapping is exclusively owned by this value; the raw pointer
@@ -178,11 +201,16 @@ mod sys {
                 return Err(Error::Map);
             }
             let ptr = NonNull::new(raw.cast::<u8>()).ok_or(Error::Map)?;
+            let locked = super::per_buffer_lock();
             // From here on, Drop unmaps on any early return.
-            let mapping = Self { ptr, map_len };
+            let mapping = Self {
+                ptr,
+                map_len,
+                locked,
+            };
 
             // SAFETY: the range is exactly the mapping created above.
-            if unsafe { libc::mlock(raw, map_len) } != 0 {
+            if locked && unsafe { libc::mlock(raw, map_len) } != 0 {
                 return Err(Error::Lock);
             }
             mapping.advise()?;
@@ -243,7 +271,9 @@ mod sys {
             // Failures cannot be meaningfully handled in Drop; munlock on a
             // never-locked range is harmless.
             unsafe {
-                libc::munlock(raw, self.map_len);
+                if self.locked {
+                    libc::munlock(raw, self.map_len);
+                }
                 libc::munmap(raw, self.map_len);
             }
         }

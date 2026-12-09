@@ -57,9 +57,17 @@ pub fn now() -> u64 {
 /// The hardening failure, when `dev` is false.
 pub fn harden(role: &str, dev: bool) -> Res {
     match sandbox::harden() {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // mlockall(MCL_CURRENT | MCL_FUTURE) succeeded: locked buffers
+            // must not call mlock themselves (pledge forbids it).
+            memlock::process_memory_locked();
+            Ok(())
+        }
         Err(e) if dev => {
             eprintln!("vaultd[{role}]: WARNING: {e}; continuing because of -D (development only)");
+            // Unlocked memory accepted: skip per-buffer mlock too, which a
+            // pledged process could not call anyway.
+            memlock::process_memory_locked();
             Ok(())
         }
         Err(e) => Err(format!(
@@ -238,6 +246,7 @@ fn start_set(
     exe: &Path,
     dir: &str,
     listener: &TcpListener,
+    devnull: &std::fs::File,
     dev: bool,
     admin_get: bool,
 ) -> Result<Vec<Child>, String> {
@@ -258,7 +267,8 @@ fn start_set(
     }
     let f = with(&["role", "frontend", "-d", dir]);
     let mut kids = Vec::new();
-    kids.push(spawn(exe, &s, OwnedFd::from(store_k), Stdio::null())?);
+    let null = Stdio::from(devnull.try_clone().map_err(io)?);
+    kids.push(spawn(exe, &s, OwnedFd::from(store_k), null)?);
     kids.push(spawn(
         exe,
         &k,
@@ -288,10 +298,16 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     let dir_s = dir.to_str().ok_or("data directory path is not UTF-8")?;
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+    // The store's stdout. Opened now: after the pledge, opening /dev/null
+    // for writing needs "wpath", which the parent does not keep.
+    let devnull = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .map_err(|e| format!("/dev/null: {e}"))?;
     restrict("parent", dev, sandbox::pledge("stdio rpath proc exec"))?;
     eprintln!("vaultd: listening on {listen}; starting store, keeper, frontend (sealed)");
     loop {
-        let mut kids = start_set(&exe, dir_s, &listener, dev, admin_get)?;
+        let mut kids = start_set(&exe, dir_s, &listener, &devnull, dev, admin_get)?;
         loop {
             if kids
                 .iter_mut()

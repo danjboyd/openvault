@@ -60,7 +60,10 @@ behind its seam until the owner decides otherwise.
   "RustCrypto everywhere" fallback in decision #2 would also lose the
   mandatory hybrid TLS group. In force: build and test aws-lc-rs + rustls on
   OpenBSD amd64 first (M0 item); if it fails, stop and report rather than
-  change the transport. Status: OpenBSD check pending.
+  change the transport. **Status: passed on OpenBSD 8.0 amd64 (2026-12-09)**
+  with the packaged Rust 1.98.1: the workspace builds, every test and KAT
+  passes, and `tools/pq-tls-probe` negotiates X25519MLKEM768 over TLS 1.3 and
+  refuses classical-only and TLS 1.2 peers. Decision #2 stays aws-lc-rs.
 - **F4. The TLS server key cannot be sealed under RK.** Spec § Key hierarchy
   item 4 stores the TLS server key "encrypted under RK or held in the HSM".
   But § Unseal says a sealed vaultd answers unseal requests, and § Protocol
