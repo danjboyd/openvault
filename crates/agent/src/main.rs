@@ -9,7 +9,9 @@
 //! ```
 //!
 //! `run` hardens the process first (no core dumps, all memory locked); `-D`
-//! carries on with a warning where that fails (development only).
+//! carries on with a warning where that fails (development only). On
+//! OpenBSD it then drops all filesystem access (`unveil`) and pledges
+//! `stdio inet dns unix getpw`.
 
 use openvault_agent::identity::Identity;
 use openvault_agent::link::{self, Server};
@@ -76,17 +78,21 @@ fn enroll(o: &Opts, id: &str, code: &str) -> Result<(), String> {
 }
 
 fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
-    if let Err(e) = sandbox::harden() {
-        if !dev {
-            return Err(format!("{e} (run as root, or -D for development)"));
+    let hardened = match sandbox::harden() {
+        Ok(()) => {
+            memlock::process_memory_locked();
+            true
         }
-        eprintln!("vault-agent: WARNING: {e}; continuing without hardening (-D)");
-    } else {
-        memlock::process_memory_locked();
-    }
+        Err(e) if dev => {
+            eprintln!("vault-agent: WARNING: {e}; continuing without hardening (-D)");
+            false
+        }
+        Err(e) => return Err(format!("{e} (run as root, or -D for development)")),
+    };
     let ident = Identity::load(&o.dir).map_err(|e| e.to_string())?;
     let agent = Agent::new(server(o)?, ident).map_err(|e| e.to_string())?;
     let listener = local::bind(&o.sock).map_err(|e| e.to_string())?;
+    restrict(hardened, dev)?;
     let sup = agent.clone();
     std::thread::Builder::new()
         .name("vault-supervisor".into())
@@ -95,6 +101,30 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
     eprintln!("vault-agent: serving {}", o.sock.display());
     local::serve(&listener, &agent);
     Ok(())
+}
+
+/// After setup the agent needs only: connect to the vault (`inet`, `dns`),
+/// accept local clients and read their credentials (`unix`), and look up
+/// account names (`getpw`). No filesystem access at all.
+fn restrict(hardened: bool, dev: bool) -> Result<(), String> {
+    if !hardened {
+        // Without mlockall each locked buffer calls mlock(2), which no
+        // pledge promise allows; development runs stay unrestricted.
+        eprintln!("vault-agent: WARNING: not sandboxed (-D without hardening)");
+        return Ok(());
+    }
+    let res = sandbox::unveil_lock().and_then(|()| sandbox::pledge("stdio inet dns unix getpw"));
+    match res {
+        Ok(()) => Ok(()),
+        Err(sandbox::Error::Unsupported) if !cfg!(target_os = "openbsd") => {
+            // Linux seccomp and Landlock come with the agent's systemd unit work.
+            if !dev {
+                eprintln!("vault-agent: note: no syscall sandbox on this system yet");
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("sandbox: {e}")),
+    }
 }
 
 fn main() -> ExitCode {

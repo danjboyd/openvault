@@ -12,7 +12,9 @@ cd "$W"
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 AGENT=
 cleanup() {
+    [ -s "$W/agent.log" ] && { echo "--- agent.log"; cat "$W/agent.log"; }
     [ -n "$AGENT" ] && kill "$AGENT" 2>/dev/null
+    $SUDO pkill -TERM -f "vault-agent -d $W/agent" 2>/dev/null
     $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
     sleep 1
     $SUDO rm -rf "$W"
@@ -54,8 +56,16 @@ ID=$(awk '$1=="id"{print $2}' enroll.out); CODE=$(awk '$1=="code"{print $2}' enr
 
 echo "--- agent"
 mkdir -p "$W/run"
-nohup "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D > agent.log 2>&1 < /dev/null &
-AGENT=$!
+if [ "${AGENT_ROOT:-0}" = 1 ]; then
+    # As root: hardened, and on OpenBSD pledged/unveiled. The socket takes
+    # the directory's group (BSD semantics; on Linux set it with setgid).
+    chmod 2770 "$W/run"
+    $SUDO sh -c "nohup $B/vault-agent -H $OPENVAULT_ADDR -N $OPENVAULT_NAME -c $OPENVAULT_CA -d $W/agent -s $W/run/agent.sock run > $W/agent.log 2>&1 < /dev/null &"
+    AGENT=
+else
+    nohup "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D > agent.log 2>&1 < /dev/null &
+    AGENT=$!
+fi
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$W/run/agent.sock" ] && break; sleep 0.5; done
 sleep 1
 export OPENVAULT_AGENT_SOCKET=$W/run/agent.sock
@@ -70,3 +80,5 @@ echo "--- revoke"
 sleep 0.5
 ./fetch app/key || true
 echo "--- logs"; cat agent.log; cat serve.log
+echo "--- pledge/unveil violations in the kernel log (expect none):"
+$SUDO grep -iE "vault-agent.*(pledge|unveil)" /var/log/messages 2>/dev/null | tail -3 || true
