@@ -274,6 +274,77 @@ fn main() {
             }
         }
     }
+    // Key claim: the AK certifies a fresh P-256 key.
+    let name: Vec<u16> = "OpenVault-diag-subject\0".encode_utf16().collect();
+    let mut old = 0usize;
+    if unsafe {
+        NCryptOpenKey(
+            prov,
+            &raw mut old,
+            name.as_ptr(),
+            0,
+            NCRYPT_MACHINE_KEY_FLAG,
+        )
+    } == 0
+    {
+        unsafe { NCryptDeleteKey(old, 0) };
+    }
+    let mut subj = 0usize;
+    unsafe {
+        NCryptCreatePersistedKey(
+            prov,
+            &raw mut subj,
+            BCRYPT_ECDSA_P256_ALGORITHM,
+            name.as_ptr(),
+            0,
+            NCRYPT_MACHINE_KEY_FLAG,
+        )
+    };
+    unsafe { NCryptFinalizeKey(subj, NCRYPT_SILENT_FLAG) };
+    let mut nonce = vec![9u8; 32];
+    let mut bufs = [BCryptBuffer {
+        cbBuffer: 32,
+        BufferType: NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE,
+        pvBuffer: nonce.as_mut_ptr().cast(),
+    }];
+    let desc = BCryptBufferDesc {
+        ulVersion: 0,
+        cBuffers: 1,
+        pBuffers: bufs.as_mut_ptr(),
+    };
+    let mut n = 0u32;
+    let hr = unsafe {
+        NCryptCreateClaim(
+            subj,
+            ak,
+            NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT,
+            &raw const desc,
+            core::ptr::null_mut(),
+            0,
+            &raw mut n,
+            0,
+        )
+    };
+    let mut out = vec![0u8; n as usize];
+    let hr2 = unsafe {
+        NCryptCreateClaim(
+            subj,
+            ak,
+            NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT,
+            &raw const desc,
+            out.as_mut_ptr(),
+            n,
+            &raw mut n,
+            0,
+        )
+    };
+    out.truncate(n as usize);
+    println!(
+        "key claim {hr:#x}/{hr2:#x} len {}: header {}",
+        out.len(),
+        hex(&out[..out.len().min(64)])
+    );
+    println!("subject delete: {:#x}", unsafe { NCryptDeleteKey(subj, 0) });
     println!("rsa delete: {:#x}", unsafe { NCryptDeleteKey(ak, 0) });
 }
 

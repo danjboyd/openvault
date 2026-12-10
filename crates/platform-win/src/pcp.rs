@@ -479,7 +479,7 @@ impl Pcp {
         Ok(self.platform_claim(nonce, pcrs)?.quote)
     }
 
-    /// A quote together with the TCG event log the PCP attaches.
+    /// A quote together with the current boot's TCG event log (TBS).
     ///
     /// # Errors
     /// As [`Pcp::quote`].
@@ -509,7 +509,10 @@ impl Pcp {
             // other way round the PCP returns E_INVALIDARG (seen on the host).
             unsafe { NCryptCreateClaim(0, ak, NCRYPT_CLAIM_PLATFORM, &raw const desc, p, n, r, 0) }
         })?;
-        blob::platform_claim(&out)
+        let mut claim = blob::platform_claim(&out)?;
+        // The claim has no log; TBS gives the current boot's.
+        claim.log = self.event_log()?;
+        Ok(claim)
     }
 
     /// Certify the identity key with the AK, bound to `nonce`.

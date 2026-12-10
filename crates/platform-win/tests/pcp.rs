@@ -92,7 +92,7 @@ fn pcp_back_end_end_to_end() {
     crypto::ident::verify(&point(&ident), "attest", msg, &ecdsa_der(&r, &s)).unwrap();
 
     // A nonce-bound quote signed by the AK, whose PCR digest matches a
-    // replay of the event log the PCP attached.
+    // replay of the boot's event log.
     let nonce = [9u8; 32];
     let claim = t.0.platform_claim(&nonce, &PCRS).unwrap();
     let a = Attest::decode(&claim.quote.attest).unwrap();

@@ -162,8 +162,13 @@ pub fn ek_rsa_template(exponent: &[u8], modulus: &[u8]) -> Result<Vec<u8>> {
 pub const PCP_KEY_MAGIC: u32 = 0x4d50_4350;
 /// `PCPTYPE_TPM20` / `TPM_VERSION_20`, PCP toolkit.
 pub const PCP_TPM20: u32 = 2;
-/// `PCP_PLATFORM_ATTESTATION_MAGIC` ('SDAP'), PCP toolkit.
-pub const PLATFORM_ATTESTATION_MAGIC: u32 = 0x5344_4150;
+/// The platform claim's magic: the bytes `ALPT` (seen on the Windows
+/// host; the PCP toolkit's 'SDAP' blob is a different, toolkit-made one).
+pub const PLATFORM_CLAIM_MAGIC: u32 = 0x5450_4c41;
+/// `TPM_ALG_SHA256`: the PCR bank the platform claim reports.
+const ALG_SHA256: u32 = 0x000b;
+/// A SHA-256 PCR bank: 24 values of 32 bytes.
+const PCR_BANK_LEN: u32 = 24 * 32;
 /// `PCP_KEY_ATTESTATION_MAGIC` ('SDAK'), PCP toolkit.
 pub const KEY_ATTESTATION_MAGIC: u32 = 0x5344_414b;
 
@@ -207,36 +212,39 @@ pub struct PlatformClaim {
     /// The PCR values the PCP read alongside (informational: the vault
     /// trusts only the quoted digest).
     pub pcr_values: Vec<u8>,
-    /// The TCG event log the PCP attached.
+    /// The current boot's TCG event log (from TBS: the claim has none).
     pub log: Vec<u8>,
 }
 
-/// Parse a platform attestation claim (`PCP_PLATFORM_ATTESTATION_BLOB`):
-/// magic, platform, `HeaderSize`, `cbPcrValues`, `cbQuote`,
-/// `cbSignature`, `cbLog`, then the parts after `HeaderSize` bytes.
+/// Parse `NCryptCreateClaim(NCRYPT_CLAIM_PLATFORM)`'s output, as the PCP
+/// returns it (checked on the Windows host, 2026-12-10): a 24-byte header
+/// of little-endian u32s (magic `ALPT`, a field seen as 0 and not relied
+/// on, the PCR bank's hash algorithm, `cbSignature`, `cbQuote`,
+/// `cbPcrValues`), then the AK's `TPMT_SIGNATURE`, the bare `TPMS_ATTEST`
+/// and the bank's PCR values. Only a SHA-256 bank is accepted. The claim
+/// carries no event log: `log` is left empty for the caller to fill.
 ///
 /// # Errors
 /// [`Error::Format`].
 pub fn platform_claim(b: &[u8]) -> Result<PlatformClaim> {
-    if le32(b, 0)? != PLATFORM_ATTESTATION_MAGIC || le32(b, 4)? != PCP_TPM20 {
+    if le32(b, 0)? != PLATFORM_CLAIM_MAGIC || le32(b, 8)? != ALG_SHA256 {
         return Err(Error::Format);
     }
-    let header = usize32(le32(b, 8)?)?;
-    if header < 28 {
+    let sizes = [le32(b, 12)?, le32(b, 16)?, le32(b, 20)?];
+    if sizes[2] != PCR_BANK_LEN {
         return Err(Error::Format);
     }
-    let sizes = [le32(b, 12)?, le32(b, 16)?, le32(b, 20)?, le32(b, 24)?];
-    let [pcrs, quote, sig, log] = split_parts(b, header, sizes)?;
+    let [sig, quote, pcrs] = split_parts(b, 24, sizes)?;
     if quote.is_empty() || sig.is_empty() {
         return Err(Error::Format);
     }
     Ok(PlatformClaim {
         quote: Signed {
-            attest: strip_tpm2b(quote).to_vec(),
+            attest: quote.to_vec(),
             signature: sig.to_vec(),
         },
         pcr_values: pcrs.to_vec(),
-        log: log.to_vec(),
+        log: Vec::new(),
     })
 }
 
@@ -394,25 +402,33 @@ mod tests {
 
     #[test]
     fn platform_claim_blob() {
-        let (pcrs, quote, sig, log) = (vec![1u8; 32], vec![2u8; 10], vec![3u8; 6], vec![4u8; 5]);
-        let mut b = le(&[PLATFORM_ATTESTATION_MAGIC, PCP_TPM20, 28, 32, 10, 6, 5]);
-        for p in [&pcrs, &quote, &sig, &log] {
+        // The header the host's PCP returned, with its real sizes.
+        let (sig, quote, pcrs) = (vec![3u8; 262], vec![2u8; 145], vec![1u8; 768]);
+        let mut b = le(&[PLATFORM_CLAIM_MAGIC, 0, 0x0b, 262, 145, 768]);
+        assert_eq!(
+            &b[..24],
+            &[
+                0x41, 0x4c, 0x50, 0x54, 0, 0, 0, 0, 0x0b, 0, 0, 0, 0x06, 0x01, 0, 0, 0x91, 0, 0, 0,
+                0, 0x03, 0, 0
+            ]
+        );
+        for p in [&sig, &quote, &pcrs] {
             b.extend_from_slice(p);
         }
         let c = platform_claim(&b).unwrap();
         assert_eq!(c.quote.attest, quote);
         assert_eq!(c.quote.signature, sig);
         assert_eq!(c.pcr_values, pcrs);
-        assert_eq!(c.log, log);
+        assert!(c.log.is_empty());
         for n in 0..b.len() {
             assert_eq!(platform_claim(&b[..n]), Err(Error::Format), "prefix {n}");
         }
         let mut extended = b.clone();
         extended.push(0);
         assert_eq!(platform_claim(&extended), Err(Error::Format));
-        let mut short_header = b;
-        short_header[8] = 20;
-        assert_eq!(platform_claim(&short_header), Err(Error::Format));
+        let mut sha1_bank = b;
+        sha1_bank[8] = 0x04;
+        assert_eq!(platform_claim(&sha1_bank), Err(Error::Format));
     }
 
     #[test]
