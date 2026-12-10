@@ -14,6 +14,9 @@
 //! | `seed.public` | the seed key's PCP name |
 //! | `seed.private` | the X-Wing seed, RSA-OAEP-SHA256 encrypted to the seed key |
 //!
+//! [`service`], [`mitigate`] and [`fs`] are the service wrapper, its
+//! process mitigations and its private state files (docs/m5-service.md).
+//!
 //! [`pipe`] is the local protocol's transport (`\\.\pipe\vault-agent`),
 //! used by the agent and by the client library.
 //!
@@ -23,8 +26,16 @@
 pub mod blob;
 
 #[cfg(windows)]
+pub mod fs;
+#[cfg(windows)]
+pub mod mitigate;
+#[cfg(windows)]
 mod pcp;
 #[cfg(windows)]
 pub mod pipe;
+#[cfg(windows)]
+mod sec;
+#[cfg(windows)]
+pub mod service;
 #[cfg(windows)]
 pub use pcp::Pcp;

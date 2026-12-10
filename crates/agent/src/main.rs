@@ -1,18 +1,27 @@
-//! vault-agent's entry point. The program is in `unix_main.rs`; on Windows
-//! the service entry point arrives with docs/m5-plan.md step 5.
+//! vault-agent's entry point: `unix_main.rs` on Unix, `win_main.rs` (the
+//! service) on Windows; `cli.rs` holds what they share.
 
 use std::process::ExitCode;
 
+#[cfg(any(unix, windows))]
+mod cli;
 #[cfg(unix)]
 mod unix_main;
+#[cfg(windows)]
+mod win_main;
 
 #[cfg(unix)]
 fn main() -> ExitCode {
     unix_main::main()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn main() -> ExitCode {
-    eprintln!("vault-agent: the Windows service is not built yet (docs/m5-plan.md)");
+    win_main::main()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn main() -> ExitCode {
+    eprintln!("vault-agent: unsupported system");
     ExitCode::from(2)
 }

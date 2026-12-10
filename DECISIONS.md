@@ -887,3 +887,18 @@ behind its seam until the owner decides otherwise.
     once the Windows host can test it.
   - The client library and `vault-fake-agent` depend on `platform-win` on
     Windows only; no new crate (`windows-sys` features only).
+
+- **N37. Windows service wrapper (M5 step 5, 2026-12-10).**
+  docs/m5-service.md, "Service" and "Files".
+  - `vault-agent install` bakes the connection options into the
+    service's command line (a service has no environment) and refuses
+    without `-H`, `-N` and `-c`. Quotes in values are refused.
+  - On a stop request the agent stops, reports STOPPED and exits; the
+    cache is in memory the OS reclaims with the process, as with SIGTERM
+    on Unix.
+  - All six process mitigations from the design are on, and the agent
+    won't run if one is refused (`run -D` only warns). Whether the
+    signature policy lets the PCP load is an open point for the host.
+  - The state directory and files get a protected DACL from SDDL, built
+    from the process's own account, so the same code serves the service
+    account and a console test run.

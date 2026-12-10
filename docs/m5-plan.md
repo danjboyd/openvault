@@ -163,6 +163,16 @@ seed, the pipe).
 - The MSI is packaging (M9's job); M5 installs with the agent's own
   `install` command.
 
+**Progress:** `platform_win::service` (install with the virtual account,
+restricted service SID, two privileges and restart on failure;
+uninstall; SCM dispatch), `platform_win::mitigate` (six process
+mitigations, fail closed), `platform_win::fs` (protected-DACL state
+directory and files, used by the agent's identity store), and
+`win_main.rs` (`enroll`, `install`, `uninstall`, `run [-D]`, `service`).
+The shared CLI moved to `cli.rs`; the Unix smoke test still passes.
+Compiled for Windows; not yet run (W4). Still missing: step 4 (locked
+memory), so the agent's cache fails closed on Windows until it lands.
+
 ### 6. Client libraries on Windows and the acceptance run
 
 - `vault-fake-agent` on a named pipe, so `m4-suite` runs on Windows.

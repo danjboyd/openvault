@@ -198,12 +198,18 @@ impl core::fmt::Debug for Identity {
     }
 }
 
-/// Windows: owner-only files need an explicit ACL (docs/m5-plan.md step
-/// 5). Until then, refuse rather than write a key file others can read.
-#[cfg(not(unix))]
+/// Windows: a new file with a protected DACL (`SYSTEM` and the agent's
+/// account; Administrators read), renamed into place.
+#[cfg(windows)]
+fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), AgentError> {
+    platform_win::fs::write_private(dir, name, bytes)
+        .map_err(|e| AgentError::State(format!("{}: {e}", dir.join(name).display())))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn write_private(dir: &Path, name: &str, _bytes: &[u8]) -> Result<(), AgentError> {
     Err(AgentError::State(format!(
-        "{}: private files on Windows are not supported yet",
+        "{}: private files are not supported on this system",
         dir.join(name).display()
     )))
 }
@@ -235,11 +241,17 @@ fn private_dir(dir: &Path) -> Result<(), AgentError> {
         .map_err(|e| AgentError::State(e.to_string()))
 }
 
-/// Windows: see [`write_private`].
-#[cfg(not(unix))]
+/// Windows: created (or re-secured) with the same protected DACL.
+#[cfg(windows)]
+fn private_dir(dir: &Path) -> Result<(), AgentError> {
+    platform_win::fs::private_dir(dir)
+        .map_err(|e| AgentError::State(format!("{}: {e}", dir.display())))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn private_dir(dir: &Path) -> Result<(), AgentError> {
     Err(AgentError::State(format!(
-        "{}: private directories on Windows are not supported yet",
+        "{}: private directories are not supported on this system",
         dir.display()
     )))
 }
