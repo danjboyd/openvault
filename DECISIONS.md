@@ -963,3 +963,20 @@ behind its seam until the owner decides otherwise.
   Linux. Access is now: the clients group, by local membership; remote
   clients refused by the pipe mode. The server itself (vaultd) runs only
   on OpenBSD and Linux, so its tests are not run on Windows (W1).
+
+- **N42. Windows attestation keys are RSA 2048 with RSASSA-PKCS1-v1.5
+  and SHA-256 (2026-12-10, found on the Windows host).** The Platform
+  Crypto Provider creates P-256 identity (attestation) keys with a fixed
+  ECDSA-**SHA-1** scheme, and has scheme properties only for RSA keys
+  (`NCRYPT_PCP_RSA_SCHEME_PROPERTY`, `…_HASH_ALG_PROPERTY`). Checked on
+  the host: an RSA identity key with RSASSA and SHA-256 requested comes
+  out as a restricted signing key with scheme `RSASSA/SHA256`, 2048 bits.
+  So on Windows the AK is RSA, and the vault verifies RSASSA-PKCS1-v1.5
+  SHA-256 signatures over `TPMS_ATTEST` as well as ECDSA P-256 (Linux
+  keeps P-256). This is standard verification through aws-lc, not new
+  cryptography. Accepting SHA-1 attestation was rejected. The identity
+  key stays P-256; the PCP gives it a NULL scheme (chosen per signature,
+  allowed for unrestricted keys), so the decoder accepts NULL there but
+  still requires a fixed scheme on restricted keys. Also found: the PCP
+  key-blob magic is `0x4D504350` ('MPCP'), and `NCryptDeleteKey` refuses
+  `NCRYPT_SILENT_FLAG`.
