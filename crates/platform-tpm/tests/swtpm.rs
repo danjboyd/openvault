@@ -86,7 +86,9 @@ fn back_end_end_to_end() {
     let ek_key = match &ek.key {
         PublicKey::Ek(EkKey::Rsa2048 { modulus }) => EkPublic::Rsa2048(modulus.clone()),
         PublicKey::Ek(EkKey::EccP256 { x, y }) => EkPublic::EccP256 { x: *x, y: *y },
-        PublicKey::SigningP256 { .. } => panic!("EK is a signing key"),
+        PublicKey::SigningP256 { .. } | PublicKey::SigningRsa2048 { .. } => {
+            panic!("EK is a signing key")
+        }
     };
     let secret = [0x42u8; 16];
     let cred = make_credential(&ek_key, &object_name(&ak_pub), &secret).unwrap();

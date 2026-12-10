@@ -31,6 +31,8 @@ pub const ALG_AES: u16 = 0x0006;
 pub const ALG_SHA256: u16 = 0x000b;
 /// `TPM_ALG_NULL`.
 pub const ALG_NULL: u16 = 0x0010;
+/// `TPM_ALG_RSASSA` (PKCS#1 v1.5).
+pub const ALG_RSASSA: u16 = 0x0014;
 /// `TPM_ALG_ECDSA`.
 pub const ALG_ECDSA: u16 = 0x0018;
 /// `TPM_ALG_ECC`.
@@ -115,6 +117,12 @@ pub enum PublicKey {
         x: [u8; 32],
         /// Y coordinate, 32 bytes.
         y: [u8; 32],
+    },
+    /// A restricted RSA 2048 signing key with an RSASSA-SHA256 scheme: an
+    /// AK made by the Windows Platform Crypto Provider (N42).
+    SigningRsa2048 {
+        /// Modulus, 256 bytes big-endian (the exponent is 65537).
+        modulus: Vec<u8>,
     },
     /// A restricted decryption key with an AES-128-CFB symmetric
     /// definition (an EK).
@@ -233,8 +241,12 @@ fn decode_ecc(r: &mut Reader<'_>, attributes: u32) -> Result<PublicKey, ProtoErr
             y: tpm2b_exact(r)?,
         }));
     }
-    // A signing key: ECDSA-SHA256 on P-256, sign set, decrypt clear.
-    if scheme != ALG_ECDSA
+    // A signing key on P-256, sign set, decrypt clear. ECDSA-SHA256, or
+    // NULL on an unrestricted key (the scheme is then chosen per
+    // signature: how the Windows PCP makes identity keys, N42). A
+    // restricted key (an AK) needs the fixed scheme.
+    let restricted = attributes & ATTR_RESTRICTED != 0;
+    if !(scheme == ALG_ECDSA || (scheme == ALG_NULL && !restricted))
         || curve != ECC_P256
         || attributes & ATTR_SIGN == 0
         || attributes & ATTR_DECRYPT != 0
@@ -248,9 +260,9 @@ fn decode_ecc(r: &mut Reader<'_>, attributes: u32) -> Result<PublicKey, ProtoErr
 }
 
 fn decode_rsa(r: &mut Reader<'_>, attributes: u32) -> Result<PublicKey, ProtoError> {
-    // Only EKs are RSA.
+    // An EK (AES symmetric definition), or a Windows AK (N42).
     if !symmetric(r)? {
-        return Err(ProtoError::BadValue);
+        return decode_rsa_ak(r, attributes);
     }
     expect_u16(r, ALG_NULL)?; // scheme
     expect_u16(r, 2048)?;
@@ -270,6 +282,30 @@ fn decode_rsa(r: &mut Reader<'_>, attributes: u32) -> Result<PublicKey, ProtoErr
     Ok(PublicKey::Ek(EkKey::Rsa2048 {
         modulus: modulus.to_vec(),
     }))
+}
+
+/// An RSA AK: restricted signing, RSASSA with SHA-256, 2048 bits,
+/// exponent 65537, decrypt clear.
+fn decode_rsa_ak(r: &mut Reader<'_>, attributes: u32) -> Result<PublicKey, ProtoError> {
+    expect_u16(r, ALG_RSASSA)?;
+    expect_u16(r, ALG_SHA256)?;
+    expect_u16(r, 2048)?;
+    let exponent = r.u32()?;
+    if !(exponent == 0 || exponent == 65_537) {
+        return Err(ProtoError::BadValue);
+    }
+    if attributes & (ATTR_RESTRICTED | ATTR_SIGN) != ATTR_RESTRICTED | ATTR_SIGN
+        || attributes & ATTR_DECRYPT != 0
+    {
+        return Err(ProtoError::BadValue);
+    }
+    let modulus = tpm2b(r)?;
+    if modulus.len() != 256 || modulus.first().is_none_or(|b| b & 0x80 == 0) {
+        return Err(ProtoError::BadValue);
+    }
+    Ok(PublicKey::SigningRsa2048 {
+        modulus: modulus.to_vec(),
+    })
 }
 
 /// What an attestation attests.
@@ -395,6 +431,37 @@ impl EcdsaSignature {
         let s = pad32(tpm2b(&mut rd)?)?;
         rd.finish()?;
         Ok(Self { r, s })
+    }
+}
+
+/// A parsed `TPMT_SIGNATURE` from an AK: ECDSA-SHA256 on P-256, or
+/// RSASSA-SHA256 with a 2048-bit key (N42).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TpmSignature {
+    /// ECDSA.
+    Ecdsa(EcdsaSignature),
+    /// RSASSA-PKCS1-v1.5: the 256-byte signature.
+    RsaSsa(Vec<u8>),
+}
+
+impl TpmSignature {
+    /// Decodes a `TPMT_SIGNATURE` of either accepted kind.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError`] for any other algorithm or a malformed value.
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut rd = Reader::new(buf);
+        if rd.u16()? != ALG_RSASSA {
+            return EcdsaSignature::decode(buf).map(Self::Ecdsa);
+        }
+        expect_u16(&mut rd, ALG_SHA256)?;
+        let sig = tpm2b(&mut rd)?;
+        rd.finish()?;
+        if sig.len() != 256 {
+            return Err(ProtoError::BadValue);
+        }
+        Ok(Self::RsaSsa(sig.to_vec()))
     }
 }
 
@@ -677,6 +744,71 @@ mod tests {
         // objectAttributes is at offset 2 (size) + 2 (type) + 2 (nameAlg).
         m[7] &= !0x04; // clear bit 18 (sign)
         assert!(Public::decode_tpm2b(&m).is_err());
+    }
+
+    /// Public areas the Windows PCP made on the host (2026-12-10, public
+    /// data): a P-256 identity key with a NULL scheme, and the start of an
+    /// RSA AK with RSASSA/SHA-256 (N42).
+    const PCP_IDENT: &str = concat!(
+        "0023000b0004047200209dffcbf36c383ae699fb9868dc6dcb89d7153884be2803922c124158bfad22ae0",
+        "0100010000300100020b091463b94d4d7b758b22bf62f3db44a4e0c56d789546e0055762ab0338a6aa700",
+        "208f26bcf1c961b2a03a510d08a60aea29470bbc7044d06543c63efe1949e6f5a5",
+    );
+    const PCP_RSA_AK_HEAD: &str = concat!(
+        "0001000b0005047200209dffcbf36c383ae699fb9868dc6dcb89d7153884be2803922c124158bfad22ae",
+        "00100014000b080000000000",
+    );
+
+    fn unhex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .chunks(2)
+            .map(|c| u8::from_str_radix(core::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn pcp_identity_key_with_null_scheme_parses() {
+        let p = Public::decode(&unhex(PCP_IDENT)).unwrap();
+        assert!(p.is_tpm_resident());
+        assert_eq!(p.attributes & ATTR_RESTRICTED, 0);
+        assert!(matches!(p.key, PublicKey::SigningP256 { .. }));
+        // Restricted with a NULL scheme: refused.
+        let mut m = unhex(PCP_IDENT);
+        m[5] |= 0x01; // bit 16 (restricted)
+        assert!(Public::decode(&m).is_err());
+    }
+
+    #[test]
+    fn pcp_rsa_ak_parses() {
+        let mut m = unhex(PCP_RSA_AK_HEAD);
+        m.extend([0x01, 0x00, 0xc5]);
+        m.extend([0x11; 255]);
+        let p = Public::decode(&m).unwrap();
+        assert!(p.is_tpm_resident());
+        match &p.key {
+            PublicKey::SigningRsa2048 { modulus } => assert_eq!(modulus.len(), 256),
+            k => panic!("{k:?}"),
+        }
+        // Not restricted, or SHA-1: refused.
+        let mut u = m.clone();
+        u[5] &= !0x01;
+        assert!(Public::decode(&u).is_err());
+        let mut sha1 = m.clone();
+        sha1[47] = 0x04; // scheme hash: SHA-1
+        assert!(Public::decode(&sha1).is_err());
+        // An RSASSA signature of the right length decodes; short does not.
+        let mut s = vec![0x00, 0x14, 0x00, 0x0b, 0x01, 0x00];
+        s.extend([7u8; 256]);
+        assert!(matches!(
+            TpmSignature::decode(&s),
+            Ok(TpmSignature::RsaSsa(_))
+        ));
+        s.pop();
+        assert!(TpmSignature::decode(&s).is_err());
+        assert!(matches!(
+            TpmSignature::decode(QUOTE_SIG),
+            Ok(TpmSignature::Ecdsa(_))
+        ));
     }
 
     #[test]

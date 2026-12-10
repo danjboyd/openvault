@@ -14,11 +14,11 @@
     reason = "test"
 )]
 
-use crypto::tpm::{EkPublic, make_credential, object_name, pcr_digest, replay, verify_attest};
+use crypto::tpm::{EkPublic, make_credential, object_name, pcr_digest, replay, verify_attest_rsa};
 use platform_tpm::{Blobs, ecdsa_der};
 use platform_win::Pcp;
 use proto::tcglog::EventLog;
-use proto::tpm::{Attest, Attested, EcdsaSignature, EkKey, Public, PublicKey};
+use proto::tpm::{Attest, Attested, EkKey, Public, PublicKey, TpmSignature};
 
 const PCRS: [u8; 6] = [0, 2, 4, 7, 8, 9];
 
@@ -31,6 +31,17 @@ fn point(p: &Public) -> [u8; 65] {
     out[1..33].copy_from_slice(x);
     out[33..].copy_from_slice(y);
     out
+}
+
+/// Verify an AK signature: the PCP's AKs are RSA 2048 RSASSA (N42).
+fn ak_verify(ak: &Public, attest: &[u8], sig: &[u8]) -> bool {
+    let PublicKey::SigningRsa2048 { modulus } = &ak.key else {
+        panic!("the PCP AK is not RSA 2048: {ak:?}")
+    };
+    let TpmSignature::RsaSsa(s) = TpmSignature::decode(sig).unwrap() else {
+        panic!("not an RSASSA signature")
+    };
+    verify_attest_rsa(modulus, attest, &s).is_ok()
 }
 
 /// Provisioned keys, deleted when dropped (even on a failed assertion).
@@ -90,11 +101,10 @@ fn pcp_back_end_end_to_end() {
         panic!("not a quote")
     };
     assert_eq!(pcrs, 0b11_1001_0101);
-    let sig = EcdsaSignature::decode(&claim.quote.signature).unwrap();
-    verify_attest(&point(&ak), &claim.quote.attest, &sig.r, &sig.s).unwrap();
+    assert!(ak_verify(&ak, &claim.quote.attest, &claim.quote.signature));
     let mut forged = claim.quote.attest.clone();
     *forged.last_mut().unwrap() ^= 1;
-    assert!(verify_attest(&point(&ak), &forged, &sig.r, &sig.s).is_err());
+    assert!(!ak_verify(&ak, &forged, &claim.quote.signature));
 
     let log = EventLog::decode(&claim.log).unwrap();
     let replayed = replay(
@@ -133,14 +143,15 @@ fn pcp_back_end_end_to_end() {
         Attested::Certify { name, .. } => assert_eq!(name, object_name(&ident_pub)),
         Attested::Quote { .. } => panic!("not a certification"),
     }
-    let sig = EcdsaSignature::decode(&c.signature).unwrap();
-    verify_attest(&point(&ak), &c.attest, &sig.r, &sig.s).unwrap();
+    assert!(ak_verify(&ak, &c.attest, &c.signature));
 
     // Credential activation through the PCP, bound to the AK's name.
     let ek_key = match &ek.key {
         PublicKey::Ek(EkKey::Rsa2048 { modulus }) => EkPublic::Rsa2048(modulus.clone()),
         PublicKey::Ek(EkKey::EccP256 { x, y }) => EkPublic::EccP256 { x: *x, y: *y },
-        PublicKey::SigningP256 { .. } => panic!("EK is a signing key"),
+        PublicKey::SigningP256 { .. } | PublicKey::SigningRsa2048 { .. } => {
+            panic!("EK is a signing key")
+        }
     };
     let secret = [0x42u8; 16];
     let cred = make_credential(&ek_key, &object_name(&ak_pub), &secret).unwrap();

@@ -199,6 +199,10 @@ I/O when the Windows host can test it.
 
 ## Open points for the Windows host
 
+Settled on the host (2026-12-10): the PCP makes P-256 identity keys
+(NULL scheme, signed per call with SHA-256), but ECC AKs only with a
+fixed ECDSA-SHA-1 scheme, so AKs are RSA 2048 RSASSA/SHA-256 (N42).
+
 - Which PCR bank the PCP quotes (there is no hash-algorithm parameter);
   the vault accepts SHA-256 only, so a SHA-1 quote fails enrollment.
 - On a stop request the control handler calls `exit`, which runs DLL

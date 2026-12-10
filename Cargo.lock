@@ -952,6 +952,7 @@ dependencies = [
 name = "openvault-platform-win"
 version = "0.0.1"
 dependencies = [
+ "openvault-crypto",
  "openvault-platform-tpm",
  "openvault-proto",
  "windows-sys 0.61.2",

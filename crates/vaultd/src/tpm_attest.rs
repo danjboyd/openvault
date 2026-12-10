@@ -4,9 +4,9 @@
 //! child under `pledge("stdio")`, [`serve_attest`]), so TPM structures and
 //! X.509 are never parsed where the master key lives; in tests, [`Local`].
 
-use crypto::tpm::{EkPublic, object_name, verify_attest};
+use crypto::tpm::{EkPublic, object_name, verify_attest, verify_attest_rsa};
 use proto::tpm::{
-    Attest, Attested, EcdsaSignature, EkKey, Public, PublicKey, TpmEnrollment, TpmEvidence,
+    Attest, Attested, EkKey, Public, PublicKey, TpmEnrollment, TpmEvidence, TpmSignature,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
@@ -147,9 +147,27 @@ fn point(p: &Public) -> Result<[u8; 65], Reject> {
     Ok(out)
 }
 
-fn verify_signed(ak: &[u8; 65], attest: &[u8], sig: &[u8]) -> Result<(), Reject> {
-    let s = EcdsaSignature::decode(sig).map_err(|_| Reject::Format)?;
-    verify_attest(ak, attest, &s.r, &s.s).map_err(|_| Reject::Signature)
+/// An AK: P-256 ECDSA (Linux), or RSA 2048 RSASSA (the Windows PCP, N42).
+enum Ak {
+    P256([u8; 65]),
+    Rsa(Vec<u8>),
+}
+
+fn ak_key(p: &Public) -> Result<Ak, Reject> {
+    match &p.key {
+        PublicKey::SigningRsa2048 { modulus } => Ok(Ak::Rsa(modulus.clone())),
+        _ => point(p).map(Ak::P256),
+    }
+}
+
+/// Check an AK signature; its kind must match the AK's.
+fn verify_signed(ak: &Ak, attest: &[u8], sig: &[u8]) -> Result<(), Reject> {
+    match (ak, TpmSignature::decode(sig).map_err(|_| Reject::Format)?) {
+        (Ak::P256(p), TpmSignature::Ecdsa(s)) => verify_attest(p, attest, &s.r, &s.s),
+        (Ak::Rsa(m), TpmSignature::RsaSsa(s)) => verify_attest_rsa(m, attest, &s),
+        _ => return Err(Reject::Signature),
+    }
+    .map_err(|_| Reject::Signature)
 }
 
 /// A quote's PCR selection and digest, after its checks.
@@ -171,8 +189,7 @@ pub fn verify_quote(
     ev: &TpmEvidence,
 ) -> Result<Quoted, Reject> {
     let ak = Public::decode(ak_public).map_err(|_| Reject::Format)?;
-    let ak_point = point(&ak)?;
-    verify_signed(&ak_point, &ev.quote_attest, &ev.quote_sig)?;
+    verify_signed(&ak_key(&ak)?, &ev.quote_attest, &ev.quote_sig)?;
     let a = Attest::decode(&ev.quote_attest).map_err(|_| Reject::Format)?;
     if !crypto::ct_eq(&a.extra_data, nonce) {
         return Err(Reject::Quote);
@@ -218,7 +235,9 @@ pub fn verify_enrollment(
     let ek = match ek.key {
         PublicKey::Ek(EkKey::Rsa2048 { modulus }) => EkPublic::Rsa2048(modulus),
         PublicKey::Ek(EkKey::EccP256 { x, y }) => EkPublic::EccP256 { x, y },
-        PublicKey::SigningP256 { .. } => return Err(Reject::Key),
+        PublicKey::SigningP256 { .. } | PublicKey::SigningRsa2048 { .. } => {
+            return Err(Reject::Key);
+        }
     };
     // The AK is restricted (it signs only TPM-made structures); the identity
     // key is not.
@@ -227,11 +246,11 @@ pub fn verify_enrollment(
     {
         return Err(Reject::Key);
     }
-    let ak_point = point(&ak)?;
+    let ak_key = ak_key(&ak)?;
     if !crypto::ct_eq(&point(&ident)?, identity_point) {
         return Err(Reject::IdentityMismatch);
     }
-    verify_signed(&ak_point, &ev.certify_attest, &ev.certify_sig)?;
+    verify_signed(&ak_key, &ev.certify_attest, &ev.certify_sig)?;
     let c = Attest::decode(&ev.certify_attest).map_err(|_| Reject::Format)?;
     match &c.attested {
         Attested::Certify { name, .. }
@@ -261,7 +280,7 @@ pub fn ek_trusted(ek_cert: &[u8], ek_public: &[u8], bundle_pem: &[u8], now: u64)
     let ek = match ek.key {
         PublicKey::Ek(EkKey::Rsa2048 { modulus }) => EkPublic::Rsa2048(modulus),
         PublicKey::Ek(EkKey::EccP256 { x, y }) => EkPublic::EccP256 { x, y },
-        PublicKey::SigningP256 { .. } => return false,
+        PublicKey::SigningP256 { .. } | PublicKey::SigningRsa2048 { .. } => return false,
     };
     let Ok(want) = crypto::tpm::ek_spki(&ek) else {
         return false;

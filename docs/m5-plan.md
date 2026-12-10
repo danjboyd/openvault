@@ -89,7 +89,8 @@ TPM/PCP calls, the pipe, the service.
 The same interface as `platform-tpm`:
 
 - an ECDSA P-256 identity key in the PCP, non-exportable;
-- an AK, created as a PCP identity (attestation) key;
+- an AK, created as a PCP identity (attestation) key: RSA 2048 with
+  RSASSA/SHA-256, because the PCP signs with ECC AKs over SHA-1 only (N42);
 - the EK public key and certificate, if the TPM has one;
 - a nonce-bound quote over the configured PCRs, plus the TCG log;
 - credential activation of the vault's MakeCredential blob for the AK;

@@ -20,6 +20,7 @@ use windows_sys::Win32::Security::Cryptography::{
     NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PAD_OAEP_FLAG,
     NCRYPT_PCP_EKCERT_PROPERTY, NCRYPT_PCP_EKNVCERT_PROPERTY, NCRYPT_PCP_EKPUB_PROPERTY,
     NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
+    NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, NCRYPT_PCP_RSA_SCHEME_PROPERTY,
     NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY, NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG,
     NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
     NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK, NCryptCreateClaim, NCryptCreatePersistedKey,
@@ -179,6 +180,11 @@ impl core::fmt::Debug for Pcp {
     }
 }
 
+/// `TPM_ALG_RSASSA` and `TPM_ALG_SHA256`, as the PCP's RSA scheme
+/// properties take them (a 32-bit value each; checked on the host).
+const TPM_ALG_RSASSA: u32 = 0x0014;
+const TPM_ALG_SHA256: u32 = 0x000b;
+
 /// Key names in the PCP's machine store; Blobs hold these, not keys.
 fn name(b: &[u8]) -> Result<Vec<u16>> {
     let s = core::str::from_utf8(b).map_err(|_| Error::Format)?;
@@ -277,13 +283,24 @@ impl Pcp {
             BCRYPT_ECDSA_P256_ALGORITHM,
             usage(NCRYPT_ALLOW_SIGNING_FLAG),
         )?;
-        // Open point (docs/m5-service.md): whether the PCP makes P-256
-        // identity keys; the vault verifies ECDSA AK signatures only.
-        let ak = match self.create(&wide(&names[1]), BCRYPT_ECDSA_P256_ALGORITHM, |h| {
+        // RSA 2048 with RSASSA and SHA-256: the PCP gives ECC AKs a fixed
+        // ECDSA-SHA-1 scheme, and has scheme properties for RSA only (N42).
+        let ak = match self.create(&wide(&names[1]), BCRYPT_RSA_ALGORITHM, |h| {
+            set_property(h, NCRYPT_LENGTH_PROPERTY, &2048u32.to_le_bytes())?;
             set_property(
                 h,
                 NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
                 &NCRYPT_PCP_IDENTITY_KEY.to_le_bytes(),
+            )?;
+            set_property(
+                h,
+                NCRYPT_PCP_RSA_SCHEME_PROPERTY,
+                &TPM_ALG_RSASSA.to_le_bytes(),
+            )?;
+            set_property(
+                h,
+                NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY,
+                &TPM_ALG_SHA256.to_le_bytes(),
             )
         }) {
             Ok(k) => k,

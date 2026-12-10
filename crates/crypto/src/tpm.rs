@@ -181,6 +181,26 @@ pub fn verify_attest(ak_point: &[u8], attest: &[u8], r: &[u8; 32], s: &[u8; 32])
         .map_err(|_| Error::Verify)
 }
 
+/// Verify a TPM-made RSASSA-PKCS1-v1.5 SHA-256 signature over the exact
+/// `TPMS_ATTEST` bytes, under an RSA 2048 AK's modulus (exponent 65537):
+/// how the Windows PCP's AKs sign (N42).
+///
+/// # Errors
+/// [`Error::InvalidKey`] for a modulus that isn't 2048 bits;
+/// [`Error::Verify`].
+pub fn verify_attest_rsa(modulus: &[u8], attest: &[u8], sig: &[u8]) -> Result<()> {
+    use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
+    if modulus.len() != 256 || modulus.first().is_none_or(|b| b & 0x80 == 0) {
+        return Err(Error::InvalidKey);
+    }
+    RsaPublicKeyComponents {
+        n: modulus,
+        e: &[0x01, 0x00, 0x01][..],
+    }
+    .verify(&RSA_PKCS1_2048_8192_SHA256, attest, sig)
+    .map_err(|_| Error::Verify)
+}
+
 /// `KDFa` with SHA-256 (Part 1 § 11.4.9.2): SP 800-108 counter-mode HMAC,
 /// `HMAC(key, u32(i) || label || 0x00 || context_u || context_v ||
 /// u32(bits))`.
@@ -374,6 +394,28 @@ mod tests {
         n[1] = 0x0b;
         n
     };
+
+    #[test]
+    fn rsa_attest_signature_verifies() {
+        use aws_lc_rs::rsa::{KeySize, PublicKeyComponents};
+        use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
+        let kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let pk: PublicKeyComponents<Vec<u8>> = kp.public_key().into();
+        assert_eq!(pk.e, [1, 0, 1]);
+        let msg = b"\xffTCG attest";
+        let mut sig = vec![0u8; kp.public_modulus_len()];
+        kp.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), msg, &mut sig)
+            .unwrap();
+        verify_attest_rsa(&pk.n, msg, &sig).unwrap();
+        assert_eq!(verify_attest_rsa(&pk.n, b"other", &sig), Err(Error::Verify));
+        let mut bad = sig.clone();
+        bad[10] ^= 1;
+        assert_eq!(verify_attest_rsa(&pk.n, msg, &bad), Err(Error::Verify));
+        assert_eq!(
+            verify_attest_rsa(&pk.n[1..], msg, &sig),
+            Err(Error::InvalidKey)
+        );
+    }
 
     #[test]
     fn kdfa_matches_sp800_108_shape() {
