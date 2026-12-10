@@ -505,7 +505,9 @@ impl Pcp {
         let out = two_call(|p, n, r| {
             // SAFETY: `desc` points at `bufs`, whose buffers live until the
             // end of this function; `p` is null or `n` writable bytes.
-            unsafe { NCryptCreateClaim(ak, 0, NCRYPT_CLAIM_PLATFORM, &raw const desc, p, n, r, 0) }
+            // The AK is the authority key and there is no subject: the
+            // other way round the PCP returns E_INVALIDARG (seen on the host).
+            unsafe { NCryptCreateClaim(0, ak, NCRYPT_CLAIM_PLATFORM, &raw const desc, p, n, r, 0) }
         })?;
         blob::platform_claim(&out)
     }
