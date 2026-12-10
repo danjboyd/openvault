@@ -115,13 +115,51 @@ once. T2 waits on the owner questions below.
 - An approved PCR change, after a kernel update, is a re-approval: `vaultctl
   enroll approve` shows the old and new PCR values side by side.
 
-### 5. The policy process
+### 5. The policy process (done 2026-12-10, DECISIONS N22; design written before the code)
 
-The policy process holds the policy and the enrollment registry, and
-answers `authorize`. The keeper keeps the master key and CA key and still
-re-checks what it signs: it issues a certificate only for an enrollment
-the policy process reports active, and only after verifying the admin
-signatures over that enrollment's approval (N13 stays in force).
+A fifth privsep child, `vaultd role policy`, under `pledge("stdio")`
+(seccomp with step 9). It holds the parsed policy and answers two
+questions over a socketpair, which is descriptor 4 in the keeper:
+
+- `load(text)`: parse and validate a policy (no reserved `sys/` names),
+  make it current, and return the names whose grants changed from the
+  previous one. An empty text is the empty policy (deny everything).
+- `authorize(name, requester)`: the lease, or deny. The requester is the
+  enrolled hostname, its current tier and location, and the caller's
+  account and executable as the agent reports them.
+
+The keeper never parses policy text any more, and the policy process only
+ever parses text whose admin signature the keeper has already verified.
+The keeper keeps:
+
+- **The admin signature and freshness checks on `policy push` (N13).** It
+  reads only the 8-byte issue time at the head of the stored record to
+  refuse rollback.
+- **Its own checks on every fetch.** The host must be Active with a tier
+  (N20), the name not reserved, and the version the latest. The policy
+  process only narrows that further: a compromised policy process could
+  widen reads among approved hosts, but never enroll a host, issue a
+  certificate or read a secret itself.
+- **The enrollment registry.** This differs from the spec's process table,
+  which lists enrollments under the policy process. The records are sealed
+  under the master key, and every state change already needs a keeper-side
+  check (N13 approval signatures, N20 evidence). Moving them would add a
+  round trip per request and remove nothing from the keeper. The keeper
+  sends the facts that `authorize` needs with each request.
+
+Keeping the two in step: the keeper remembers which policy record version
+the policy process holds, and reloads it from the store when the latest
+version differs (or after any failed push, when it no longer knows).
+Policy and keeper start and restart together with the set, so both begin
+empty.
+
+If the policy process can't answer, the fetch is denied and the push
+fails (fail closed); the host's state does not change. As with attest,
+its death restarts the set sealed.
+
+Tests: the IPC answers match the in-process evaluator; a dead channel
+denies; a push whose store write fails leaves the keeper reloading; the
+M2 smoke and m3-tpm runs pass with five children.
 
 ### 6. Two-person approvals
 

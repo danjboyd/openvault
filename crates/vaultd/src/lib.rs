@@ -8,6 +8,7 @@
 pub mod admin;
 pub mod adminsig;
 pub mod agents;
+pub mod authz;
 #[cfg(test)]
 mod crashtest;
 pub mod ipc;

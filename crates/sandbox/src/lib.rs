@@ -39,8 +39,9 @@ pub enum Error {
     /// The kernel would not report a socket peer's credentials, or a user
     /// ID has no account name.
     PeerCred,
-    /// Descriptor 3 is not open, or was already taken.
-    NoFd3,
+    /// An extra descriptor is not open, was already taken, or is out of
+    /// range (see [`pass_fds`]).
+    NoFd,
 }
 
 impl fmt::Display for Error {
@@ -54,7 +55,7 @@ impl fmt::Display for Error {
             Self::BadArgument => "argument contains NUL",
             Self::Unsupported => "not supported on this system",
             Self::PeerCred => "cannot identify the socket peer",
-            Self::NoFd3 => "descriptor 3 is not open or already taken",
+            Self::NoFd => "extra descriptor not open, already taken, or out of range",
         })
     }
 }
@@ -281,54 +282,93 @@ pub fn user_name(uid: u32) -> Result<String, Error> {
         .map_err(|_| Error::PeerCred)
 }
 
-/// Arrange for `fd` to be descriptor 3 in the process `cmd` starts (a third
-/// privsep channel, after standard input and output). The parent's copy
-/// closes when `cmd` is dropped.
-pub fn pass_as_fd3(cmd: &mut std::process::Command, fd: std::os::fd::OwnedFd) {
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::process::CommandExt as _;
-    let raw = fd.as_raw_fd();
-    // SAFETY: the hook runs in the child between fork and exec and calls
-    // only async-signal-safe functions (dup2, fcntl). `fd` is moved into
-    // the hook so `raw` stays open until then.
-    unsafe {
-        cmd.pre_exec(move || {
-            let _keep = &fd;
-            let ok = if raw == 3 {
-                // dup2 onto itself would keep close-on-exec set.
-                let fl = libc::fcntl(3, libc::F_GETFD);
-                fl >= 0 && libc::fcntl(3, libc::F_SETFD, fl & !libc::FD_CLOEXEC) >= 0
-            } else {
-                libc::dup2(raw, 3) == 3
-            };
-            if ok {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
-}
+/// Most extra descriptors [`pass_fds`] passes.
+pub const MAX_EXTRA_FDS: usize = 4;
 
-/// Take ownership of descriptor 3 (see [`pass_as_fd3`]); marks it
-/// close-on-exec. Succeeds once per process.
+/// Arrange for `fds` to be descriptors 3, 4, … in the process `cmd`
+/// starts (privsep channels after standard input and output). The
+/// parent's copies close when `cmd` is dropped.
 ///
 /// # Errors
-/// [`Error::NoFd3`] if it is not open or was already taken.
-pub fn take_fd3() -> Result<std::os::fd::OwnedFd, Error> {
-    use core::sync::atomic::{AtomicBool, Ordering};
+/// [`Error::NoFd`] for more than [`MAX_EXTRA_FDS`].
+pub fn pass_fds(
+    cmd: &mut std::process::Command,
+    fds: Vec<std::os::fd::OwnedFd>,
+) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    if fds.len() > MAX_EXTRA_FDS {
+        return Err(Error::NoFd);
+    }
+    if fds.is_empty() {
+        return Ok(());
+    }
+    // Fixed-size, filled before fork: the hook must not allocate.
+    let mut raw = [-1; MAX_EXTRA_FDS];
+    for (slot, fd) in raw.iter_mut().zip(&fds) {
+        *slot = fd.as_raw_fd();
+    }
+    let n = fds.len();
+    // Temporaries go above every target.
+    let base = libc::c_int::try_from(MAX_EXTRA_FDS)
+        .ok()
+        .and_then(|m| m.checked_add(3))
+        .ok_or(Error::NoFd)?;
+    // SAFETY: the hook runs in the child between fork and exec and calls
+    // only async-signal-safe functions (fcntl, dup2, close). `fds` is
+    // moved into the hook so every `raw` stays open until then.
+    unsafe {
+        cmd.pre_exec(move || {
+            let _keep = &fds;
+            // First move every source above the targets, so no dup2 below
+            // overwrites a source not yet placed. F_DUPFD_CLOEXEC returns
+            // an unused descriptor, so it never clobbers one either.
+            let mut tmp = [-1; MAX_EXTRA_FDS];
+            for (t, r) in tmp.iter_mut().zip(raw.iter()).take(n) {
+                *t = libc::fcntl(*r, libc::F_DUPFD_CLOEXEC, base);
+                if *t < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            // dup2 clears close-on-exec on the target; the temporaries
+            // keep it and vanish at exec.
+            for (t, target) in tmp.iter().take(n).zip(3..) {
+                if libc::dup2(*t, target) != target {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(*t);
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// Take ownership of extra descriptor `fd` (3, 4, …; see [`pass_fds`]);
+/// marks it close-on-exec. Succeeds once per descriptor per process.
+///
+/// # Errors
+/// [`Error::NoFd`] if it is out of range, not open, or already taken.
+pub fn take_fd(fd: i32) -> Result<std::os::fd::OwnedFd, Error> {
+    use core::sync::atomic::{AtomicU8, Ordering};
     use std::os::fd::FromRawFd as _;
-    static TAKEN: AtomicBool = AtomicBool::new(false);
-    if TAKEN.swap(true, Ordering::SeqCst) {
-        return Err(Error::NoFd3);
+    static TAKEN: AtomicU8 = AtomicU8::new(0);
+    let bit = fd
+        .checked_sub(3)
+        .and_then(|i| u32::try_from(i).ok())
+        .filter(|i| usize::try_from(*i).is_ok_and(|i| i < MAX_EXTRA_FDS))
+        .and_then(|i| 1u8.checked_shl(i))
+        .ok_or(Error::NoFd)?;
+    if TAKEN.fetch_or(bit, Ordering::SeqCst) & bit != 0 {
+        return Err(Error::NoFd);
     }
     // SAFETY: fcntl on a descriptor number has no memory effects.
-    if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-        return Err(Error::NoFd3);
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(Error::NoFd);
     }
-    // SAFETY: descriptor 3 is open (fcntl succeeded), and TAKEN ensures
-    // nothing else in this process owns it.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(3) })
+    // SAFETY: `fd` is open (fcntl succeeded), and TAKEN ensures nothing
+    // else in this process owns it.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(test)]

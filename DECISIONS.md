@@ -398,3 +398,39 @@ behind its seam until the owner decides otherwise.
      the attest process only after the keeper has checked the enrollment
      code (first enrollment) or the host's own identity signature
      (renewal). Restarting only the attest child is a possible refinement.
+
+- **N22. The policy process (M3 step 5, 2026-12-10).** A fifth privsep
+  child, `vaultd role policy`, under `pledge("stdio")` (seccomp with step
+  9). It holds the parsed policy and answers `load` (parse, validate, make
+  current, report the names whose grants changed) and `authorize` (lease
+  or deny). The keeper reaches it through `authz::Authorizer`. Decisions:
+  1. **The enrollment registry stays in the keeper.** This departs from
+     the spec's process table, which puts enrollments in the policy
+     process. The records are sealed under the master key, and every
+     state change already needs a check the keeper must make itself (N13
+     approval signatures, N20 evidence). Moving them would add a round
+     trip per request and take nothing out of the keeper. The keeper sends
+     the facts `authorize` needs (hostname, tier, location, account,
+     executable) with each request.
+  2. **The keeper verifies a policy's signature before the policy process
+     sees it**, and checks its issue time against the stored one by
+     reading only the record's 8-byte head. Policy text is never parsed in
+     the keeper, and the policy process parses only admin-signed text.
+  3. **The keeper keeps its own fetch checks**: host Active with a tier,
+     name not reserved, latest version only. The policy process can only
+     narrow them. A compromised policy process could widen reads among
+     approved hosts. It could never enroll a host, issue a certificate or
+     read a secret.
+  4. **Staying in step.** The keeper records which policy record version
+     the process holds, and reloads it from the store when the latest
+     differs, or after any failed push or load leaves it unknown. Both
+     start empty and restart together with the set.
+  5. **Fail closed.** If the process can't answer, the fetch is denied and
+     the push fails; no state changes.
+  6. `sandbox::pass_as_fd3`/`take_fd3` became `pass_fds`/`take_fd`, which
+     pass up to four extra descriptors (3, 4, …). The `pre_exec` hook first
+     moves every source above the targets with `F_DUPFD_CLOEXEC`, so no
+     `dup2` can overwrite a source not yet placed.
+  7. The parent's restart log named the wrong children after step 3 (a
+     fixed three-name list zipped with four processes); it now uses one
+     `ROLES` list in start order.

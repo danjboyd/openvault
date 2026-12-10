@@ -7,8 +7,9 @@
 //! credential activation (docs/m3-plan.md, "Step 2–4 protocol details").
 
 use crate::adminsig;
+use crate::authz::{self, Authorizer};
 use crate::pki::hex16;
-use crate::policy::{self, Location, Policy, Requester, Tier as PTier};
+use crate::policy::{self, Location, Requester, Tier as PTier};
 use crate::service::{ServiceError, Vault};
 use crate::storage::Storage;
 use crate::store::StoreError;
@@ -352,24 +353,6 @@ fn record_name(id: &[u8; 16]) -> Result<SecretName, ServiceError> {
 /// How far ahead of the vault's clock a policy's issue time may be.
 pub const POLICY_CLOCK_SKEW: u64 = 300;
 
-/// Names whose grants differ between two policies (all names in either if
-/// the host groups changed, since rules refer to groups).
-fn changed_names(old: Option<&Policy>, new: &Policy) -> Vec<SecretName> {
-    let empty = Policy::default();
-    let old = old.unwrap_or(&empty);
-    let groups_changed = old.groups != new.groups;
-    let mut out: Vec<SecretName> = old
-        .secrets
-        .keys()
-        .chain(new.secrets.keys())
-        .filter(|n| groups_changed || old.secrets.get(*n) != new.secrets.get(*n))
-        .cloned()
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
 /// A started enrollment: show the code to the admin once.
 #[derive(Debug)]
 pub struct NewEnrollment {
@@ -421,15 +404,28 @@ pub enum Fetched {
     Revoked,
 }
 
+/// Which stored policy the [`Authorizer`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Synced {
+    /// The empty policy (both start this way).
+    Empty,
+    /// This record version of [`POLICY_NAME`].
+    Version(u64),
+    /// Not known (a failed push or load): reload before use.
+    Unknown,
+}
+
 /// Keeper-side agent state that is not stored: outstanding challenges and
-/// the parsed policy.
+/// the handles on the attest and policy processes.
 pub struct Agents {
     /// Per-process key for stateless challenge nonces.
     nonce_key: Zeroizing<[u8; 32]>,
-    /// Parsed policy, its record version and its signed issue time.
-    policy: Option<(u64, u64, Policy)>,
     /// Where TPM evidence is checked (the attest process in production).
     checker: Box<dyn tpm_attest::Checker>,
+    /// Where policy is evaluated (the policy process in production).
+    authz: Box<dyn Authorizer>,
+    /// What `authz` holds.
+    synced: Synced,
 }
 
 impl core::fmt::Debug for Agents {
@@ -445,20 +441,25 @@ impl Default for Agents {
 }
 
 impl Agents {
-    /// Fresh state with a new nonce key, checking TPM evidence in this
-    /// process ([`tpm_attest::Local`]).
+    /// Fresh state with a new nonce key, checking TPM evidence and
+    /// policy in this process ([`tpm_attest::Local`], [`authz::Local`]).
     #[must_use]
     pub fn new() -> Self {
-        Self::with_checker(Box::new(tpm_attest::Local))
+        Self::with(
+            Box::new(tpm_attest::Local),
+            Box::new(authz::Local::default()),
+        )
     }
 
-    /// Fresh state checking TPM evidence with `checker`.
+    /// Fresh state checking TPM evidence with `checker` and policy with
+    /// `authz`, which must hold the empty policy.
     #[must_use]
-    pub fn with_checker(checker: Box<dyn tpm_attest::Checker>) -> Self {
+    pub fn with(checker: Box<dyn tpm_attest::Checker>, authz: Box<dyn Authorizer>) -> Self {
         Self {
             nonce_key: Zeroizing::new(crypto::rng::array()),
-            policy: None,
             checker,
+            authz,
+            synced: Synced::Empty,
         }
     }
 
@@ -904,78 +905,77 @@ impl Agents {
         auth: &AdminAuth,
         now: u64,
     ) -> Result<Vec<SecretName>, ServiceError> {
-        let src = core::str::from_utf8(text).map_err(|_| ServiceError::Policy)?;
-        let parsed = policy::parse(src).map_err(|_| ServiceError::Policy)?;
-        if parsed.secrets.keys().any(|n| is_reserved(n.as_str())) {
-            return Err(ServiceError::Policy);
-        }
+        // The signature first: the policy process only ever parses
+        // admin-signed text.
         v.verify_admin(
             auth,
             adminsig::POLICY_LABEL,
             &adminsig::policy_message(issued_at, text),
             now,
         )?;
-        let old = self.current_policy_full(v)?;
-        let last = old.as_ref().map_or(0, |(t, _)| *t);
+        let name = SecretName::new(POLICY_NAME).map_err(|_| ServiceError::Policy)?;
+        let last = match v.latest_version(&name) {
+            Some(ver) => Some((ver, stored_policy(v, &name, ver)?)),
+            None => None,
+        };
+        let last_issued = last.as_ref().map_or(0, |(_, (t, _))| *t);
         // Not older than the stored policy (rollback), not far in the future,
         // and fresh: a frontend can't hold a signed policy back and apply it
         // later.
-        if issued_at <= last
+        if issued_at <= last_issued
             || issued_at > now.saturating_add(POLICY_CLOCK_SKEW)
             || issued_at < now.saturating_sub(POLICY_CLOCK_SKEW)
         {
             return Err(ServiceError::Policy);
         }
-        let changed = changed_names(old.as_ref().map(|(_, p)| p), &parsed);
-        let name = SecretName::new(POLICY_NAME).map_err(|_| ServiceError::Policy)?;
+        // The policy process diffs against what it holds: make that the
+        // stored policy first.
+        match last {
+            Some((ver, (_, old))) => self.sync_to(Some(ver), &old)?,
+            None => self.sync_to(None, &[])?,
+        }
+        let changed = match self.authz.load(text) {
+            Ok(c) => c,
+            Err(e) => {
+                if e == authz::Reject::Unavailable {
+                    self.synced = Synced::Unknown;
+                }
+                return Err(ServiceError::Policy);
+            }
+        };
+        // It now holds a policy that is not stored yet.
+        self.synced = Synced::Unknown;
         let mut rec = issued_at.to_be_bytes().to_vec();
         rec.extend_from_slice(text);
         let version = v.put(&name, &rec, [0; 32], now)?;
-        self.policy = Some((version, issued_at, parsed));
+        self.synced = Synced::Version(version);
         Ok(changed)
     }
 
-    fn current_policy<S: Storage>(
-        &mut self,
-        v: &mut Vault<S>,
-    ) -> Result<Option<&Policy>, ServiceError> {
-        self.load_policy(v)?;
-        Ok(self.policy.as_ref().map(|(_, _, p)| p))
-    }
-
-    fn current_policy_full<S: Storage>(
-        &mut self,
-        v: &mut Vault<S>,
-    ) -> Result<Option<(u64, Policy)>, ServiceError> {
-        self.load_policy(v)?;
-        Ok(self.policy.as_ref().map(|(_, t, p)| (*t, p.clone())))
-    }
-
-    /// Bring the cached policy up to the stored record: `issued_at | text`.
-    fn load_policy<S: Storage>(&mut self, v: &mut Vault<S>) -> Result<(), ServiceError> {
-        let name = SecretName::new(POLICY_NAME).map_err(|_| ServiceError::Policy)?;
-        let Some(latest) = v.latest_version(&name) else {
-            self.policy = None;
-            return Ok(());
-        };
-        if self
-            .policy
-            .as_ref()
-            .is_some_and(|(ver, _, _)| *ver == latest)
-        {
+    /// Make the policy process hold record `ver` (whose text is `text`),
+    /// or the empty policy for `None`.
+    fn sync_to(&mut self, ver: Option<u64>, text: &[u8]) -> Result<(), ServiceError> {
+        let want = ver.map_or(Synced::Empty, Synced::Version);
+        if self.synced == want {
             return Ok(());
         }
-        let s = v.get(&name, Some(latest))?;
-        let (t, text) = s
-            .value
-            .as_slice()
-            .split_at_checked(8)
-            .ok_or(ServiceError::Policy)?;
-        let issued_at = u64::from_be_bytes(t.try_into().map_err(|_| ServiceError::Policy)?);
-        let src = core::str::from_utf8(text).map_err(|_| ServiceError::Policy)?;
-        let parsed = policy::parse(src).map_err(|_| ServiceError::Policy)?;
-        self.policy = Some((latest, issued_at, parsed));
+        self.synced = Synced::Unknown;
+        self.authz.load(text).map_err(|_| ServiceError::Policy)?;
+        self.synced = want;
         Ok(())
+    }
+
+    /// Bring the policy process up to the stored policy.
+    fn sync<S: Storage>(&mut self, v: &mut Vault<S>) -> Result<(), ServiceError> {
+        let name = SecretName::new(POLICY_NAME).map_err(|_| ServiceError::Policy)?;
+        match v.latest_version(&name) {
+            None => self.sync_to(None, &[]),
+            Some(ver) if self.synced == Synced::Version(ver) => Ok(()),
+            Some(ver) => {
+                let (_, text) = stored_policy(v, &name, ver)?;
+                self.sync_to(Some(ver), &text)
+            }
+        }
     }
 
     /// Handle `FETCH` from agent `id` for `name`, on behalf of the local
@@ -1016,11 +1016,12 @@ impl Agents {
             account,
             app: (!exe_path.is_empty()).then_some(exe_path),
         };
-        let lease = match self.current_policy(v)? {
-            Some(p) => p.authorize(name, &who),
-            None => None,
-        };
-        let Some(lease) = lease else {
+        // A policy process that can't answer, or can't be brought up to
+        // date, denies.
+        if self.sync(v).is_err() {
+            return Ok(Fetched::Denied);
+        }
+        let Ok(Some(lease)) = self.authz.authorize(name, &who) else {
             return Ok(Fetched::Denied);
         };
         // Agents get the latest live version only: an older version (say a
@@ -1054,6 +1055,23 @@ impl Agents {
             hard_expiry: now.saturating_add(lease.hard),
         })
     }
+}
+
+/// The stored policy record `ver`: `issued_at (u64) | text`. Only the
+/// issue time is read here; the text goes to the policy process.
+fn stored_policy<S: Storage>(
+    v: &mut Vault<S>,
+    name: &SecretName,
+    ver: u64,
+) -> Result<(u64, Zeroizing<Vec<u8>>), ServiceError> {
+    let s = v.get(name, Some(ver))?;
+    let (t, text) = s
+        .value
+        .as_slice()
+        .split_at_checked(8)
+        .ok_or(ServiceError::Policy)?;
+    let issued_at = u64::from_be_bytes(t.try_into().map_err(|_| ServiceError::Policy)?);
+    Ok((issued_at, Zeroizing::new(text.to_vec())))
 }
 
 fn load<S: Storage>(v: &mut Vault<S>, id: &[u8; 16]) -> Result<Option<Enrollment>, ServiceError> {

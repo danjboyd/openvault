@@ -586,7 +586,8 @@ fn reserved_policy_and_bad_policy_refused() {
     );
     // A fresh Agents reloads the stored policy.
     let mut b = Agents::new();
-    assert!(b.current_policy(&mut v).unwrap().is_some());
+    b.sync(&mut v).unwrap();
+    assert!(matches!(b.synced, Synced::Version(_)));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -803,5 +804,90 @@ fn evidence_kinds_do_not_mix() {
         Attest::Denied
     );
     assert!(matches!(renew(&mut a, &mut v, &h, &id), Attest::Cert(_)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A policy process that can be taken down and brought back.
+struct Flaky {
+    inner: authz::Local,
+    down: std::sync::Arc<core::sync::atomic::AtomicBool>,
+}
+
+impl Flaky {
+    fn is_down(&self) -> bool {
+        self.down.load(core::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Authorizer for Flaky {
+    fn load(&mut self, text: &[u8]) -> Result<Vec<SecretName>, authz::Reject> {
+        if self.is_down() {
+            // Like a restarted process, it may have lost what it held.
+            self.inner = authz::Local::default();
+            return Err(authz::Reject::Unavailable);
+        }
+        self.inner.load(text)
+    }
+
+    fn authorize(
+        &mut self,
+        name: &SecretName,
+        who: &Requester<'_>,
+    ) -> Result<Option<policy::Lease>, authz::Reject> {
+        if self.is_down() {
+            return Err(authz::Reject::Unavailable);
+        }
+        self.inner.authorize(name, who)
+    }
+}
+
+#[test]
+fn policy_process_failure_denies_and_resyncs() {
+    use core::sync::atomic::Ordering;
+    let (dir, mut v) = vault();
+    let down = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let flaky = Flaky {
+        inner: authz::Local::default(),
+        down: down.clone(),
+    };
+    let mut a = Agents::with(Box::new(tpm_attest::Local), Box::new(flaky));
+    let h = Host::new();
+    let id = enroll(&mut a, &mut v, &h, "web01");
+    v.put(&n("db/password"), b"hunter2", [0; 32], NOW).unwrap();
+    let admin = Admin::new(&mut v);
+    let pol = br#"secret "db/password" { allow host web01 account "billing" tier T3 }"#;
+    admin.push(&mut a, &mut v, pol, NOW).unwrap();
+    let fetch = |a: &mut Agents, v: &mut Vault| {
+        matches!(
+            a.fetch(v, &id, &[7; 16], &n("db/password"), None, "billing", "", NOW)
+                .unwrap(),
+            Fetched::Secret { .. }
+        )
+    };
+    assert!(fetch(&mut a, &mut v));
+
+    // Down: fetches are denied and a push fails without being stored.
+    down.store(true, Ordering::SeqCst);
+    assert!(!fetch(&mut a, &mut v));
+    assert_eq!(
+        admin.push(&mut a, &mut v, b"", NOW + 1),
+        Err(ServiceError::Policy)
+    );
+    assert_eq!(a.synced, Synced::Unknown);
+
+    // Back: the keeper reloads the stored policy, which still grants.
+    down.store(false, Ordering::SeqCst);
+    assert!(fetch(&mut a, &mut v));
+    assert!(matches!(a.synced, Synced::Version(_)));
+    // And a fresh keeper (restarted set) picks it up from the store.
+    let mut b = Agents::new();
+    assert!(fetch(&mut b, &mut v));
+    // The same push now goes through and denies.
+    assert_eq!(
+        admin.push(&mut a, &mut v, b"", NOW + 1),
+        Ok(vec![n("db/password")])
+    );
+    assert!(!fetch(&mut a, &mut v));
+    assert!(!fetch(&mut b, &mut v));
     std::fs::remove_dir_all(dir).unwrap();
 }

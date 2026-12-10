@@ -50,11 +50,15 @@ to
 .Cm serve
 starts sealed and listens on
 .Ar address : Ns Ar port .
-It runs as four processes: the parent, which restarts the others; the store,
+It runs as six processes: the parent, which restarts the others; the store,
 which alone touches
 .Ar dir ;
-the keeper, which holds keys and makes every decision; and the frontend,
-which alone faces the network.
+the keeper, which holds the keys and enrollments and signs; the attest
+process, which checks TPM evidence; the policy process, which parses the
+policy and decides each fetch; and the frontend, which alone faces the
+network.
+The keeper re-checks what the attest and policy processes report before
+it issues a certificate or releases a secret.
 If any child exits, all are restarted and the vault is sealed again.
 On
 .Ox
@@ -93,5 +97,6 @@ TLS server key, stored unencrypted so a sealed vault can be unsealed over TLS
 .Xr vault-agent 8 ,
 .Xr vaultctl 8
 .Sh CAVEATS
-Until the M3 milestone, host keys and administrator keys are software keys
-rather than TPM and YubiKey keys.
+Administrator keys are software keys until the YubiKey back end is
+built.
+Hosts without a TPM enroll with software keys, at tier T3 at most.

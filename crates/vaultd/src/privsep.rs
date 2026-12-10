@@ -1,13 +1,15 @@
 //! Process separation (spec § vaultd server, docs/m1-plan.md step 5).
 //!
-//! `vaultd serve` is the parent. It binds the listening socket, creates two
+//! `vaultd serve` is the parent. It binds the listening socket, creates four
 //! socketpairs and re-executes itself once per role, passing each child its
-//! channels as stdin and stdout (so no file-descriptor plumbing needs
-//! `unsafe`):
+//! channels as stdin and stdout, and the keeper two more as descriptors 3
+//! and 4 (`sandbox::pass_fds`):
 //!
 //! | role     | stdin                 | stdout            | restrictions (OpenBSD) |
 //! | -------- | --------------------- | ----------------- | ---------------------- |
 //! | store    | channel to keeper     | /dev/null         | unveil data dir `rwc`; `pledge("stdio rpath wpath cpath flock")` |
+//! | attest   | channel to keeper     | /dev/null         | `pledge("stdio")` |
+//! | policy   | channel to keeper     | /dev/null         | `pledge("stdio")` |
 //! | keeper   | channel to frontend   | channel to store  | `pledge("stdio")` before reading anything |
 //! | frontend | listening TCP socket  | channel to keeper | reads its TLS files, then `pledge("stdio inet")` |
 //!
@@ -17,7 +19,8 @@
 //! asks for ("the parent restarts that child"). Restarting only the failed
 //! child would need re-unsealing anyway when it is the keeper, and a
 //! restarted store must be re-verified by the keeper, so M1 restarts the set.
-//! Policy, attest and logger children arrive in M2/M3.
+//! The attest and policy children (M3, DECISIONS N21, N22) are channels
+//! 3 and 4 of the keeper; the logger arrives later.
 
 use crate::admin::State;
 use crate::agents::Agents;
@@ -42,6 +45,8 @@ const THREAD_STACK: usize = 256 * 1024;
 /// `tls::MAX_ANONYMOUS` of them may lack a certificate. Each thread's stack
 /// is locked memory (mlockall): 256 × 256 KiB = 64 MiB at the limit.
 const MAX_CONNECTIONS: usize = 256;
+/// The children, in the order `start_set` starts them.
+const ROLES: [&str; 5] = ["store", "attest", "policy", "keeper", "frontend"];
 /// Pause before restarting the process set.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -165,21 +170,23 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
 
 /// The keeper child: no filesystem, no network, ever. Standard input is
 /// the frontend, standard output the store, descriptor 3 the attest
-/// process.
+/// process and descriptor 4 the policy process.
 ///
 /// # Errors
 /// Startup, sandbox or channel failures.
 pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
     harden("keeper", dev)?;
     die_with_parent("keeper")?;
-    let attest = sandbox::take_fd3().map_err(|e| format!("keeper: attest channel: {e}"))?;
+    let attest = sandbox::take_fd(3).map_err(|e| format!("keeper: attest channel: {e}"))?;
+    let policy = sandbox::take_fd(4).map_err(|e| format!("keeper: policy channel: {e}"))?;
     restrict("keeper", dev, sandbox::pledge("stdio"))?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
     let sealed = SealedVault::with_storage(store)
         .map_err(|e| format!("keeper: {e}"))?
         .allow_admin_get(admin_get);
     let checker = crate::tpm_attest::AttestClient::new(UnixStream::from(attest));
-    let mut state = State::Sealed(sealed, Agents::with_checker(Box::new(checker)));
+    let authz = crate::authz::AuthzClient::new(UnixStream::from(policy));
+    let mut state = State::Sealed(sealed, Agents::with(Box::new(checker), Box::new(authz)));
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     serve_keeper(&mut chan, &mut state, now).map_err(|e| format!("keeper channel: {e}"))?;
     if state.is_halted() {
@@ -202,6 +209,20 @@ pub fn run_attest(dev: bool) -> Res {
     restrict("attest", dev, sandbox::pledge("stdio"))?;
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     crate::tpm_attest::serve_attest(&mut chan).map_err(|e| format!("attest channel: {e}"))
+}
+
+/// The policy child: parses the policy and decides fetches for the keeper
+/// (docs/m3-plan.md step 5). It holds no key and gets only `stdio`; it
+/// sees only policy text whose admin signature the keeper has verified.
+///
+/// # Errors
+/// Startup, sandbox or channel failures.
+pub fn run_policy(dev: bool) -> Res {
+    harden("policy", dev)?;
+    die_with_parent("policy")?;
+    restrict("policy", dev, sandbox::pledge("stdio"))?;
+    let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
+    crate::authz::serve_policy(&mut chan).map_err(|e| format!("policy channel: {e}"))
 }
 
 /// The frontend child: TLS and framing only.
@@ -263,13 +284,11 @@ fn spawn(
     args: &[String],
     stdin: OwnedFd,
     stdout: Stdio,
-    fd3: Option<OwnedFd>,
+    extra: Vec<OwnedFd>,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::from(stdin)).stdout(stdout);
-    if let Some(fd) = fd3 {
-        sandbox::pass_as_fd3(&mut cmd, fd);
-    }
+    sandbox::pass_fds(&mut cmd, extra).map_err(|e| format!("spawn {args:?}: {e}"))?;
     cmd.spawn().map_err(|e| format!("spawn {args:?}: {e}"))
 }
 
@@ -285,6 +304,7 @@ fn start_set(
     let (front_k, keeper_f) = UnixStream::pair().map_err(io)?;
     let (keeper_s, store_k) = UnixStream::pair().map_err(io)?;
     let (keeper_a, attest_k) = UnixStream::pair().map_err(io)?;
+    let (keeper_p, policy_k) = UnixStream::pair().map_err(io)?;
     let dev_flag: &[&str] = if dev { &["-D"] } else { &[] };
     let with = |base: &[&str]| -> Vec<String> {
         base.iter()
@@ -292,24 +312,28 @@ fn start_set(
             .map(|s| (*s).to_owned())
             .collect()
     };
-    let s = with(&["role", "store", "-d", dir]);
+    let st = with(&["role", "store", "-d", dir]);
     let mut k = with(&["role", "keeper"]);
     if admin_get {
         k.push("-g".to_owned());
     }
     let f = with(&["role", "frontend", "-d", dir]);
     let a = with(&["role", "attest"]);
+    let p = with(&["role", "policy"]);
     let mut kids = Vec::new();
     let null = Stdio::from(devnull.try_clone().map_err(io)?);
     let null2 = Stdio::from(devnull.try_clone().map_err(io)?);
-    kids.push(spawn(exe, &s, OwnedFd::from(store_k), null, None)?);
-    kids.push(spawn(exe, &a, OwnedFd::from(attest_k), null2, None)?);
+    let null3 = Stdio::from(devnull.try_clone().map_err(io)?);
+    // Order matches ROLES.
+    kids.push(spawn(exe, &st, OwnedFd::from(store_k), null, Vec::new())?);
+    kids.push(spawn(exe, &a, OwnedFd::from(attest_k), null2, Vec::new())?);
+    kids.push(spawn(exe, &p, OwnedFd::from(policy_k), null3, Vec::new())?);
     kids.push(spawn(
         exe,
         &k,
         OwnedFd::from(keeper_f),
         Stdio::from(OwnedFd::from(keeper_s)),
-        Some(OwnedFd::from(keeper_a)),
+        vec![OwnedFd::from(keeper_a), OwnedFd::from(keeper_p)],
     )?);
     let lfd = OwnedFd::from(listener.try_clone().map_err(io)?);
     kids.push(spawn(
@@ -317,7 +341,7 @@ fn start_set(
         &f,
         lfd,
         Stdio::from(OwnedFd::from(front_k)),
-        None,
+        Vec::new(),
     )?);
     Ok(kids)
 }
@@ -347,7 +371,7 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
         .open("/dev/null")
         .map_err(|e| format!("/dev/null: {e}"))?;
     restrict("parent", dev, sandbox::pledge("stdio rpath proc exec"))?;
-    eprintln!("vaultd: listening on {listen}; starting store, attest, keeper, frontend (sealed)");
+    eprintln!("vaultd: listening on {listen}; starting {} (sealed)", ROLES.join(", "));
     loop {
         let mut kids = start_set(&exe, dir_s, &listener, &devnull, dev, admin_get)?;
         loop {
@@ -361,7 +385,7 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
         }
         // Let a cascade settle so the log names everything that went down.
         std::thread::sleep(Duration::from_millis(200));
-        let gone: Vec<String> = ["store", "keeper", "frontend"]
+        let gone: Vec<String> = ROLES
             .iter()
             .zip(kids.iter_mut())
             .filter_map(|(role, c)| match c.try_wait() {
