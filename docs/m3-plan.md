@@ -94,9 +94,12 @@ report instead of writing it myself.
 
 ### 4. Tiers and golden PCRs (T1, T3 and none done 2026-12-10, DECISIONS N20; T2 open)
 
-Open here: on suspension the vault refuses fetches at once, but doesn't
-yet push a purge, so copies the agent already cached live until their
-lease's hard expiry. T2 waits on the owner questions below.
+On suspension the vault refuses fetches at once, and the agent, on the
+ATTESTATION_FAILED renewal reply, drops its cache and its link and keeps
+retrying (the vault can't push a purge for this: it doesn't know what the
+agent cached, and only an honest agent would act on one). Boot
+measurements change at reboot, which restarts the agent and renews at
+once. T2 waits on the owner questions below.
 
 - At approval, the vault records the EK, AK, identity key, KEM key, OS, tier
   ceiling and the PCR values seen (the golden values).

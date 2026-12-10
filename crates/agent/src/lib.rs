@@ -175,6 +175,13 @@ impl Agent {
                 }
                 Err(AgentError::Refused(ErrorCode::REVOKED)) => self.revoke(),
                 Err(e) => {
+                    if e == AgentError::Refused(ErrorCode::ATTESTATION_FAILED) {
+                        // The vault no longer trusts this host's state (a
+                        // TPM host's boot measurements changed): its tier is
+                        // none until an admin re-approves. Stop serving
+                        // cached copies; keep retrying.
+                        self.suspend();
+                    }
                     eprintln!("vault-agent: {e}; retrying in {}s", backoff.as_secs());
                     let start = Instant::now();
                     while start.elapsed() < backoff && !self.stop.load(Ordering::SeqCst) {
@@ -224,6 +231,22 @@ impl Agent {
             o.close();
         }
         Ok(())
+    }
+
+    /// Drop the cache and the current link, but keep trying to renew.
+    fn suspend(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .purge();
+        if let Some(l) = self
+            .link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            l.close();
+        }
     }
 
     fn revoke(&self) {
