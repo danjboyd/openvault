@@ -36,10 +36,11 @@ use std::time::Duration;
 
 /// Stack size for frontend connection threads; small so `mlockall` fits.
 const THREAD_STACK: usize = 256 * 1024;
-/// Concurrent admin connections; more are refused.
-// Agent sessions are long-lived (one per host), so this bounds hosts plus
-// admin connections. Each thread's stack is locked memory (mlockall).
-const MAX_CONNECTIONS: usize = 128;
+/// Concurrent connections; more are refused. Agent sessions are long-lived
+/// (one per host), so this bounds hosts plus admin connections; at most
+/// `tls::MAX_ANONYMOUS` of them may lack a certificate. Each thread's stack
+/// is locked memory (mlockall): 256 × 256 KiB = 64 MiB at the limit.
+const MAX_CONNECTIONS: usize = 256;
 /// Pause before restarting the process set.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 

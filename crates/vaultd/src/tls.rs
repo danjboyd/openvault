@@ -264,13 +264,40 @@ struct Session {
     tx: mpsc::Sender<Vec<u8>>,
 }
 
-/// Sessions by enrollment ID.
-type Sessions = HashMap<[u8; 16], Vec<Session>>;
+/// Address changes within [`CLONE_WINDOW`] that mark an enrollment as cloned.
+pub const CLONE_MOVES: usize = 4;
+/// Window for counting address changes.
+pub const CLONE_WINDOW: Duration = Duration::from_secs(600);
+/// Most concurrent connections without a client certificate, so enrollment
+/// traffic can never take every slot from admins and agents.
+pub const MAX_ANONYMOUS: usize = 32;
+/// Total life of a connection without a client certificate.
+pub const ANON_DEADLINE: Duration = Duration::from_secs(30);
+/// Requests one anonymous connection may make (HELLO + ATTEST, twice).
+pub const ANON_REQUESTS: usize = 4;
+
+#[derive(Default)]
+struct HubState {
+    next_sid: u64,
+    sessions: HashMap<[u8; 16], Vec<Session>>,
+    /// Recent address changes per enrollment.
+    moves: HashMap<[u8; 16], Vec<(std::time::Instant, IpAddr)>>,
+    anonymous: usize,
+}
+
+/// What registering an agent session found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// Serve it (older sessions from other addresses were told to close).
+    Serve,
+    /// The enrollment keeps moving between addresses: two hosts share it.
+    Clone,
+}
 
 /// Live agent sessions, for pushes and clone detection.
 #[derive(Default)]
 pub struct Hub {
-    inner: Mutex<(u64, Sessions)>,
+    inner: Mutex<HubState>,
 }
 
 impl core::fmt::Debug for Hub {
@@ -279,34 +306,74 @@ impl core::fmt::Debug for Hub {
     }
 }
 
+/// A slot for a connection without a client certificate; freed on drop.
+struct AnonSlot<'a>(&'a Hub);
+
+impl Drop for AnonSlot<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.anonymous = g.anonymous.saturating_sub(1);
+    }
+}
+
 impl Hub {
-    /// Register a session. Returns its ID, its push queue, and whether the
-    /// same enrollment already has a session from another address.
-    fn register(&self, id: [u8; 16], peer: IpAddr) -> (u64, mpsc::Receiver<Vec<u8>>, bool) {
-        let (tx, rx) = mpsc::channel();
-        let mut g = self
-            .inner
+    fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
+        self.inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.0 = g.0.wrapping_add(1);
-        let sid = g.0;
-        let list = g.1.entry(id).or_default();
-        let clone = list.iter().any(|s| s.peer != peer);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn anonymous_slot(&self) -> Option<AnonSlot<'_>> {
+        let mut g = self.lock();
+        if g.anonymous >= MAX_ANONYMOUS {
+            return None;
+        }
+        g.anonymous = g.anonymous.saturating_add(1);
+        Some(AnonSlot(self))
+    }
+
+    /// Register a session. A host that reconnects from a new address (DHCP,
+    /// NAT, a dead old session) replaces its older sessions, which are told
+    /// to close. Only an enrollment that keeps moving between addresses —
+    /// [`CLONE_MOVES`] changes within [`CLONE_WINDOW`] — is judged cloned.
+    fn register(&self, id: [u8; 16], peer: IpAddr) -> (u64, mpsc::Receiver<Vec<u8>>, Verdict) {
+        let (tx, rx) = mpsc::channel();
+        let mut g = self.lock();
+        g.next_sid = g.next_sid.wrapping_add(1);
+        let sid = g.next_sid;
+        let list = g.sessions.entry(id).or_default();
+        let moved = list.iter().any(|s| s.peer != peer);
+        for s in list.iter().filter(|s| s.peer != peer) {
+            // An empty frame tells the session to close.
+            let _ = s.tx.send(Vec::new());
+        }
+        list.retain(|s| s.peer == peer);
         list.push(Session { sid, peer, tx });
-        (sid, rx, clone)
+        let mut verdict = Verdict::Serve;
+        if moved {
+            let now = std::time::Instant::now();
+            let m = g.moves.entry(id).or_default();
+            m.retain(|(t, _)| now.duration_since(*t) < CLONE_WINDOW);
+            m.push((now, peer));
+            if m.len() >= CLONE_MOVES {
+                verdict = Verdict::Clone;
+            }
+        }
+        (sid, rx, verdict)
     }
 
     fn unregister(&self, id: &[u8; 16], sid: u64) {
-        let mut g = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(list) = g.1.get_mut(id) {
+        let mut g = self.lock();
+        if let Some(list) = g.sessions.get_mut(id) {
             list.retain(|s| s.sid != sid);
             if list.is_empty() {
-                g.1.remove(id);
+                g.sessions.remove(id);
             }
         }
+        // Forget old move history so the map can't grow without bound.
+        let now = std::time::Instant::now();
+        g.moves
+            .retain(|_, m| m.iter().any(|(t, _)| now.duration_since(*t) < CLONE_WINDOW));
     }
 
     /// Queue pushes for their sessions.
@@ -314,19 +381,16 @@ impl Hub {
         if pushes.is_empty() {
             return;
         }
-        let g = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = self.lock();
         for p in pushes {
             match p.target {
                 Target::AllAgents => {
-                    for s in g.1.values().flatten() {
+                    for s in g.sessions.values().flatten() {
                         let _ = s.tx.send(p.frame.clone());
                     }
                 }
                 Target::Agent(id) => {
-                    for s in g.1.get(&id).into_iter().flatten() {
+                    for s in g.sessions.get(&id).into_iter().flatten() {
                         let _ = s.tx.send(p.frame.clone());
                     }
                 }
@@ -337,11 +401,7 @@ impl Hub {
     /// Number of live agent sessions (tests, status).
     #[must_use]
     pub fn sessions(&self) -> usize {
-        let g = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.1.values().map(Vec::len).sum()
+        self.lock().sessions.values().map(Vec::len).sum()
     }
 }
 
@@ -413,8 +473,8 @@ pub fn serve<H: Handler + ?Sized>(
         h.request(&who, frame, now())
     };
     if let Principal::Agent(id) = who {
-        let (sid, rx, clone) = hub.register(id, peer);
-        let res = if clone {
+        let (sid, rx, verdict) = hub.register(id, peer);
+        let res = if verdict == Verdict::Clone {
             let pushes = {
                 let mut h = handler
                     .lock()
@@ -424,7 +484,9 @@ pub fn serve<H: Handler + ?Sized>(
             hub.deliver(&pushes.unwrap_or_default());
             // Let the REVOKED push reach this session too, then close.
             while let Ok(f) = rx.try_recv() {
-                let _ = tls.write_all(&f);
+                if !f.is_empty() {
+                    let _ = tls.write_all(&f);
+                }
             }
             let _ = tls.flush();
             Ok(())
@@ -434,7 +496,30 @@ pub fn serve<H: Handler + ?Sized>(
         hub.unregister(&id, sid);
         res?;
     } else {
-        while let Some(buf) = read_frame(&mut tls)? {
+        // Without a certificate: a small pool, a total deadline and a few
+        // requests (enroll or renew), so these can't hold every slot.
+        let anon = matches!(who, Principal::Anonymous);
+        let _slot = if anon {
+            Some(
+                hub.anonymous_slot()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionRefused))?,
+            )
+        } else {
+            None
+        };
+        let mut served = 0usize;
+        loop {
+            if anon {
+                let left = ANON_DEADLINE
+                    .checked_sub(start.elapsed())
+                    .filter(|d| !d.is_zero() && served < ANON_REQUESTS)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+                tls.sock.set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
+            }
+            let Some(buf) = read_frame(&mut tls)? else {
+                break;
+            };
+            served = served.saturating_add(1);
             let reply = call(&buf)?;
             tls.write_all(&reply.frame)?;
             tls.flush()?;
@@ -460,6 +545,11 @@ fn agent_loop(
     while start.elapsed() < AGENT_SESSION_MAX {
         let mut wrote = false;
         while let Ok(f) = rx.try_recv() {
+            if f.is_empty() {
+                // Replaced by a newer session of the same host.
+                tls.flush()?;
+                return Ok(());
+            }
             tls.write_all(&f)?;
             wrote = true;
         }
@@ -915,21 +1005,43 @@ mod tests {
     }
 
     #[test]
-    fn hub_flags_clones_by_address() {
+    fn hub_replaces_moved_sessions_and_flags_flapping() {
         let hub = Hub::default();
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
-        let (s1, rx1, c1) = hub.register([1; 16], a);
-        let (_s2, _rx2, c2) = hub.register([1; 16], a);
-        let (_s3, _rx3, c3) = hub.register([1; 16], b);
-        assert!(!c1 && !c2, "same address is a reconnect, not a clone");
-        assert!(c3, "second address is a clone");
+        let (_s1, rx1, v1) = hub.register([1; 16], a);
+        let (_s2, rx2, v2) = hub.register([1; 16], a);
+        assert_eq!(
+            (v1, v2),
+            (Verdict::Serve, Verdict::Serve),
+            "same address: reconnect"
+        );
+        assert_eq!(hub.sessions(), 2);
+        // The host moved: older sessions are told to close, not revoked.
+        let (s3, rx3, v3) = hub.register([1; 16], b);
+        assert_eq!(v3, Verdict::Serve);
+        assert_eq!(rx1.try_recv().unwrap(), Vec::<u8>::new());
+        assert_eq!(rx2.try_recv().unwrap(), Vec::<u8>::new());
+        assert_eq!(hub.sessions(), 1);
         hub.deliver(&[Push {
             target: Target::Agent([1; 16]),
             frame: vec![1],
         }]);
-        assert_eq!(rx1.try_recv().unwrap(), vec![1]);
-        hub.unregister(&[1; 16], s1);
-        assert_eq!(hub.sessions(), 2);
+        assert_eq!(rx3.try_recv().unwrap(), vec![1]);
+        hub.unregister(&[1; 16], s3);
+        // Two hosts fighting over one identity keep moving it: flagged.
+        let mut last = Verdict::Serve;
+        for i in 0..CLONE_MOVES {
+            let (_, _, v) = hub.register([1; 16], if i % 2 == 0 { a } else { b });
+            last = v;
+        }
+        assert_eq!(last, Verdict::Clone);
+        // Anonymous slots are capped and released.
+        let slots: Vec<_> = (0..MAX_ANONYMOUS)
+            .map(|_| hub.anonymous_slot().unwrap())
+            .collect();
+        assert!(hub.anonymous_slot().is_none());
+        drop(slots);
+        assert!(hub.anonymous_slot().is_some());
     }
 }

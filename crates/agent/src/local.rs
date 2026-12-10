@@ -73,22 +73,20 @@ fn reply(s: &mut UnixStream, m: &LocalMsg) -> std::io::Result<()> {
     s.write_all(&f)
 }
 
-/// Serve one local connection. The caller is identified once, from the
-/// kernel, when the connection starts.
+/// Serve one local connection. The caller is identified from the kernel on
+/// every request.
 ///
 /// # Errors
 /// I/O errors end the connection.
 pub fn handle(mut s: UnixStream, agent: &Arc<Agent>) -> std::io::Result<()> {
     s.set_read_timeout(Some(IDLE))?;
     s.set_write_timeout(Some(IDLE))?;
-    let who = caller::identify(&s);
     while let Some(frame) = vaultd::tls::read_frame(&mut s)? {
         let msg = match LocalMsg::decode_frame(&frame) {
             Ok(LocalMsg::Fetch(m)) => {
-                let res = who
-                    .as_ref()
-                    .map_err(Clone::clone)
-                    .and_then(|c| agent.fetch(&m.name, c));
+                // Identified per request, so a process that execs another
+                // program after connecting is judged as that program.
+                let res = caller::identify(&s).and_then(|c| agent.fetch(&m.name, &c));
                 match res {
                     Ok((version, value)) => LocalMsg::Ok(LocalOk {
                         request_id: m.request_id,

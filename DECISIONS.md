@@ -244,3 +244,17 @@ behind its seam until the owner decides otherwise.
   anonymous HELLOs can't flush honest agents' challenges. A policy push
   sends `INVALIDATE` for every name whose grant changed (up to 4800 names;
   beyond that agents drop them when refresh is refused).
+- **N15. M2 review fixes: availability and the agent.**
+  1. Clone detection no longer revokes a host whose address changes (DHCP,
+     NAT, a dead session): the newer session replaces older ones from other
+     addresses. Only an enrollment that changes address 4 times within 10
+     minutes, two machines fighting over one identity, is revoked.
+  2. Connections without a client certificate get at most 32 slots (of
+     256), 30 seconds and 4 requests, so they can't lock out admins and
+     agents.
+  3. The agent drops its cache when it reconnects after its link died
+     (pushes may have been missed), identifies the caller on every request
+     (an exec after connecting is seen; cost ≈ 24 µs per hit), expires
+     unanswered requests, and caps its cache at 4096 entries.
+  4. libvaultclient's handle is reference-counted: a `vault_with_bytes` in
+     progress keeps the object alive while a concurrent free waits.

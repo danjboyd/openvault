@@ -109,7 +109,8 @@ pub fn renew(server: &Server, ident: &Identity) -> Result<Vec<u8>, AgentError> {
     }
 }
 
-type Pending = HashMap<[u8; 16], mpsc::Sender<VaultMsg>>;
+/// Waiting callers by request ID, with when they started waiting.
+type Pending = HashMap<[u8; 16], (std::time::Instant, mpsc::Sender<VaultMsg>)>;
 /// A queued request: frame, request ID, where to send the reply.
 type Outgoing = (Zeroizing<Vec<u8>>, [u8; 16], mpsc::Sender<VaultMsg>);
 
@@ -252,13 +253,16 @@ fn worker(
             match rx.try_recv() {
                 Ok((frame, rid, reply)) => {
                     s.write_all(&frame)?;
-                    pending.insert(rid, reply);
+                    pending.insert(rid, (std::time::Instant::now(), reply));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
         s.flush()?;
+        // Callers give up after CALL_TIMEOUT; forget them so the map stays
+        // bounded even if the vault never answers some request.
+        pending.retain(|_, (t, _)| t.elapsed() < CALL_TIMEOUT);
         match s.read(tmp.as_mut_slice()) {
             Ok(0) => return Ok(()),
             Ok(n) => buf.extend_from_slice(tmp.get(..n).unwrap_or_default()),
@@ -289,7 +293,7 @@ fn worker(
                         .purge();
                 }
                 other => {
-                    if let Some(tx) = pending.remove(other.request_id()) {
+                    if let Some((_, tx)) = pending.remove(other.request_id()) {
                         let _ = tx.send(other);
                     }
                 }

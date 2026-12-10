@@ -211,6 +211,16 @@ impl Agent {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(new);
         if let Some(o) = old {
+            if !o.is_alive() {
+                // Pushes sent while the link was down were missed: drop the
+                // cache rather than serve copies the vault may have
+                // invalidated. (A planned renewal keeps the old link up until
+                // the new one is connected, so nothing is missed then.)
+                self.cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .purge();
+            }
             o.close();
         }
         Ok(())

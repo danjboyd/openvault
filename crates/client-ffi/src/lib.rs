@@ -4,13 +4,14 @@
 //! - No function returns a pointer to the secret's bytes; they are lent to a
 //!   callback by [`vault_with_bytes`].
 //! - Every entry point catches panics, so none crosses the boundary.
-//! - The secret object holds a lock: [`vault_secret_free`] waits until a
-//!   [`vault_with_bytes`] on another thread has returned.
+//! - The secret object is reference-counted and holds a lock: a
+//!   [`vault_with_bytes`] in progress keeps it alive, and
+//!   [`vault_secret_free`] waits for it before wiping.
 #![allow(unsafe_code, reason = "C ABI entry points")]
 
 use core::ffi::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use vault_client::{Error, Secret};
 
 /// The opaque secret handed to C.
@@ -78,11 +79,11 @@ pub unsafe extern "C" fn vault_fetch(
             .to_str()
             .map_err(|_| (-1, "name is not UTF-8".to_owned()))?;
         let secret = vault_client::fetch(name).map_err(|e| (code_of(&e), e.to_string()))?;
-        let boxed = Box::new(VaultSecret {
+        let handle = Arc::new(VaultSecret {
             inner: Mutex::new(Some(secret)),
         });
         // SAFETY: as above.
-        unsafe { out.write(Box::into_raw(boxed)) };
+        unsafe { out.write(Arc::into_raw(handle).cast_mut()) };
         Ok(())
     }));
     match res {
@@ -116,8 +117,14 @@ pub unsafe extern "C" fn vault_with_bytes(
         if s.is_null() {
             return -1;
         }
-        // SAFETY: `s` came from vault_fetch and hasn't been freed.
-        let s = unsafe { &*s };
+        // SAFETY: `s` came from vault_fetch (Arc::into_raw) and the caller's
+        // reference hasn't been released. Taking our own reference first
+        // keeps the object alive for this whole call, even if another
+        // thread frees the caller's reference meanwhile.
+        let s = unsafe {
+            Arc::increment_strong_count(s.cast_const());
+            Arc::from_raw(s.cast_const())
+        };
         let guard = s
             .inner
             .lock()
@@ -145,18 +152,16 @@ pub unsafe extern "C" fn vault_secret_free(s: *mut VaultSecret) {
         if s.is_null() {
             return;
         }
-        {
-            // SAFETY: `s` is live until the Box is rebuilt below.
-            let r = unsafe { &*s };
-            // Waits for a vault_with_bytes in progress, then wipes.
-            let mut g = r
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.take();
-        }
-        // SAFETY: `s` came from Box::into_raw in vault_fetch.
-        drop(unsafe { Box::from_raw(s) });
+        // SAFETY: `s` came from Arc::into_raw in vault_fetch; this releases
+        // the caller's one reference.
+        let handle = unsafe { Arc::from_raw(s.cast_const()) };
+        // Waits for a vault_with_bytes in progress, then wipes at once
+        // (that call's own reference keeps the memory valid until it ends).
+        handle
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }));
 }
 

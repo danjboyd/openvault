@@ -44,7 +44,8 @@ int  vault_fetch(const char *name, vault_secret **out, char *err, size_t errlen)
 int  vault_with_bytes(vault_secret *s,
                       void (*fn)(const uint8_t *p, size_t len, void *ctx), void *ctx);
 
-/* Wipe, unlock and free S. Waits for a vault_with_bytes() in progress. NULL is ignored. */
+/* Wipe, unlock and free S. Waits for a vault_with_bytes() in progress on
+ * another thread. S must not be used after this returns. NULL is ignored. */
 void vault_secret_free(vault_secret *s);    /* wipes, unlocks, frees */
 
 #ifdef __cplusplus

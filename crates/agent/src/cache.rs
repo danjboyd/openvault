@@ -51,6 +51,10 @@ pub enum Lookup {
     Miss,
 }
 
+/// Most entries kept. Entries are per caller, so this bounds memory if
+/// many distinct executables ask for secrets granted by account only.
+pub const MAX_ENTRIES: usize = 4096;
+
 /// Cache failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheError {
@@ -153,6 +157,12 @@ impl Cache {
     ) -> Result<(), CacheError> {
         if generation != self.generation {
             return Ok(());
+        }
+        if self.entries.len() >= MAX_ENTRIES
+            && let Some(k) = self.entries.keys().next().cloned()
+        {
+            // Full: drop one entry (it costs one vault round trip later).
+            self.entries.remove(&k);
         }
         let nonce: [u8; NONCE_LEN] = crypto::rng::array();
         let sealed = aead::seal(
@@ -276,5 +286,19 @@ mod tests {
         c.corrupt();
         assert!(matches!(c.get("k", &a, 1), Lookup::Miss));
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn size_is_bounded() {
+        let mut c = Cache::new().unwrap();
+        for i in 0..=MAX_ENTRIES {
+            let who = Caller {
+                account: "a".into(),
+                app: "x".into(),
+                exe: format!("/tmp/copy{i}"),
+            };
+            c.put(c.generation(), "k", &who, 1, b"v", 100, 200).unwrap();
+        }
+        assert_eq!(c.len(), MAX_ENTRIES);
     }
 }
