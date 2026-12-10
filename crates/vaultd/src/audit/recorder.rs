@@ -20,6 +20,57 @@ use std::io::{Read, Write};
 /// The `who` of entries the vault writes itself (roots).
 pub const VAULTD: &str = "vaultd";
 
+/// Bytes of entries in one `audit tail` reply (the wire frame is 128 KiB).
+const TAIL_BUDGET: usize = 112 * 1024;
+
+/// An audit request the keeper loop answers from the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditRequest {
+    /// The newest `n` entries.
+    Tail(u32),
+    /// Check the whole log.
+    Verify,
+}
+
+impl AuditRequest {
+    /// Whether `req` is one.
+    #[must_use]
+    pub const fn of(req: &VaultMsg) -> Option<Self> {
+        match req {
+            VaultMsg::AdminAuditTail(t) => Some(Self::Tail(t.count)),
+            VaultMsg::AdminAuditVerify(_) => Some(Self::Verify),
+            _ => None,
+        }
+    }
+}
+
+/// `audit verify`'s one-line answer. `store_root` is the store's current
+/// root counter: a newer root than the log's last means a committed write
+/// went unlogged (the keeper stopped between commit and log).
+#[must_use]
+pub fn verify_text(
+    result: &Result<super::Report, super::AuditError>,
+    store_root: Option<u64>,
+) -> String {
+    match result {
+        Err(e) => format!("FAIL: {e}"),
+        Ok(r) => {
+            let roots = match (r.last_root, store_root) {
+                (Some(l), Some(s)) if s > l => {
+                    return format!(
+                        "FAIL: the store's root {s} is newer than the last logged root {l}"
+                    );
+                }
+                (l, _) => l.map_or_else(|| "none".to_owned(), |l| l.to_string()),
+            };
+            format!(
+                "ok: {} entries, {} signed, {} not yet covered by a signature, {} roots, last root {roots}",
+                r.entries, r.signed, r.unanchored, r.roots
+            )
+        }
+    }
+}
+
 /// The keeper's handle on the logger.
 #[derive(Debug)]
 pub struct Recorder<T> {
@@ -58,6 +109,71 @@ impl<T: Read + Write> Recorder<T> {
         // Cannot fail: the logger just accepted the same bytes.
         next.append(&stored.entry).map_err(|_| LogError::Refused)?;
         self.head = next;
+        Ok(())
+    }
+
+    /// Up to `max` stored entries from `from` (see [`LoggerClient::read`]).
+    ///
+    /// # Errors
+    /// [`LogError`].
+    pub fn read(&mut self, from: u64, max: u32) -> Result<Vec<Stored>, LogError> {
+        self.log.read(from, max)
+    }
+
+    /// Answer `audit tail` and `audit verify`: fill the (authorized,
+    /// empty) entries reply that dispatch produced for `req`.
+    ///
+    /// # Errors
+    /// [`LogError`] reading the log.
+    pub fn answer<S: Storage>(
+        &mut self,
+        state: &mut State<S>,
+        req: AuditRequest,
+        reply: &mut VaultMsg,
+    ) -> Result<(), LogError> {
+        let VaultMsg::AdminAuditEntries(out) = reply else {
+            return Ok(());
+        };
+        let Some(v) = state.vault_mut() else {
+            return Ok(());
+        };
+        match req {
+            AuditRequest::Tail(n) => {
+                // The newest entries that fit one reply frame.
+                let n = u64::from(n.clamp(1, super::chan::MAX_READ));
+                let from = self.head.next_seq.saturating_sub(n);
+                let entries = self.log.read(from, u32::try_from(n).unwrap_or(1))?;
+                let mut size = 0usize;
+                let mut kept = Vec::new();
+                for s in entries.iter().rev() {
+                    let b = s.encode().map_err(|_| LogError::Io)?;
+                    size = size.saturating_add(b.len().saturating_add(8));
+                    if size > TAIL_BUDGET {
+                        break;
+                    }
+                    kept.push(b);
+                }
+                kept.reverse();
+                out.entries = kept;
+            }
+            AuditRequest::Verify => {
+                let (apk, rpk) = (v.audit_public().clone(), v.root_public().clone());
+                let store_root = v.root().ok().flatten().map(|r| r.body.counter);
+                let mut ver = super::Verifier::new(&apk, &rpk);
+                let mut from = 0u64;
+                let result = loop {
+                    let page = self.log.read(from, super::chan::MAX_READ)?;
+                    if page.is_empty() {
+                        break Ok(ver.report());
+                    }
+                    if let Err(e) = page.iter().try_for_each(|s| ver.push(s)) {
+                        break Err(e);
+                    }
+                    from = from.saturating_add(u64::try_from(page.len()).unwrap_or(u64::MAX));
+                };
+                out.entries = vec![verify_text(&result, store_root).into_bytes()];
+            }
+        }
         Ok(())
     }
 

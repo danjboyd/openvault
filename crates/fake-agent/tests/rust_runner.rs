@@ -23,6 +23,22 @@ impl Drop for Agent {
     }
 }
 
+/// Connect to the test agent. On Windows the pipe is owned by the account
+/// running the tests, not the agent's service account.
+fn connect(sock: &Path) -> Result<Client, Error> {
+    #[cfg(windows)]
+    {
+        let me = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        Client::connect_owned_by(sock, &me)
+    }
+    #[cfg(not(windows))]
+    Client::connect(sock)
+}
+
 fn cases_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/shared/cases.txt")
 }
@@ -30,13 +46,17 @@ fn cases_path() -> PathBuf {
 fn start() -> Agent {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    #[cfg(unix)]
     let sock = std::env::temp_dir().join(format!("ov-fake-{}-{n}.sock", std::process::id()));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vault-fake-agent"))
-        .arg(&sock)
-        .arg(cases_path())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    #[cfg(windows)]
+    let sock = PathBuf::from(format!(r"\\.\pipe\ov-fake-{}-{n}", std::process::id()));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vault-fake-agent"));
+    cmd.arg(&sock).arg(cases_path()).stdout(Stdio::piped());
+    // Windows: clients are the machine's users (a local group that
+    // always exists), not the service's vault-clients group.
+    #[cfg(windows)]
+    cmd.env("OPENVAULT_CLIENTS_GROUP", r"BUILTIN\Users");
+    let mut child = cmd.spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut line)
@@ -54,7 +74,7 @@ fn shared_cases() {
     for c in &cases {
         // A fresh connection per case: after an error the client must
         // reconnect (its documented contract).
-        let got = Client::connect(&agent.sock).and_then(|cl| cl.fetch(&c.name));
+        let got = connect(&agent.sock).and_then(|cl| cl.fetch(&c.name));
         let ok = match (&c.expect, &got) {
             (Expect::Ok(want), Ok(s)) => {
                 let dbg = format!("{s:?}");
@@ -86,7 +106,7 @@ fn shared_cases() {
 #[test]
 fn one_client_many_threads() {
     let agent = start();
-    let cl = Client::connect(&agent.sock).unwrap();
+    let cl = connect(&agent.sock).unwrap();
     std::thread::scope(|sc| {
         for _ in 0..4 {
             sc.spawn(|| {

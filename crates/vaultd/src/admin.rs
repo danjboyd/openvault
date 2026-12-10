@@ -15,10 +15,10 @@ use crate::storage::Storage;
 use crate::store::Store;
 use crate::store::StoreError;
 use proto::vault::{
-    AdminAdmins, AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminOpList,
-    AdminPendingOp, AdminSecretValue, AdminStatusInfo, AttestChallenge, AttestCredential,
-    CertIssue, Error as ErrMsg, ErrorCode, Invalidate, InvalidateEntry, ListEntry, NodeRole,
-    Revoked, UnsealKind, VaultMsg,
+    AdminAdmins, AdminAuditEntries, AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk,
+    AdminOpList, AdminPendingOp, AdminSecretValue, AdminStatusInfo, AttestChallenge,
+    AttestCredential, CertIssue, Error as ErrMsg, ErrorCode, Invalidate, InvalidateEntry,
+    ListEntry, NodeRole, Revoked, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 
@@ -256,10 +256,23 @@ impl<S: Storage> State<S> {
                 }
                 r
             }
+            VaultMsg::AdminAuditTail(_) | VaultMsg::AdminAuditVerify(_) => self.audit_reply(rid),
             // Recognised admin operations from later milestones.
             _ => err(rid, ErrorCode::UNAVAILABLE),
         };
         (reply, pushes)
+    }
+
+    /// `audit tail` and `audit verify`: authorized here like any admin
+    /// request; the keeper loop fills the entries from the logger
+    /// (`ipc::serve_keeper`, `audit::recorder`).
+    fn audit_reply(&mut self, rid: [u8; 16]) -> VaultMsg {
+        self.with_vault(rid, |_, _| {
+            Ok(VaultMsg::AdminAuditEntries(AdminAuditEntries {
+                request_id: rid,
+                entries: Vec::new(),
+            }))
+        })
     }
 
     /// Operations that need a second admin ([`crate::ops`]).

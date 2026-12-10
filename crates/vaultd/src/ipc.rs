@@ -499,7 +499,11 @@ pub fn serve_keeper<S: Storage, T: Read + Write, L: Read + Write>(
                 let (described, reply, pushes) = if let Ok(req) = VaultMsg::decode_frame(frame) {
                     // Described before dispatch consumes it.
                     let d = crate::audit::describe::describe(&req);
-                    let (reply, pushes) = state.dispatch(&who, req, t);
+                    let asked = crate::audit::recorder::AuditRequest::of(&req);
+                    let (mut reply, pushes) = state.dispatch(&who, req, t);
+                    if let Some(a) = asked {
+                        logged(audit.answer(state, a, &mut reply))?;
+                    }
                     (Some(d), reply, pushes)
                 } else {
                     let reply = VaultMsg::Error(proto::vault::Error {

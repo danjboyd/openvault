@@ -245,13 +245,24 @@ impl Client {
     /// [`Error::Agent`].
     #[cfg(windows)]
     pub fn connect(path: &Path) -> Result<Self, Error> {
+        let account = std::env::var(AGENT_ACCOUNT_ENV)
+            .unwrap_or_else(|_| platform_win::pipe::DEFAULT_AGENT_ACCOUNT.to_owned());
+        Self::connect_owned_by(path, &account)
+    }
+
+    /// As [`connect`](Self::connect), with the pipe's expected owner given
+    /// directly (an agent running under another account, such as a
+    /// developer's own, or the test agent).
+    ///
+    /// # Errors
+    /// [`Error::Agent`].
+    #[cfg(windows)]
+    pub fn connect_owned_by(path: &Path, account: &str) -> Result<Self, Error> {
         let _ = TIMEOUT;
         let name = path
             .to_str()
             .ok_or_else(|| Error::Agent("pipe name is not UTF-8".into()))?;
-        let account = std::env::var(AGENT_ACCOUNT_ENV)
-            .unwrap_or_else(|_| platform_win::pipe::DEFAULT_AGENT_ACCOUNT.to_owned());
-        let stream = platform_win::pipe::connect(name, &account)
+        let stream = platform_win::pipe::connect(name, account)
             .map_err(|e| Error::Agent(format!("{name}: {e}")))?;
         Ok(Self {
             stream: Mutex::new(stream),

@@ -398,6 +398,12 @@ impl<S: Storage> Vault<S> {
         Ok(self.keeper.sign_audit(entry_hash)?)
     }
 
+    /// The audit-signing public key.
+    #[must_use]
+    pub fn audit_public(&self) -> &DualPublicKey {
+        self.keeper.audit_public()
+    }
+
     /// The roots signed since the last call, oldest first, for the audit
     /// log (every root is also an audit entry).
     pub fn take_new_roots(&mut self) -> Vec<SignedRoot> {

@@ -363,25 +363,44 @@ pub struct Report {
     pub last_root: Option<u64>,
 }
 
-/// Verify a whole log from its first entry: the hash chain, every
-/// signature (audit key), and every root (root key; counters strictly one
-/// apart, after the first).
-///
-/// # Errors
-/// The first problem found.
-pub fn verify<'a>(
-    log: impl IntoIterator<Item = &'a Stored>,
-    audit_pk: &DualPublicKey,
-    root_pk: &DualPublicKey,
-) -> Result<Report, AuditError> {
-    let mut head = Head::EMPTY;
-    let mut rep = Report::default();
-    for s in log {
-        let e = head.append(&s.entry)?;
+/// Checks a log entry by entry, from its first (see [`verify`]).
+#[derive(Debug, Clone)]
+pub struct Verifier<'k> {
+    audit_pk: &'k DualPublicKey,
+    root_pk: &'k DualPublicKey,
+    head: Head,
+    rep: Report,
+}
+
+impl<'k> Verifier<'k> {
+    /// Start at the first entry.
+    #[must_use]
+    pub const fn new(audit_pk: &'k DualPublicKey, root_pk: &'k DualPublicKey) -> Self {
+        Self {
+            audit_pk,
+            root_pk,
+            head: Head::EMPTY,
+            rep: Report {
+                entries: 0,
+                signed: 0,
+                unanchored: 0,
+                roots: 0,
+                last_root: None,
+            },
+        }
+    }
+
+    /// Check the next entry.
+    ///
+    /// # Errors
+    /// The problem found; the log is unsound from that entry on.
+    pub fn push(&mut self, s: &Stored) -> Result<(), AuditError> {
+        let e = self.head.append(&s.entry)?;
+        let rep = &mut self.rep;
         rep.entries = rep.entries.saturating_add(1);
         match &s.sig {
             Some(sig) => {
-                sign::verify(audit_pk, LABEL, &entry_hash(&s.entry), sig)
+                sign::verify(self.audit_pk, LABEL, &entry_hash(&s.entry), sig)
                     .map_err(|_| AuditError::Signature(e.seq))?;
                 rep.signed = rep.signed.saturating_add(1);
                 rep.unanchored = 0;
@@ -390,7 +409,8 @@ pub fn verify<'a>(
         }
         if e.op == OP_ROOT {
             let r = SignedRoot::decode(&e.detail).map_err(|_| AuditError::Root(e.seq))?;
-            r.verify(root_pk).map_err(|_| AuditError::Root(e.seq))?;
+            r.verify(self.root_pk)
+                .map_err(|_| AuditError::Root(e.seq))?;
             if e.version != Some(r.body.counter) {
                 return Err(AuditError::Root(e.seq));
             }
@@ -402,8 +422,32 @@ pub fn verify<'a>(
             rep.last_root = Some(r.body.counter);
             rep.roots = rep.roots.saturating_add(1);
         }
+        Ok(())
     }
-    Ok(rep)
+
+    /// What has been checked so far.
+    #[must_use]
+    pub const fn report(&self) -> Report {
+        self.rep
+    }
+}
+
+/// Verify a whole log from its first entry: the hash chain, every
+/// signature (audit key), and every root (root key; counters strictly one
+/// apart, after the first).
+///
+/// # Errors
+/// The first problem found.
+pub fn verify<'a>(
+    log: impl IntoIterator<Item = &'a Stored>,
+    audit_pk: &DualPublicKey,
+    root_pk: &DualPublicKey,
+) -> Result<Report, AuditError> {
+    let mut v = Verifier::new(audit_pk, root_pk);
+    for s in log {
+        v.push(s)?;
+    }
+    Ok(v.report())
 }
 
 /// A root entry's detail and version, from a signed root.
