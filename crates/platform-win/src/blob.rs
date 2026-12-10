@@ -156,8 +156,10 @@ pub fn ek_rsa_template(exponent: &[u8], modulus: &[u8]) -> Result<Vec<u8>> {
 
 // --------------------------------------------------------- PCP toolkit (unverified)
 
-/// `BCRYPT_PCP_KEY_MAGIC` ('PCPM'), PCP toolkit.
-pub const PCP_KEY_MAGIC: u32 = 0x5043_504d;
+/// `BCRYPT_PCP_KEY_MAGIC`: the toolkit's character constant 'MPCP', so
+/// the bytes `PCPM` little-endian (checked against the PCP on the Windows
+/// host; the first draft had it byte-swapped).
+pub const PCP_KEY_MAGIC: u32 = 0x4d50_4350;
 /// `PCPTYPE_TPM20` / `TPM_VERSION_20`, PCP toolkit.
 pub const PCP_TPM20: u32 = 2;
 /// `PCP_PLATFORM_ATTESTATION_MAGIC` ('SDAP'), PCP toolkit.
@@ -437,5 +439,30 @@ mod tests {
             activation_blob(&vec![0; 65_536], &[1]),
             Err(Error::InvalidInput)
         );
+    }
+
+    /// The first 64 bytes of a P-256 key's opaque export, from the PCP on
+    /// the Windows host (public header; the private part follows later).
+    #[test]
+    fn real_pcp_key_header_parses() {
+        let h = |s: &str| {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>()
+        };
+        let header = h(concat!(
+            "5043504d380000000200000002000000780000008000000000000000",
+            "00000000b00000000000000000000000000000000000000000000000",
+        ));
+        assert_eq!(le32(&header, 0).unwrap(), PCP_KEY_MAGIC);
+        assert_eq!(le32(&header, 8).unwrap(), PCP_TPM20);
+        // Header, then a public area of 0x78 bytes and a private of 0x80.
+        let mut b = header;
+        let mut public = vec![0x00, 0x76];
+        public.extend(std::iter::repeat_n(0xab, 0x76));
+        b.extend(&public);
+        b.extend(std::iter::repeat_n(0xcd, 0x80));
+        assert_eq!(pcp_key_public(&b).unwrap(), vec![0xab; 0x76]);
     }
 }

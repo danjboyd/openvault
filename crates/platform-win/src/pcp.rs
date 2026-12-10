@@ -67,7 +67,9 @@ impl Handle {
     fn delete(mut self) {
         let h = core::mem::replace(&mut self.0, 0);
         // SAFETY: `h` is a live key handle, consumed here.
-        unsafe { NCryptDeleteKey(h, NCRYPT_SILENT_FLAG) };
+        // No flags: the PCP refuses NCRYPT_SILENT_FLAG here (NTE_BAD_FLAGS,
+        // seen on the Windows host), which would leave the key behind.
+        unsafe { NCryptDeleteKey(h, 0) };
     }
 }
 

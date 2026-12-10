@@ -9,6 +9,7 @@
     clippy::print_stdout,
     clippy::undocumented_unsafe_blocks,
     clippy::format_collect,
+    clippy::too_many_lines,
     clippy::indexing_slicing,
     clippy::cast_possible_truncation,
     reason = "diagnostic"
@@ -20,7 +21,7 @@ fn main() {
         BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_OPAQUE_KEY_BLOB, MS_PLATFORM_CRYPTO_PROVIDER,
         NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PCP_EKPUB_PROPERTY, NCRYPT_SILENT_FLAG,
         NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey, NCryptFinalizeKey,
-        NCryptGetProperty, NCryptOpenStorageProvider,
+        NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
     };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut prov = 0usize;
@@ -55,6 +56,22 @@ fn main() {
         hex(&ek)
     );
     let name: Vec<u16> = "OpenVault-diag-dump\0".encode_utf16().collect();
+    // A key left by an earlier run: delete it first.
+    let mut old = 0usize;
+    if unsafe {
+        NCryptOpenKey(
+            prov,
+            &raw mut old,
+            name.as_ptr(),
+            0,
+            NCRYPT_MACHINE_KEY_FLAG,
+        )
+    } == 0
+    {
+        println!("deleted an old key: {:#x}", unsafe {
+            NCryptDeleteKey(old, 0)
+        });
+    }
     let mut key = 0usize;
     let hr = unsafe {
         NCryptCreatePersistedKey(
@@ -103,7 +120,7 @@ fn main() {
         "opaque first 128 bytes: {}",
         hex(&blob[..blob.len().min(128)])
     );
-    let hr = unsafe { NCryptDeleteKey(key, NCRYPT_SILENT_FLAG) };
+    let hr = unsafe { NCryptDeleteKey(key, 0) };
     println!("delete: {hr:#x}");
 }
 
