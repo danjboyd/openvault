@@ -25,7 +25,10 @@ Inside the braces:
 .It Ic allow Oo Ic host Ar host | Ic group Ar group Oc Oo Ic account Do Ar user Dc Oc Oo Ic app Do Ar path Dc Oc Op Ic tier Cm T1 | T2 | T3
 Grant reading to matching callers.
 .Ic account
-is the calling user;
+is the calling user: a name on Unix, and
+.Ar DOMAIN Ns \e Ns Ar name
+on Windows, written as Windows prints it
+.Pq strings have no escapes, so a backslash is an ordinary character ;
 .Ic app
 is the calling executable's path, as
 .Xr vault-agent 8

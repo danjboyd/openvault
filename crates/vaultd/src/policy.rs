@@ -180,9 +180,6 @@ fn lex(src: &str) -> Result<Vec<(usize, Tok)>, PolicyError> {
                     loop {
                         match chars.next() {
                             Some((_, '"')) => break,
-                            Some((_, '\\')) => {
-                                return err(line, "escapes are not supported in strings");
-                            }
                             Some((_, ch)) if ch.is_control() => {
                                 return err(line, "control character in string");
                             }
@@ -554,6 +551,15 @@ secret "api/stripe/key" {
 
     fn n(s: &str) -> SecretName {
         SecretName::new(s).unwrap()
+    }
+
+    #[test]
+    fn windows_accounts_keep_their_backslash() {
+        // No escapes in strings: a backslash is an ordinary character, so a
+        // Windows account is written as Windows prints it.
+        let p = parse("secret \"a\" { allow host h1 account \"HOST\\svc\" }").unwrap();
+        let rule = p.secrets.values().next().unwrap();
+        assert_eq!(rule.allows[0].account.as_deref(), Some("HOST\\svc"));
     }
 
     fn who<'a>(host: &'a str, tier: Tier, account: &'a str, app: Option<&'a str>) -> Requester<'a> {
