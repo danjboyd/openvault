@@ -21,6 +21,7 @@ pub mod codec;
 pub mod frame;
 pub mod local;
 pub mod name;
+pub mod tpm;
 pub mod vault;
 
 use core::fmt;

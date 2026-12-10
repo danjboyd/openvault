@@ -14,6 +14,7 @@
 //! | [`kcv`] | key check values | [`kdf`] |
 //! | [`shamir`] | GF(256) Shamir, with per-share checksum | `vsss-rs` |
 //! | [`rng`] | OS CSPRNG only | `getrandom` |
+//! | [`tpm`] | TPM2 `MakeCredential` (`KDFa`, `KDFe`, RSA-OAEP, AES-CFB, HMAC) | provider |
 //!
 //! "Provider" is aws-lc-rs (decision #2 seam, `provider-aws-lc` feature).
 
@@ -34,6 +35,7 @@ pub mod record;
 pub mod rng;
 pub mod shamir;
 pub mod sign;
+pub mod tpm;
 
 use core::fmt;
 

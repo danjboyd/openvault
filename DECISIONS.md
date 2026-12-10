@@ -275,3 +275,27 @@ behind its seam until the owner decides otherwise.
   to a per-request vaultctl key; the keeper signs receipts for revoke,
   policy push, approvals and admin-list changes, and vaultctl checks them.
   Plan: docs/m3-plan.md.
+- **N17. M3 step 0: verifying TPM evidence without tpm2-tss.** The vault's
+  attest process runs on OpenBSD under `pledge("stdio")`, so it can't use
+  the TPM software stack. Outcome of the spike (2026-12-09):
+  1. No new dependency. TPM structures are parsed by hand in `proto::tpm`
+     (TPM 2.0 Part 2 marshalling, strict like the rest of `proto`). Only
+     the shapes vault-agent creates are accepted: SHA-256 names,
+     ECDSA-P256-SHA256 signing keys, SHA-256 PCR quotes, and EKs from the
+     TCG low-range templates (RSA 2048, ECC P-256). High-range EKs (P-384
+     with SHA-384, RSA 3072) are refused for now.
+  2. `crypto::tpm::make_credential` is `TPM2_MakeCredential` as the TPM
+     2.0 Library spec defines it, built from aws-lc-rs primitives only:
+     RSA-OAEP-SHA256 with label `IDENTITY`, ECDH P-256 with `KDFe`, `KDFa`
+     (SP 800-108 HMAC-SHA256), AES-128-CFB with a zero IV, HMAC-SHA256. It
+     is a published construction, not a new one. `tools/tpm-check/run.sh`
+     checks that its output activates on swtpm for the named AK, and is
+     refused for another AK, with both EK templates.
+  3. rustls-webpki (already a dependency) parses and chains swtpm's EK
+     certificates, RSA and ECC, despite their critical directoryName SAN.
+     Real vendor EK certificates (Infineon, Nuvoton, STMicro) may differ:
+     to confirm on real hardware before T1 ships. If one is refused, the
+     fallback is to pin the EK public key at approval.
+  4. Fixtures in `crates/proto/tests/fixtures/tpm/` were recorded from
+     swtpm 0.7.1 with tpm2-tools 5.7. They hold public material only; the
+     test CA's private keys were not kept.

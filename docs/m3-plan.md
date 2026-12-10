@@ -32,7 +32,7 @@ Written 2026-12-09, before any M3 code.
 
 ## Pieces, in build order
 
-### 0. Spike: what the server can verify without tpm2-tss
+### 0. Spike: what the server can verify without tpm2-tss (done 2026-12-09, DECISIONS N17)
 
 The agent can use `tss-esapi` (tpm2-tss 4.1.3 is installed on the Linux
 build host). The vault can't: its attest process runs on OpenBSD under

@@ -1,0 +1,555 @@
+//! TPM 2.0 structures the vault parses (TPM 2.0 Library, Part 2).
+//!
+//! The vault never talks to a TPM. It receives these structures from an
+//! agent and checks them (spec § Identity, enrollment and trust tiers). The
+//! attest process is the only caller (docs/m3-plan.md, step 3).
+//!
+//! These decoders are as strict as the rest of `proto`, and stricter than
+//! the TPM specification: they accept only the shapes vault-agent creates.
+//!
+//! * Name algorithm SHA-256 everywhere.
+//! * Identity keys and AKs: ECC NIST P-256, ECDSA with SHA-256.
+//! * EKs: the TCG low-range templates only, RSA 2048 (exponent 0 meaning
+//!   65537) or ECC P-256, each with AES-128-CFB. The high-range templates
+//!   (P-384 with SHA-384, RSA 3072) are refused for now.
+//! * Attestations: `TPM_ST_ATTEST_QUOTE` over SHA-256 PCRs, or
+//!   `TPM_ST_ATTEST_CERTIFY`.
+//!
+//! TPM structures are not re-encoded: signatures cover the exact bytes the
+//! TPM produced, so callers keep the input and verify over it.
+
+use crate::{ProtoError, Reader};
+
+/// `TPM_GENERATED_VALUE`: the first field of every TPM-made attestation.
+pub const TPM_GENERATED: u32 = 0xff54_4347;
+
+/// `TPM_ALG_RSA`.
+pub const ALG_RSA: u16 = 0x0001;
+/// `TPM_ALG_AES`.
+pub const ALG_AES: u16 = 0x0006;
+/// `TPM_ALG_SHA256`.
+pub const ALG_SHA256: u16 = 0x000b;
+/// `TPM_ALG_NULL`.
+pub const ALG_NULL: u16 = 0x0010;
+/// `TPM_ALG_ECDSA`.
+pub const ALG_ECDSA: u16 = 0x0018;
+/// `TPM_ALG_ECC`.
+pub const ALG_ECC: u16 = 0x0023;
+/// `TPM_ALG_CFB`.
+pub const ALG_CFB: u16 = 0x0043;
+
+/// `TPM_ECC_NIST_P256`.
+pub const ECC_P256: u16 = 0x0003;
+
+/// `TPM_ST_ATTEST_CERTIFY`.
+pub const ST_ATTEST_CERTIFY: u16 = 0x8017;
+/// `TPM_ST_ATTEST_QUOTE`.
+pub const ST_ATTEST_QUOTE: u16 = 0x8018;
+
+/// Object attribute `fixedTPM`.
+pub const ATTR_FIXED_TPM: u32 = 1 << 1;
+/// Object attribute `fixedParent`.
+pub const ATTR_FIXED_PARENT: u32 = 1 << 4;
+/// Object attribute `sensitiveDataOrigin`.
+pub const ATTR_SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
+/// Object attribute `restricted`.
+pub const ATTR_RESTRICTED: u32 = 1 << 16;
+/// Object attribute `decrypt`.
+pub const ATTR_DECRYPT: u32 = 1 << 17;
+/// Object attribute `sign`.
+pub const ATTR_SIGN: u32 = 1 << 18;
+
+/// Largest TPM2B field accepted (an RSA-2048 modulus is 256 bytes; digests
+/// and names are smaller).
+const MAX_TPM2B: usize = 512;
+
+/// Number of PCRs in a SHA-256 bank selection (`sizeofSelect` 3 = 24 PCRs).
+pub const PCR_COUNT: usize = 24;
+
+/// Reads a `TPM2B_*`: a `u16` size, then that many bytes.
+fn tpm2b<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], ProtoError> {
+    let len = usize::from(r.u16()?);
+    if len > MAX_TPM2B {
+        return Err(ProtoError::TooLarge);
+    }
+    r.take(len)
+}
+
+/// Reads a `TPM2B_*` that must be exactly `N` bytes.
+fn tpm2b_exact<const N: usize>(r: &mut Reader<'_>) -> Result<[u8; N], ProtoError> {
+    let b = tpm2b(r)?;
+    <[u8; N]>::try_from(b).map_err(|_| ProtoError::BadValue)
+}
+
+fn expect_u16(r: &mut Reader<'_>, v: u16) -> Result<(), ProtoError> {
+    if r.u16()? == v {
+        Ok(())
+    } else {
+        Err(ProtoError::BadValue)
+    }
+}
+
+/// An EK's public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EkKey {
+    /// RSA 2048, exponent 65537; the modulus, big-endian.
+    Rsa2048 {
+        /// 256-byte modulus.
+        modulus: Vec<u8>,
+    },
+    /// ECC point on P-256.
+    EccP256 {
+        /// X coordinate, 32 bytes.
+        x: [u8; 32],
+        /// Y coordinate, 32 bytes.
+        y: [u8; 32],
+    },
+}
+
+/// The kinds of key a [`Public`] may hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublicKey {
+    /// An ECDSA P-256 signing key (identity key or AK).
+    SigningP256 {
+        /// X coordinate, 32 bytes.
+        x: [u8; 32],
+        /// Y coordinate, 32 bytes.
+        y: [u8; 32],
+    },
+    /// A restricted decryption key with an AES-128-CFB symmetric
+    /// definition (an EK).
+    Ek(EkKey),
+}
+
+/// A parsed `TPMT_PUBLIC`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Public {
+    /// `objectAttributes`.
+    pub attributes: u32,
+    /// `authPolicy` (empty, or a SHA-256 policy digest).
+    pub auth_policy: Vec<u8>,
+    /// The key.
+    pub key: PublicKey,
+    /// Length of the decoded `TPMT_PUBLIC`. The object's name is
+    /// `0x000b || SHA-256(TPMT_PUBLIC)`; callers hash the bytes that
+    /// [`Public::decode_tpm2b`] returns, since `proto` has no hashes.
+    raw_len: usize,
+}
+
+impl Public {
+    /// Decodes a `TPM2B_PUBLIC` (size-prefixed) and returns it with the
+    /// `TPMT_PUBLIC` bytes the object's name is computed over.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError`] if the bytes are not one of the accepted shapes.
+    pub fn decode_tpm2b(buf: &[u8]) -> Result<(Self, &[u8]), ProtoError> {
+        let mut r = Reader::new(buf);
+        let inner = tpm2b(&mut r)?;
+        r.finish()?;
+        Ok((Self::decode(inner)?, inner))
+    }
+
+    /// Decodes a bare `TPMT_PUBLIC`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError`] if the bytes are not one of the accepted shapes.
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = Reader::new(buf);
+        let ty = r.u16()?;
+        expect_u16(&mut r, ALG_SHA256)?;
+        let attributes = r.u32()?;
+        let auth_policy = tpm2b(&mut r)?;
+        if !(auth_policy.is_empty() || auth_policy.len() == 32) {
+            return Err(ProtoError::BadValue);
+        }
+        let key = match ty {
+            ALG_ECC => decode_ecc(&mut r, attributes)?,
+            ALG_RSA => decode_rsa(&mut r, attributes)?,
+            _ => return Err(ProtoError::BadValue),
+        };
+        r.finish()?;
+        Ok(Self {
+            attributes,
+            auth_policy: auth_policy.to_vec(),
+            key,
+            raw_len: buf.len(),
+        })
+    }
+
+    /// Whether the key is bound to its TPM: `fixedTPM`, `fixedParent` and
+    /// `sensitiveDataOrigin` (created inside the TPM, never imported).
+    #[must_use]
+    pub fn is_tpm_resident(&self) -> bool {
+        let need = ATTR_FIXED_TPM | ATTR_FIXED_PARENT | ATTR_SENSITIVE_DATA_ORIGIN;
+        self.attributes & need == need
+    }
+
+    /// Length of the `TPMT_PUBLIC` that was decoded.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        self.raw_len
+    }
+}
+
+/// Reads the symmetric definition: NULL for signing keys, AES-128-CFB for
+/// restricted decryption keys (EKs).
+fn symmetric(r: &mut Reader<'_>) -> Result<bool, ProtoError> {
+    match r.u16()? {
+        ALG_NULL => Ok(false),
+        ALG_AES => {
+            expect_u16(r, 128)?;
+            expect_u16(r, ALG_CFB)?;
+            Ok(true)
+        }
+        _ => Err(ProtoError::BadValue),
+    }
+}
+
+fn decode_ecc(r: &mut Reader<'_>, attributes: u32) -> Result<PublicKey, ProtoError> {
+    let aes = symmetric(r)?;
+    let scheme = r.u16()?;
+    if scheme == ALG_ECDSA {
+        expect_u16(r, ALG_SHA256)?;
+    } else if scheme != ALG_NULL {
+        return Err(ProtoError::BadValue);
+    }
+    let curve = r.u16()?;
+    expect_u16(r, ALG_NULL)?; // kdf
+    if aes {
+        // An EK: restricted decryption, no signing scheme.
+        if scheme != ALG_NULL
+            || attributes & (ATTR_RESTRICTED | ATTR_DECRYPT) != ATTR_RESTRICTED | ATTR_DECRYPT
+            || attributes & ATTR_SIGN != 0
+        {
+            return Err(ProtoError::BadValue);
+        }
+        if curve != ECC_P256 {
+            return Err(ProtoError::BadValue);
+        }
+        return Ok(PublicKey::Ek(EkKey::EccP256 {
+            x: tpm2b_exact(r)?,
+            y: tpm2b_exact(r)?,
+        }));
+    }
+    // A signing key: ECDSA-SHA256 on P-256, sign set, decrypt clear.
+    if scheme != ALG_ECDSA
+        || curve != ECC_P256
+        || attributes & ATTR_SIGN == 0
+        || attributes & ATTR_DECRYPT != 0
+    {
+        return Err(ProtoError::BadValue);
+    }
+    Ok(PublicKey::SigningP256 {
+        x: tpm2b_exact(r)?,
+        y: tpm2b_exact(r)?,
+    })
+}
+
+fn decode_rsa(r: &mut Reader<'_>, attributes: u32) -> Result<PublicKey, ProtoError> {
+    // Only EKs are RSA.
+    if !symmetric(r)? {
+        return Err(ProtoError::BadValue);
+    }
+    expect_u16(r, ALG_NULL)?; // scheme
+    expect_u16(r, 2048)?;
+    let exponent = r.u32()?;
+    if !(exponent == 0 || exponent == 65_537) {
+        return Err(ProtoError::BadValue);
+    }
+    if attributes & (ATTR_RESTRICTED | ATTR_DECRYPT) != ATTR_RESTRICTED | ATTR_DECRYPT
+        || attributes & ATTR_SIGN != 0
+    {
+        return Err(ProtoError::BadValue);
+    }
+    let modulus = tpm2b(r)?;
+    if modulus.len() != 256 || modulus.first().is_none_or(|b| b & 0x80 == 0) {
+        return Err(ProtoError::BadValue);
+    }
+    Ok(PublicKey::Ek(EkKey::Rsa2048 {
+        modulus: modulus.to_vec(),
+    }))
+}
+
+/// What an attestation attests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attested {
+    /// `TPMS_QUOTE_INFO` over a SHA-256 PCR bank.
+    Quote {
+        /// Bit `i` set means PCR `i` is included.
+        pcrs: u32,
+        /// SHA-256 over the selected PCR values in index order.
+        digest: [u8; 32],
+    },
+    /// `TPMS_CERTIFY_INFO`: the certified object's name.
+    Certify {
+        /// Name of the certified object (`0x000b || SHA-256(public)`).
+        name: Vec<u8>,
+        /// Its qualified name.
+        qualified_name: Vec<u8>,
+    },
+}
+
+/// A parsed `TPMS_ATTEST`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attest {
+    /// Qualified name of the signing key.
+    pub qualified_signer: Vec<u8>,
+    /// `extraData`: the vault's challenge nonce.
+    pub extra_data: Vec<u8>,
+    /// `clockInfo.clock` (ms since the TPM's clock was last cleared).
+    pub clock: u64,
+    /// `clockInfo.resetCount`: TPM resets since the last clear.
+    pub reset_count: u32,
+    /// `clockInfo.restartCount`.
+    pub restart_count: u32,
+    /// `clockInfo.safe`.
+    pub safe: bool,
+    /// `firmwareVersion`.
+    pub firmware_version: u64,
+    /// What is attested.
+    pub attested: Attested,
+}
+
+impl Attest {
+    /// Decodes a `TPMS_ATTEST` (the bytes the TPM signs).
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError`] if the bytes are not a TPM-generated quote or
+    /// certification in an accepted shape.
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = Reader::new(buf);
+        if r.u32()? != TPM_GENERATED {
+            return Err(ProtoError::BadValue);
+        }
+        let ty = r.u16()?;
+        let qualified_signer = tpm2b(&mut r)?.to_vec();
+        let extra_data = tpm2b(&mut r)?.to_vec();
+        let clock = r.u64()?;
+        let reset_count = r.u32()?;
+        let restart_count = r.u32()?;
+        let safe = r.bool()?;
+        let firmware_version = r.u64()?;
+        let attested = match ty {
+            ST_ATTEST_QUOTE => {
+                // TPML_PCR_SELECTION with exactly one SHA-256 bank.
+                if r.u32()? != 1 {
+                    return Err(ProtoError::BadValue);
+                }
+                expect_u16(&mut r, ALG_SHA256)?;
+                if r.u8()? != 3 {
+                    return Err(ProtoError::BadValue);
+                }
+                let [a, b, c] = r.array::<3>()?;
+                let pcrs = u32::from(a) | u32::from(b) << 8 | u32::from(c) << 16;
+                if pcrs == 0 {
+                    return Err(ProtoError::BadValue);
+                }
+                Attested::Quote {
+                    pcrs,
+                    digest: tpm2b_exact(&mut r)?,
+                }
+            }
+            ST_ATTEST_CERTIFY => Attested::Certify {
+                name: tpm2b(&mut r)?.to_vec(),
+                qualified_name: tpm2b(&mut r)?.to_vec(),
+            },
+            _ => return Err(ProtoError::BadValue),
+        };
+        r.finish()?;
+        Ok(Self {
+            qualified_signer,
+            extra_data,
+            clock,
+            reset_count,
+            restart_count,
+            safe,
+            firmware_version,
+            attested,
+        })
+    }
+}
+
+/// A parsed `TPMT_SIGNATURE`: ECDSA with SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EcdsaSignature {
+    /// `r`, left-padded to 32 bytes.
+    pub r: [u8; 32],
+    /// `s`, left-padded to 32 bytes.
+    pub s: [u8; 32],
+}
+
+impl EcdsaSignature {
+    /// Decodes a `TPMT_SIGNATURE` that must be ECDSA-SHA256 on P-256.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError`] for any other algorithm or a malformed value.
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut rd = Reader::new(buf);
+        expect_u16(&mut rd, ALG_ECDSA)?;
+        expect_u16(&mut rd, ALG_SHA256)?;
+        let r = pad32(tpm2b(&mut rd)?)?;
+        let s = pad32(tpm2b(&mut rd)?)?;
+        rd.finish()?;
+        Ok(Self { r, s })
+    }
+}
+
+/// Left-pads a big-endian integer of at most 32 bytes (TPMs may drop
+/// leading zeros) and rejects zero.
+fn pad32(b: &[u8]) -> Result<[u8; 32], ProtoError> {
+    if b.is_empty() || b.len() > 32 || b.iter().all(|&x| x == 0) {
+        return Err(ProtoError::BadValue);
+    }
+    let mut out = [0u8; 32];
+    let start = 32usize.checked_sub(b.len()).ok_or(ProtoError::BadValue)?;
+    out.get_mut(start..)
+        .ok_or(ProtoError::BadValue)?
+        .copy_from_slice(b);
+    Ok(out)
+}
+
+/// A credential blob for `TPM2_ActivateCredential`, as the vault sends it:
+/// `TPM2B_ID_OBJECT` (integrity HMAC and encrypted credential) followed by
+/// `TPM2B_ENCRYPTED_SECRET` (the seed, encrypted to the EK).
+///
+/// Encodes to exactly the layout `tpm2_makecredential` writes after its
+/// 8-byte file header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialBlob {
+    /// `TPM2B_ID_OBJECT` contents: `TPM2B_DIGEST integrityHMAC ||
+    /// encIdentity`.
+    pub id_object: Vec<u8>,
+    /// `TPM2B_ENCRYPTED_SECRET` contents.
+    pub secret: Vec<u8>,
+}
+
+impl CredentialBlob {
+    /// Appends `TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::TooLarge`] if a part exceeds a TPM2B's limit.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        for part in [&self.id_object, &self.secret] {
+            if part.len() > MAX_TPM2B {
+                return Err(ProtoError::TooLarge);
+            }
+            let len = u16::try_from(part.len()).map_err(|_| ProtoError::TooLarge)?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(part);
+        }
+        Ok(())
+    }
+
+    /// Decodes `TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError`] if truncated, oversize or followed by trailing bytes.
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = Reader::new(buf);
+        let id_object = tpm2b(&mut r)?.to_vec();
+        let secret = tpm2b(&mut r)?.to_vec();
+        r.finish()?;
+        Ok(Self { id_object, secret })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Recorded from swtpm 0.7.1 on 2026-12-09 (tpm2-tools 5.7):
+    // tpm2_createak -G ecc -g sha256 -s ecdsa, then
+    // tpm2_quote -l sha256:0,2,4,7,8,9 -q "0123456789abcdef" x2.
+    const AK_PUB: &[u8] = include_bytes!("../tests/fixtures/tpm/ak.pub");
+    const AK_NAME: &[u8] = include_bytes!("../tests/fixtures/tpm/ak.name");
+    const QUOTE_MSG: &[u8] = include_bytes!("../tests/fixtures/tpm/quote.msg");
+    const QUOTE_SIG: &[u8] = include_bytes!("../tests/fixtures/tpm/quote.sig");
+    const EK_RSA_PUB: &[u8] = include_bytes!("../tests/fixtures/tpm/ek_rsa_pub.tss");
+    const NONCE: &[u8] = include_bytes!("../tests/fixtures/tpm/nonce.bin");
+
+    #[test]
+    fn ak_public_parses() {
+        let (p, inner) = Public::decode_tpm2b(AK_PUB).unwrap();
+        assert!(p.is_tpm_resident());
+        assert_ne!(p.attributes & ATTR_RESTRICTED, 0);
+        assert!(matches!(p.key, PublicKey::SigningP256 { .. }));
+        assert_eq!(inner.len() + 2, AK_PUB.len());
+        assert_eq!(&AK_NAME[..2], &ALG_SHA256.to_be_bytes());
+    }
+
+    #[test]
+    fn rsa_ek_parses() {
+        let (p, _) = Public::decode_tpm2b(EK_RSA_PUB).unwrap();
+        assert!(p.is_tpm_resident());
+        assert_eq!(p.auth_policy.len(), 32);
+        assert!(matches!(p.key, PublicKey::Ek(EkKey::Rsa2048 { .. })));
+    }
+
+    #[test]
+    fn quote_parses() {
+        let a = Attest::decode(QUOTE_MSG).unwrap();
+        assert_eq!(a.extra_data, NONCE);
+        let want = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9);
+        match a.attested {
+            Attested::Quote { pcrs, .. } => assert_eq!(pcrs, want),
+            Attested::Certify { .. } => panic!("not a quote"),
+        }
+        EcdsaSignature::decode(QUOTE_SIG).unwrap();
+    }
+
+    #[test]
+    fn truncation_and_trailing_bytes_refused() {
+        for n in 0..QUOTE_MSG.len() {
+            assert!(Attest::decode(&QUOTE_MSG[..n]).is_err(), "prefix {n}");
+        }
+        let mut long = QUOTE_MSG.to_vec();
+        long.push(0);
+        assert_eq!(Attest::decode(&long), Err(ProtoError::TrailingBytes));
+        for n in 0..AK_PUB.len() {
+            assert!(Public::decode_tpm2b(&AK_PUB[..n]).is_err(), "prefix {n}");
+        }
+    }
+
+    #[test]
+    fn wrong_magic_and_type_refused() {
+        let mut m = QUOTE_MSG.to_vec();
+        m[0] ^= 1;
+        assert!(Attest::decode(&m).is_err());
+        let mut m = QUOTE_MSG.to_vec();
+        m[5] = 0x14; // TPM_ST_ATTEST_TIME
+        assert!(Attest::decode(&m).is_err());
+    }
+
+    #[test]
+    fn signing_key_without_sign_attribute_refused() {
+        let mut m = AK_PUB.to_vec();
+        // objectAttributes is at offset 2 (size) + 2 (type) + 2 (nameAlg).
+        m[7] &= !0x04; // clear bit 18 (sign)
+        assert!(Public::decode_tpm2b(&m).is_err());
+    }
+
+    #[test]
+    fn zero_signature_refused() {
+        let mut s = vec![0x00, 0x18, 0x00, 0x0b, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01];
+        assert!(EcdsaSignature::decode(&s).is_err());
+        s[6] = 1;
+        assert!(EcdsaSignature::decode(&s).is_ok());
+    }
+
+    #[test]
+    fn credential_blob_round_trips() {
+        let b = CredentialBlob {
+            id_object: vec![1; 50],
+            secret: vec![2; 256],
+        };
+        let mut out = Vec::new();
+        b.encode(&mut out).unwrap();
+        assert_eq!(CredentialBlob::decode(&out).unwrap(), b);
+    }
+}
