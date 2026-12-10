@@ -1000,3 +1000,36 @@ behind its seam until the owner decides otherwise.
   certification showed. The certification fields are gone from
   `TpmEvidence`; Linux does the same (checked on swtpm). Also: `MAX_SIG`
   is 262 (an RSA 2048 `TPMT_SIGNATURE`) and `MAX_ACTIVATION` is 64.
+
+- **N44. Failover is manual, and `vaultctl promote` is two-person (M6,
+  2026-12-10; open decision 13).** The spec's recommendation: manual in
+  v1, `vaultctl promote` on the standby "after confirming the primary is
+  down". Stricter than the spec's two-person table, which doesn't list
+  `promote`: a wrong promotion is a split brain, and "the primary is
+  down" is the judgment a second admin should share. Seam: promotion is
+  one keeper operation, so automatic failover later only adds a caller.
+
+- **N45. Off-box targets (M6, 2026-12-10; open decision 15).** The
+  spec's recommendation: a local log host for the live audit stream, and
+  object storage with a retention rule for backups (ciphertext only).
+  The logger ships the stream itself, as the spec's process table has it
+  (`pledge("stdio wpath inet")`), to `vault-collect` on the log host over
+  the vault's TLS configuration (hybrid PQ, mutual auth with certificates
+  from the internal CA). The log file is the buffer: on connect the
+  collector reports its head and the logger sends from there, so an
+  outage loses nothing and needs no spool. Backups are written as bundles
+  for a separate uploader (piece 5): no vault process holds an object
+  storage client or credentials.
+
+- **N46. The collector is a rollback witness (M6, 2026-12-10).** The
+  audit stream carries every signed root, so `vault-collect` (ours)
+  stores entries append-only, refuses one that doesn't chain, and answers
+  "latest root" with the newest root entry it holds. It holds no keys:
+  the keeper verifies the root's signature itself (spec: "vaultd refuses
+  to serve if its root is older than what the standby or the off-box log
+  has seen").
+
+- **N47. TPM NV counter on Linux servers (M6, 2026-12-10).** As the spec
+  says: an NV counter index through `platform-tpm`, incremented with every
+  root and read as a witness at unseal. OpenBSD has no TPM stack; there
+  the witnesses are the standby and the collector.

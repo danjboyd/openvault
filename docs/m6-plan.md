@@ -34,6 +34,8 @@ built yet.
 
 Each follows the spec's recommendation, behind a seam (DECISIONS.md):
 
+Recorded as N44-N47.
+
 1. **Failover is manual** (open decision 13): `vaultctl promote` on the
    standby. I'd make `promote` a two-person operation even though the
    spec's table doesn't list it, because a wrong promotion is a split
@@ -102,14 +104,16 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
 
 ### 1. Shipping and the collector
 
-- The logger copies each entry, as written, to a spool directory; a
-  shipper (`vault-ship`, unprivileged, its own user) streams the spool to
-  `vault-collect` over TLS (the same hybrid PQ rustls configuration as
-  the vault protocol; mutual auth with certificates from the internal
-  CA).
-- `vault-collect`: append-only store; refuses an entry that doesn't chain;
-  answers `LATEST_ROOT` with the newest signed root.
-- Backups use the same spool and shipper with a second target (piece 5).
+- The logger ships the stream itself (spec process table; N45): a
+  shipping thread connects to `vault-collect` over TLS (the vault's
+  hybrid PQ configuration, mutual auth, certificates from the internal
+  CA), asks for the collector's head, and sends entries from the log
+  file from there on. The file is the buffer: an outage loses nothing,
+  and there is no spool.
+- `vault-collect`: append-only store (the same `AuditFile`); refuses an
+  entry that doesn't chain; answers `LATEST_ROOT` with the newest root
+  entry. Holds no keys (N46).
+- Backups are bundles for a separate uploader (piece 5).
 
 ### 2. Rollback protection
 
