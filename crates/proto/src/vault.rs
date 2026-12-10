@@ -1389,6 +1389,151 @@ impl Message for AdminOpRecord {
     }
 }
 
+/// Largest record a replication message carries (a 64 KiB secret, sealed,
+/// with its header; vaultd checks its own record limit fits).
+pub const MAX_REPL_RECORD: usize = 72 * 1024;
+/// Largest signed root a replication message carries.
+pub const MAX_REPL_ROOT: usize = 8192;
+
+/// `REPL_HELLO`: the primary asks where the standby stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplHello {
+    pub request_id: RequestId,
+}
+
+impl Message for ReplHello {
+    const TYPE: MsgType = MsgType::ReplHello;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+        })
+    }
+}
+
+/// `REPL_APPEND`: one record for the standby, at `index` (its tree size).
+/// `catchup` marks a record of a catch-up begun by `REPL_ROOT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplAppend {
+    pub request_id: RequestId,
+    pub index: u64,
+    pub catchup: bool,
+    /// The encoded record (ciphertext).
+    pub record: Vec<u8>,
+}
+
+impl Message for ReplAppend {
+    const TYPE: MsgType = MsgType::ReplAppend;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u64(out, self.index);
+        put_bool(out, self.catchup);
+        put_blob(out, &self.record, MAX_REPL_RECORD)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            index: r.u64()?,
+            catchup: r.bool()?,
+            record: r.blob(MAX_REPL_RECORD)?.to_vec(),
+        })
+    }
+}
+
+/// What a `REPL_ROOT` asks of the standby.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplPhase {
+    /// Commit this root over the record just appended (counter + 1).
+    Commit,
+    /// Begin a catch-up to this root; its records follow.
+    CatchupBegin,
+    /// Finish the catch-up begun with this root.
+    CatchupFinish,
+}
+
+impl ReplPhase {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Commit => 1,
+            Self::CatchupBegin => 2,
+            Self::CatchupFinish => 3,
+        }
+    }
+
+    const fn from_code(c: u8) -> Result<Self, ProtoError> {
+        match c {
+            1 => Ok(Self::Commit),
+            2 => Ok(Self::CatchupBegin),
+            3 => Ok(Self::CatchupFinish),
+            _ => Err(ProtoError::BadValue),
+        }
+    }
+}
+
+/// `REPL_ROOT`: a signed root for the standby, as `phase` says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplRoot {
+    pub request_id: RequestId,
+    pub phase: ReplPhase,
+    /// The encoded signed root.
+    pub root: Vec<u8>,
+}
+
+impl Message for ReplRoot {
+    const TYPE: MsgType = MsgType::ReplRoot;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u8(out, self.phase.code());
+        put_blob(out, &self.root, MAX_REPL_ROOT)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            phase: ReplPhase::from_code(r.u8()?)?,
+            root: r.blob(MAX_REPL_ROOT)?.to_vec(),
+        })
+    }
+}
+
+/// `REPL_STATE`: where the standby stands: its tree (pending records
+/// included) and its committed signed root (empty if none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplState {
+    pub request_id: RequestId,
+    pub tree_size: u64,
+    pub merkle_root: [u8; 32],
+    pub root: Vec<u8>,
+}
+
+impl Message for ReplState {
+    const TYPE: MsgType = MsgType::ReplState;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u64(out, self.tree_size);
+        out.extend_from_slice(&self.merkle_root);
+        put_blob(out, &self.root, MAX_REPL_ROOT)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            tree_size: r.u64()?,
+            merkle_root: r.array::<32>()?,
+            root: r.blob(MAX_REPL_ROOT)?.to_vec(),
+        })
+    }
+}
+
 /// `ADMIN_STATUS_INFO`: sealed state, role, counter, last scrub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminStatusInfo {
@@ -1715,6 +1860,10 @@ pub enum VaultMsg {
     AdminOpGet(AdminOpGet),
     AdminOpRecord(AdminOpRecord),
     AdminAuditEntries(AdminAuditEntries),
+    ReplHello(ReplHello),
+    ReplAppend(ReplAppend),
+    ReplRoot(ReplRoot),
+    ReplState(ReplState),
 }
 
 impl VaultMsg {
@@ -1771,6 +1920,10 @@ impl VaultMsg {
             Self::AdminOpGet(_) => MsgType::AdminOpGet,
             Self::AdminOpRecord(_) => MsgType::AdminOpRecord,
             Self::AdminAuditEntries(_) => MsgType::AdminAuditEntries,
+            Self::ReplHello(_) => MsgType::ReplHello,
+            Self::ReplAppend(_) => MsgType::ReplAppend,
+            Self::ReplRoot(_) => MsgType::ReplRoot,
+            Self::ReplState(_) => MsgType::ReplState,
         }
     }
 
@@ -1826,6 +1979,10 @@ impl VaultMsg {
             Self::AdminAdminAdd(m) => &m.request_id,
             Self::AdminAdminRemove(m) => &m.request_id,
             Self::AdminAuditEntries(m) => &m.request_id,
+            Self::ReplHello(m) => &m.request_id,
+            Self::ReplAppend(m) => &m.request_id,
+            Self::ReplRoot(m) => &m.request_id,
+            Self::ReplState(m) => &m.request_id,
         }
     }
 
@@ -1887,6 +2044,10 @@ impl VaultMsg {
             Self::AdminAdminAdd(m) => m.encode_body(out),
             Self::AdminAdminRemove(m) => m.encode_body(out),
             Self::AdminAuditEntries(m) => m.encode_body(out),
+            Self::ReplHello(m) => m.encode_body(out),
+            Self::ReplAppend(m) => m.encode_body(out),
+            Self::ReplRoot(m) => m.encode_body(out),
+            Self::ReplState(m) => m.encode_body(out),
         }
     }
 
@@ -1965,6 +2126,10 @@ impl VaultMsg {
             MsgType::AdminAuditEntries => {
                 Self::AdminAuditEntries(AdminAuditEntries::decode(payload)?)
             }
+            MsgType::ReplHello => Self::ReplHello(ReplHello::decode(payload)?),
+            MsgType::ReplAppend => Self::ReplAppend(ReplAppend::decode(payload)?),
+            MsgType::ReplRoot => Self::ReplRoot(ReplRoot::decode(payload)?),
+            MsgType::ReplState => Self::ReplState(ReplState::decode(payload)?),
             MsgType::LocalFetch | MsgType::LocalPing | MsgType::LocalOk | MsgType::LocalErr => {
                 return Err(ProtoError::WrongProtocol);
             }
@@ -2299,6 +2464,24 @@ mod tests {
                 request_id: RID,
                 record: vec![2, 3, 4],
                 summary: "delete db/pw".into(),
+            }),
+            VaultMsg::ReplHello(ReplHello { request_id: RID }),
+            VaultMsg::ReplAppend(ReplAppend {
+                request_id: RID,
+                index: 41,
+                catchup: true,
+                record: vec![7; 500],
+            }),
+            VaultMsg::ReplRoot(ReplRoot {
+                request_id: RID,
+                phase: ReplPhase::CatchupFinish,
+                root: vec![8; 3500],
+            }),
+            VaultMsg::ReplState(ReplState {
+                request_id: RID,
+                tree_size: 42,
+                merkle_root: [9; 32],
+                root: Vec::new(),
             }),
         ]
     }

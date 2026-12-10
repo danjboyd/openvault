@@ -72,6 +72,10 @@ pub enum MsgType {
     AdminAdminRemove = 0x59,
     AdminAdminList = 0x5a,
     AdminOpGet = 0x5b,
+    /// Replication, primary to standby (M6 piece 3).
+    ReplHello = 0x5c,
+    ReplAppend = 0x5d,
+    ReplRoot = 0x5e,
 
     AdminOk = 0x60,
     AdminPendingOp = 0x61,
@@ -84,6 +88,8 @@ pub enum MsgType {
     AdminOpList = 0x68,
     AdminAdmins = 0x69,
     AdminOpRecord = 0x6a,
+    /// Replication, the standby's answer.
+    ReplState = 0x6b,
 
     LocalFetch = 0x80,
     LocalPing = 0x81,
@@ -93,7 +99,7 @@ pub enum MsgType {
 
 impl MsgType {
     /// Every defined type, in code order.
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 57] = [
         Self::Hello,
         Self::AttestChallenge,
         Self::AttestResponse,
@@ -132,6 +138,9 @@ impl MsgType {
         Self::AdminAdminRemove,
         Self::AdminAdminList,
         Self::AdminOpGet,
+        Self::ReplHello,
+        Self::ReplAppend,
+        Self::ReplRoot,
         Self::AdminOk,
         Self::AdminPendingOp,
         Self::AdminStatusInfo,
@@ -143,6 +152,7 @@ impl MsgType {
         Self::AdminOpList,
         Self::AdminAdmins,
         Self::AdminOpRecord,
+        Self::ReplState,
         Self::LocalFetch,
         Self::LocalPing,
         Self::LocalOk,
@@ -305,7 +315,7 @@ mod tests {
         let mut codes: Vec<u8> = MsgType::ALL.iter().map(|t| t.code()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 53);
+        assert_eq!(codes.len(), MsgType::ALL.len());
     }
 
     #[test]

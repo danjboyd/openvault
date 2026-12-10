@@ -58,6 +58,13 @@ pub fn describe(req: &VaultMsg) -> Described {
         VaultMsg::CertIssue(_) => op("cert-issue"),
         VaultMsg::AttestCredential(_) => op("attest-credential"),
         VaultMsg::AdminStatus(_) => op("status"),
+        VaultMsg::ReplHello(_) => op("repl-hello"),
+        VaultMsg::ReplAppend(a) => Described {
+            op: "repl-append",
+            name: None,
+            version: Some(a.index),
+        },
+        VaultMsg::ReplRoot(_) => op("repl-root"),
         VaultMsg::AdminUnseal(_) => op("unseal"),
         VaultMsg::AdminList(_) => op("list"),
         VaultMsg::AdminPolicyPush(_) => op("policy-push"),
@@ -98,7 +105,8 @@ pub fn describe(req: &VaultMsg) -> Described {
         | VaultMsg::AdminOpList(_)
         | VaultMsg::AdminAdmins(_)
         | VaultMsg::AdminOpRecord(_)
-        | VaultMsg::AdminAuditEntries(_) => op("invalid"),
+        | VaultMsg::AdminAuditEntries(_)
+        | VaultMsg::ReplState(_) => op("invalid"),
     }
 }
 

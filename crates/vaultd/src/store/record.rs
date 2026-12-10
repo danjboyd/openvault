@@ -20,6 +20,10 @@ use proto::SecretName;
 
 /// Record format this code writes and reads.
 pub const RECORD_FORMAT: u16 = 1;
+
+// A record and a root fit a replication message (M6 piece 3).
+const _: () = assert!(MAX_RECORD_LEN <= proto::vault::MAX_REPL_RECORD);
+const _: () = assert!(crate::root::ENCODED_LEN <= proto::vault::MAX_REPL_ROOT);
 /// Largest ciphertext a value record may carry (64 KiB secret + tag).
 pub const MAX_CIPHERTEXT_LEN: usize = MAX_SECRET_LEN + TAG_LEN;
 /// Largest encoded record.
