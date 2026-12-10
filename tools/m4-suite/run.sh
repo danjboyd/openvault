@@ -5,8 +5,9 @@
 #
 #   sh tools/m4-suite/run.sh [TARGET_DIR]
 #
-# TARGET_DIR defaults to $CARGO_TARGET_DIR or ./target. Runners for
-# Objective-C, Python and Perl join as M4 steps 3-5 add them.
+# TARGET_DIR defaults to $CARGO_TARGET_DIR or ./target. A language whose
+# toolchain is missing (python3; GNUstep's gnustep-config; perl) is skipped
+# and named in the summary; set OPENVAULT_REQUIRE_ALL=1 to fail instead.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 target=${1:-${CARGO_TARGET_DIR:-$root/target}}
@@ -20,9 +21,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+have() {
+	case $1 in
+	python)	command -v python3 >/dev/null ;;
+	objc)	command -v gnustep-config >/dev/null ||
+		    [ -x /usr/GNUstep/System/Tools/gnustep-config ] ;;
+	perl)	command -v perl >/dev/null ;;
+	esac
+}
+
 cd "$root"
 echo "== build"
-CARGO_TARGET_DIR=$target cargo build -q --release -p openvault-fake-agent -p openvault-client-ffi -p openvault-client-py
+py=
+have python && py="-p openvault-client-py"
+CARGO_TARGET_DIR=$target cargo build -q --release -p openvault-fake-agent -p openvault-client-ffi $py
 
 echo "== rust runner (shared cases; memory scan and fork)"
 CARGO_TARGET_DIR=$target cargo test -q --release -p openvault-fake-agent --test rust_runner --test memory
@@ -46,11 +58,18 @@ export OPENVAULT_AGENT_SOCKET="$sock" OPENVAULT_CASES="$cases"
 export OPENVAULT_LIBDIR="$target/release"
 
 ran=1
+skipped=
 for r in objc python perl; do
 	script=$root/tests/shared/$r/run.sh
-	[ -f "$script" ] || { echo "== $r runner: not built yet (skipped)"; continue; }
+	if ! have "$r"; then
+		[ "${OPENVAULT_REQUIRE_ALL:-0}" = 1 ] &&
+		    { echo "== $r runner: toolchain missing" >&2; exit 1; }
+		echo "== $r runner: toolchain missing (skipped)"
+		skipped="$skipped $r"
+		continue
+	fi
 	echo "== $r runner"
 	sh "$script"
 	ran=$((ran + 1))
 done
-echo "m4-suite: PASS ($ran runners)"
+echo "m4-suite: PASS ($ran runners${skipped:+; skipped:$skipped})"

@@ -15,6 +15,7 @@
 )]
 
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -95,6 +96,10 @@ unsafe extern "C" fn mark(_p: *const u8, _len: usize, ctx: *mut core::ffi::c_voi
 #[test]
 fn memory_scan_and_fork() {
     let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/shared/cases.txt");
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_variables, reason = "the scan needs /proc")
+    )]
     let inv = inverted_marker(&cases);
     let sock = std::env::temp_dir().join(format!("ov-mem-{}.sock", std::process::id()));
     let mut agent = Command::new(env!("CARGO_BIN_EXE_vault-fake-agent"))

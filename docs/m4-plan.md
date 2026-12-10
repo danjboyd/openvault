@@ -155,6 +155,26 @@ page or POD per language, and a quickstart section on using a secret
 without copying it, including each language's escape hatch and why to
 avoid it.
 
+**Result:** done. See [`m4-quickstart.md`](m4-quickstart.md) (linked from
+vaultclient(3)), [`client-objc.md`](client-objc.md),
+[`client-python.md`](client-python.md), [`client-perl.md`](client-perl.md)
+and the POD in `Vault/Client.pm`.
+
+## M4 result (2026-12-10)
+
+- **Linux:** `OPENVAULT_REQUIRE_ALL=1 sh tools/m4-suite/run.sh` passes all
+  four runners. Rust runs the shared cases plus scan and fork.
+  Objective-C runs 42 tests, Python 16 and Perl 53. Workspace tests,
+  clippy, cargo-deny and cargo-vet are clean.
+- **OpenBSD:** workspace tests pass (248). `m4-suite` passes the Rust
+  and Perl runners; the /proc memory scan is Linux-only and skipped.
+  This run found and fixed a build failure on non-threaded perls. The VM
+  has no python3 or GNUstep, so the Python and Objective-C runners were
+  skipped there. That needs packages on the build VM (devops); it isn't a
+  known failure.
+- **Reviews:** two independent reviews (N32, N34). Every confirmed
+  finding is fixed, with a test for each behaviour fix.
+
 ## Open decisions touched
 
 | # | Decision | Recommendation (implemented behind a seam) |

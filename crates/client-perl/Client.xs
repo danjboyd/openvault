@@ -20,7 +20,9 @@
 #include "vaultclient.h"
 
 struct cb_ctx {
-	PerlInterpreter	*perl;
+#ifdef MULTIPLICITY
+	PerlInterpreter	*perl;	/* threaded perls: the calling interpreter */
+#endif
 	SV		*code;
 	SV		*ret;
 	SV		*err;
@@ -34,7 +36,9 @@ static void
 call_cb(const uint8_t *p, size_t len, void *vctx)
 {
 	struct cb_ctx *c = vctx;
+#ifdef MULTIPLICITY
 	dTHXa(c->perl);
+#endif
 	dSP;
 	SV *sv, *rv;
 	int ret;
@@ -138,7 +142,9 @@ _with_bytes(ptr, code, owner)
 	struct cb_ctx c;
 	int rc;
     CODE:
-	c.perl = my_perl;
+#ifdef MULTIPLICITY
+	c.perl = aTHX;
+#endif
 	c.code = code;
 	c.ret = NULL;
 	c.err = NULL;
