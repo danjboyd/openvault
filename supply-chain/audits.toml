@@ -2,3 +2,45 @@
 # cargo-vet audits file
 
 [audits]
+
+[[trusted.aho-corasick]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-03-28"
+end = "2027-12-10"
+notes = "Publisher trusted by mozilla, isrg or bytecode-alliance imports; pulled in by tss-esapi (M3 TPM back end)"
+
+[[trusted.regex]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-02-27"
+end = "2027-12-10"
+notes = "Publisher trusted by mozilla, isrg or bytecode-alliance imports; pulled in by tss-esapi (M3 TPM back end)"
+
+[[trusted.regex-automata]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-02-25"
+end = "2027-12-10"
+notes = "Publisher trusted by mozilla, isrg or bytecode-alliance imports; pulled in by tss-esapi (M3 TPM back end)"
+
+[[trusted.regex-syntax]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-03-30"
+end = "2027-12-10"
+notes = "Publisher trusted by mozilla, isrg or bytecode-alliance imports; pulled in by tss-esapi (M3 TPM back end)"
+
+[[trusted.serde_bytes]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-02-25"
+end = "2027-12-10"
+notes = "Publisher trusted by mozilla, isrg or bytecode-alliance imports; pulled in by tss-esapi (M3 TPM back end)"
+
+[[trusted.target-lexicon]]
+criteria = "safe-to-deploy"
+user-id = 696 # Nick Fitzgerald (fitzgen)
+start = "2024-07-30"
+end = "2027-12-10"
+notes = "Publisher trusted by mozilla, isrg or bytecode-alliance imports; pulled in by tss-esapi (M3 TPM back end)"

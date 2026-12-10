@@ -51,6 +51,16 @@ pub fn signing_input(label: &str, msg: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// SHA-256 of [`signing_input`]: the digest a hardware key (TPM, Secure
+/// Enclave) signs so that [`verify`] accepts the result.
+///
+/// # Errors
+/// As [`signing_input`].
+pub fn signing_digest(label: &str, msg: &[u8]) -> Result<[u8; 32]> {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &signing_input(label, msg)?);
+    <[u8; 32]>::try_from(d.as_ref()).map_err(|_| Error::Library)
+}
+
 /// Verify a host identity signature.
 ///
 /// # Errors

@@ -125,6 +125,37 @@ fn wrap(seed: &[u8; 32], name: &[u8], credential: &[u8]) -> Result<(Vec<u8>, [u8
     Ok((id, sym_key))
 }
 
+/// A TPM object's name: `0x000b || SHA-256(TPMT_PUBLIC)` (SHA-256 name
+/// algorithm, the only one the vault accepts).
+#[must_use]
+pub fn object_name(tpmt_public: &[u8]) -> [u8; 34] {
+    let d = digest::digest(&SHA256, tpmt_public);
+    let mut out = [0u8; 34];
+    out[1] = 0x0b;
+    if let Some(tail) = out.get_mut(2..) {
+        tail.copy_from_slice(d.as_ref());
+    }
+    out
+}
+
+/// Verify a TPM-made ECDSA-P256-SHA256 signature (`r`, `s`) over the exact
+/// `TPMS_ATTEST` bytes, under the AK's 65-byte uncompressed point.
+///
+/// # Errors
+/// [`Error::InvalidKey`] for a malformed point; [`Error::Verify`].
+pub fn verify_attest(ak_point: &[u8], attest: &[u8], r: &[u8; 32], s: &[u8; 32]) -> Result<()> {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey as Pk};
+    if ak_point.len() != 65 || ak_point.first() != Some(&0x04) {
+        return Err(Error::InvalidKey);
+    }
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(r);
+    sig[32..].copy_from_slice(s);
+    Pk::new(&ECDSA_P256_SHA256_FIXED, ak_point)
+        .verify(attest, &sig)
+        .map_err(|_| Error::Verify)
+}
+
 /// `KDFa` with SHA-256 (Part 1 § 11.4.9.2): SP 800-108 counter-mode HMAC,
 /// `HMAC(key, u32(i) || label || 0x00 || context_u || context_v ||
 /// u32(bits))`.

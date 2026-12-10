@@ -21,6 +21,11 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.9
+exceptions = [
+    # Build-time only (tss-esapi-sys's build script). Apache-2.0 plus the
+    # LLVM exception, which only adds permissions.
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+]
 
 [bans]
 multiple-versions = "deny"
@@ -44,6 +49,10 @@ skip = [
     # dependency-free and maintained by the same author. Unavoidable with
     # rustls on aws-lc-rs.
     { crate = "untrusted@0.7.1", reason = "aws-lc-rs pins 0.7; rustls-webpki uses 0.9" },
+    # tss-esapi's proc-macros (bitfield-macros, serde_derive) use syn 3 while
+    # the rest of the tree is on syn 2. Proc-macros run at compile time only
+    # and put no code in the binaries.
+    { crate = "syn@3.0.10", reason = "compile-time only: tss-esapi proc-macros on syn 3" },
 ]
 
 [sources]

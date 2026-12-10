@@ -59,7 +59,7 @@ justified, and run through cargo-deny and cargo-vet) and which hand-written
 parts. If a primitive is missing from aws-lc-rs or RustCrypto, I stop and
 report instead of writing it myself.
 
-### 1. Agent: `KeyBackend` and the TPM back end (`crates/platform-tpm`)
+### 1. Agent: `KeyBackend` and the TPM back end (`crates/platform-tpm`) (back end done 2026-12-10, DECISIONS N19; agent wiring next)
 
 - The agent's `Identity` (crates/agent/src/identity.rs) becomes a trait with
   three methods: sign, open the KEM seed, and evidence. The software back

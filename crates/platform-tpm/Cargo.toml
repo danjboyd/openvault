@@ -1,0 +1,25 @@
+[package]
+name = "openvault-platform-tpm"
+description = "vault-agent's TPM 2.0 key back end (Linux): identity key, AK, sealed KEM seed, quotes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "platform_tpm"
+
+[lints]
+workspace = true
+
+# The spec names tss-esapi for the Linux agent (§ Platform key back ends).
+# Linux only: OpenBSD has no TPM stack, and the vault never links this.
+[target.'cfg(target_os = "linux")'.dependencies]
+tss-esapi = { version = "7.7.0", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+openvault-crypto = { path = "../crypto" }
+openvault-proto = { path = "../proto" }

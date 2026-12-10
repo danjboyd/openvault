@@ -313,3 +313,25 @@ behind its seam until the owner decides otherwise.
      unsandboxed without `-D`, so the Linux smoke runs with `SMOKE_DEV=1`.
      This is due before Linux is called a supported server or agent
      platform; it is tracked as an M3 item.
+- **N19. The agent's TPM back end (`crates/platform-tpm`, M3 step 1).**
+  1. Dependency: `tss-esapi` 7.7.0 (the stable line; 8.0 is alpha), which
+     the spec names for the Linux agent. Linux only: the vault and
+     OpenBSD builds never link it. It adds 19 crates. cargo-deny: a
+     scoped license exception for `target-lexicon` (build-time only,
+     Apache-2.0 WITH LLVM-exception), and a skip for `syn` 3 (tss-esapi's
+     proc-macros; compile time only). cargo-vet: trust entries for crates
+     whose publishers the imported audit sets already trust (dtolnay,
+     BurntSushi, fitzgen); exemptions for the rest, as for the M0–M2 tree.
+  2. Objects: an ECC P-256 SRK and the TCG default EK (RSA 2048, else ECC
+     P-256), both re-created from templates at each start; an
+     unrestricted ECDSA P-256 identity key and the sealed X-Wing seed under
+     the SRK; a restricted ECDSA P-256 AK under the EK. Only the encrypted
+     blobs of the last three are stored.
+  3. Each object is held as a saved context and loaded only for the
+     command that needs it (at most two at once), so the agent works
+     without a resource manager as well as with `/dev/tpmrm0`.
+  4. Proven against swtpm in `tools/tpm-check/run.sh`: reload in a new
+     context, unseal, identity signatures that `crypto::ident::verify`
+     accepts, a nonce-bound quote verified with `crypto::tpm::verify_attest`,
+     certification of the identity key by the AK, and activation of the
+     vault's own MakeCredential (refused when made for another object).

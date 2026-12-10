@@ -2,7 +2,7 @@
 # Round trip for crypto::tpm::make_credential against a software TPM, for
 # both accepted EK templates (RSA 2048 and ECC P-256): the vault's
 # MakeCredential output must activate on swtpm, and only for the AK it
-# names. Linux only (swtpm, tpm2-tools); run from the repo root.
+# names; then the agent's TPM back end end to end. Linux only (swtpm, tpm2-tools); run from the repo root.
 #   sh tools/tpm-check/run.sh
 set -eu
 command -v swtpm >/dev/null && command -v tpm2_activatecredential >/dev/null || {
@@ -49,3 +49,11 @@ for alg in rsa ecc; do
 	if activate ak2.ctx; then echo "FAIL ($alg EK): activated for another AK"; exit 1; fi
 	echo "ok ($alg EK): refused for a different AK"
 done
+
+# The agent's TPM back end (crates/platform-tpm) on the same swtpm.
+if (cd "$ROOT" && TPM_TCTI="swtpm:port=$PORT" \
+	cargo test -q -p openvault-platform-tpm --test swtpm -- --ignored) > test.log 2>&1; then
+	echo "ok: platform-tpm back end (provision, reload, unseal, sign, quote, certify, activate)"
+else
+	tail -30 test.log; echo "FAIL: platform-tpm back end"; exit 1
+fi
