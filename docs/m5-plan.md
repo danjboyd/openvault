@@ -321,6 +321,25 @@ Windows has no fork; Perl's emulation is threads and is refused).
 M5 passes when W3 (enrollment with the TPM through TBS) and W5 and W6
 (the Python and Perl tests on Windows) pass, with W1, W2 and W4 green.
 
+### Results on the OCI vTPM host (2026-12-10)
+
+- W0 setup, W1 build and tests: pass.
+- W2: pass after the fixes it found (N42, N43, the PCP's blob layouts,
+  the event-log bank rule).
+- W3: pass. Enrolled through TBS via `tools/win-host/dev-vault.sh` and a
+  reverse tunnel; `vaultctl pending` showed both keys activated, no EK
+  certificate (T3), and the PCR digest; a wrong fingerprint was refused.
+- W4: the service runs as `NT SERVICE\vault-agent`; a vault-clients
+  member fetched `app/key`; a squatted pipe was refused (owner check);
+  revoke failed the next fetch. Found and fixed: the service command
+  line's argument order, the stop handler, backslashes in policy
+  accounts. Open: the restricted service SID type blocks the TPM (ask
+  #11759; tested with `unrestricted`), and the outside-the-group check
+  wasn't run (a process started with other credentials from an ssh
+  session dies at start; needs an interactive or batch logon).
+- W5: pass (Python, 12 ok, 4 skipped: no fork, no /proc scan).
+- W6: pass (Perl, 53 ok, fork blocks skipped).
+
 ## What M5 needs that I don't have yet
 
 - **A Windows host with a TPM 2.0** (or vTPM), reachable over ssh, that I
