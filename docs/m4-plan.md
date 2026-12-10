@@ -140,6 +140,9 @@ m4-suite.
   `expose_as_str_unsafe` is documented as uncontrolled.
 - Strawberry Perl on Windows comes with M5.
 
+**Result (DECISIONS N31):** done. The Perl runner passes 51 tests in
+m4-suite. See docs/client-perl.md.
+
 ### 6. Docs
 
 `vaultclient(3)` covers the C ABI and already exists in outline. M4 adds a

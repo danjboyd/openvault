@@ -744,3 +744,25 @@ behind its seam until the owner decides otherwise.
   - The Python runner (13 tests) passes: every shared case, the leak rules,
     the memory scan (through `scan.c` via ctypes), fork, and
     `multiprocessing` (spawn) refusing to send a secret.
+- **N31. M4 step 5: the Perl binding (2026-12-10).**
+  - `crates/client-perl` is a hand-written XS module, `Vault::Client`,
+    over `libvaultclient`, built with ExtUtils::MakeMaker (core Perl). No
+    CPAN dependencies.
+  - `with_bytes` passes a reference to a read-only, tainted scalar whose
+    buffer is the locked memory (`SvLEN 0`: Perl never frees it,
+    reallocates it or shares it copy-on-write). After the callback the
+    scalar is pointed at a static empty string. A `die` in the callback is
+    caught with `G_EVAL` and rethrown after `vault_with_bytes` returns, so
+    a Perl longjmp never crosses Rust frames.
+  - Each library handle has one owning object (by `refaddr`). A copy made
+    by `Clone` or a hand-made `bless` can't read or free it, so there is no
+    double free. A `wipe` from inside the callback is deferred until it
+    returns: freeing then would deadlock on the secret's lock.
+    Overloading, Storable, JSON, CBOR/Sereal and ithreads are covered as
+    the plan says.
+  - The Perl runner (51 tests) passes: every shared case (refused codes as
+    the code, other errors as -1), the leak rules, fork, and a pure-Perl
+    memory scan. The scan reads each chunk into one buffer and inverts it
+    in place, so it leaves no copies of its own.
+  - Known, documented limits: copying `$$ref`, or matching a regex with
+    captures against it, makes unwipeable copies.
