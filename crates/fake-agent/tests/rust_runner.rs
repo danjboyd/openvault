@@ -30,7 +30,8 @@ fn connect(sock: &Path) -> Result<Client, Error> {
     {
         let me = format!(
             "{}\\{}",
-            std::env::var("USERDOMAIN").unwrap(),
+            // A local account; ssh sessions set USERDOMAIN to WORKGROUP.
+            std::env::var("COMPUTERNAME").unwrap(),
             std::env::var("USERNAME").unwrap()
         );
         Client::connect_owned_by(sock, &me)
