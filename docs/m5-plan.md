@@ -150,6 +150,17 @@ Windows. Compiled for Windows; not yet run (W4, W5). No I/O timeouts yet
 - The seven-rule tests from M4 step 0 get Windows variants, or are marked
   as not applicable with a reason.
 
+**Progress:** `memlock`'s Windows mapping: `VirtualAlloc`, `VirtualLock`
+(the working set grows when the quota is the problem), registered with
+`WerRegisterExcludedMemoryBlock`, wiped, then unregistered, unlocked and
+released. Any failed step refuses the buffer. What Windows dumps respect:
+Windows Error Reporting (crash reports and WER `LocalDumps`) skips the
+block; a debugger or `MiniDumpWriteDump` run by an administrator or
+`SYSTEM` reads it. WER keeps a limited number of exclusions (512 by the
+SDK's constant), fewer than the agent cache's 4096 entries, so on Windows
+a busy agent can hit "out of locked memory" before its cache is full: to
+measure on the host (W4). Compiled for Windows; not yet run.
+
 ### 5. Windows service
 
 Design: [`m5-service.md`](m5-service.md) (service account and token,
@@ -170,8 +181,7 @@ mitigations, fail closed), `platform_win::fs` (protected-DACL state
 directory and files, used by the agent's identity store), and
 `win_main.rs` (`enroll`, `install`, `uninstall`, `run [-D]`, `service`).
 The shared CLI moved to `cli.rs`; the Unix smoke test still passes.
-Compiled for Windows; not yet run (W4). Still missing: step 4 (locked
-memory), so the agent's cache fails closed on Windows until it lands.
+Compiled for Windows; not yet run (W4). Locked memory (step 4) is in as well.
 
 ### 6. Client libraries on Windows and the acceptance run
 

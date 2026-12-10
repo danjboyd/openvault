@@ -29,3 +29,8 @@ zeroize = { version = "1.9.2", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.191", default-features = false }
+
+# VirtualAlloc/VirtualLock, working-set growth and WER dump exclusion.
+# Already in the tree (see DEPENDENCIES.md).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_System_ErrorReporting", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }

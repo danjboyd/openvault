@@ -7,9 +7,11 @@
 //!   data shares its pages;
 //! - is locked into RAM (`mlock`), so it is never written to swap;
 //! - is excluded from core dumps (`MADV_DONTDUMP` on Linux, `MAP_CONCEAL` on
-//!   OpenBSD);
+//!   OpenBSD; on Windows from Windows Error Reporting dumps, which is all
+//!   Windows offers: a debugger or `MiniDumpWriteDump` by an administrator
+//!   still reads it);
 //! - reads as zeros in a forked child (`MADV_WIPEONFORK` on Linux,
-//!   `minherit(MAP_INHERIT_ZERO)` on OpenBSD);
+//!   `minherit(MAP_INHERIT_ZERO)` on OpenBSD; Windows has no fork);
 //! - is wiped with a non-elidable zeroize before it is unlocked and unmapped.
 //!
 //! Fail closed: if any of those steps fails, construction returns an error
@@ -20,7 +22,7 @@
 //! `mlock`/`munlock`. Those are redundant then, and OpenBSD's `pledge(2)`
 //! allows them under no promise, so a pledged process must not call them.
 
-#![cfg_attr(not(unix), forbid(unsafe_code))]
+#![cfg_attr(not(any(unix, windows)), forbid(unsafe_code))]
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +37,7 @@ pub fn process_memory_locked() {
     PROCESS_LOCKED.store(true, Ordering::SeqCst);
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn per_buffer_lock() -> bool {
     !PROCESS_LOCKED.load(Ordering::SeqCst)
 }
@@ -291,12 +293,172 @@ mod sys {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod sys {
+    //! Windows (docs/m5-plan.md step 4): `VirtualAlloc` + `VirtualLock`,
+    //! the working set raised when the lock needs it, and the block
+    //! excluded from Windows Error Reporting dumps. No fork on Windows, so
+    //! no wipe-on-fork.
+    use super::Error;
+    use core::ptr::NonNull;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{ERROR_WORKING_SET_QUOTA, GetLastError};
+    use windows_sys::Win32::System::ErrorReporting::{
+        WerRegisterExcludedMemoryBlock, WerUnregisterExcludedMemoryBlock,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualLock, VirtualUnlock,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+    };
+
+    /// Serialises working-set growth between threads.
+    static GROW: Mutex<()> = Mutex::new(());
+
+    pub(super) struct Mapping {
+        ptr: NonNull<u8>,
+        map_len: usize,
+        locked: bool,
+        excluded: bool,
+    }
+
+    // SAFETY: the mapping is owned exclusively by this value; the raw
+    // pointer is never shared outside the borrow rules enforced by the
+    // slice accessors.
+    unsafe impl Send for Mapping {}
+    // SAFETY: shared access only hands out `&[u8]`; mutation needs `&mut self`.
+    unsafe impl Sync for Mapping {}
+
+    fn page_size() -> Result<usize, Error> {
+        let mut si = SYSTEM_INFO::default();
+        // SAFETY: fills the structure; no preconditions.
+        unsafe { GetSystemInfo(&raw mut si) };
+        usize::try_from(si.dwPageSize)
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or(Error::Map)
+    }
+
+    /// Lock `[ptr, ptr+len)`, growing the working set once if Windows
+    /// says the quota is the problem.
+    fn lock(ptr: *const core::ffi::c_void, len: usize) -> Result<(), Error> {
+        // SAFETY: the range is our own committed allocation.
+        if unsafe { VirtualLock(ptr, len) } != 0 {
+            return Ok(());
+        }
+        // SAFETY: reads this thread's last error.
+        if unsafe { GetLastError() } != ERROR_WORKING_SET_QUOTA {
+            return Err(Error::Lock);
+        }
+        let _g = GROW.lock().map_err(|_| Error::Lock)?;
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: the current-process pseudo-handle; out pointers.
+        let p = unsafe { GetCurrentProcess() };
+        // SAFETY: as above.
+        if unsafe { GetProcessWorkingSetSize(p, &raw mut min, &raw mut max) } == 0 {
+            return Err(Error::Lock);
+        }
+        let grow = len.checked_mul(2).ok_or(Error::TooLarge)?;
+        let (min, max) = (
+            min.checked_add(grow).ok_or(Error::TooLarge)?,
+            max.checked_add(grow).ok_or(Error::TooLarge)?,
+        );
+        // SAFETY: as above; only ever grows.
+        if unsafe { SetProcessWorkingSetSize(p, min, max) } == 0 {
+            return Err(Error::Lock);
+        }
+        // SAFETY: as for the first VirtualLock.
+        if unsafe { VirtualLock(ptr, len) } == 0 {
+            return Err(Error::Lock);
+        }
+        Ok(())
+    }
+
+    impl Mapping {
+        pub(super) fn new(len: usize) -> Result<Self, Error> {
+            let ps = page_size()?;
+            let map_len = len
+                .checked_add(ps - 1)
+                .map(|n| n / ps * ps)
+                .ok_or(Error::TooLarge)?;
+            let wer_len = u32::try_from(map_len).map_err(|_| Error::TooLarge)?;
+            // SAFETY: a fresh private allocation with no address hint; the
+            // result is checked for null before use.
+            let raw = unsafe {
+                VirtualAlloc(
+                    core::ptr::null(),
+                    map_len,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            let ptr = NonNull::new(raw.cast::<u8>()).ok_or(Error::Map)?;
+            // From here on, Drop releases on any early return.
+            let mut mapping = Self {
+                ptr,
+                map_len,
+                locked: false,
+                excluded: false,
+            };
+            if super::per_buffer_lock() {
+                lock(raw, map_len)?;
+                mapping.locked = true;
+            }
+            // SAFETY: the range is exactly our allocation. WER keeps only
+            // the address; Drop unregisters it before the release.
+            if unsafe { WerRegisterExcludedMemoryBlock(raw, wer_len) } < 0 {
+                return Err(Error::Advise);
+            }
+            mapping.excluded = true;
+            Ok(mapping)
+        }
+
+        pub(super) fn slice(&self, len: usize) -> &[u8] {
+            let len = len.min(self.map_len);
+            // SAFETY: ptr is valid for map_len bytes, committed and
+            // zero-filled by VirtualAlloc, and len <= map_len.
+            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), len) }
+        }
+
+        pub(super) fn slice_mut(&mut self, len: usize) -> &mut [u8] {
+            let len = len.min(self.map_len);
+            // SAFETY: as for `slice`, and `&mut self` guarantees exclusivity.
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
+        }
+
+        pub(super) fn whole_mut(&mut self) -> &mut [u8] {
+            self.slice_mut(self.map_len)
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            let raw = self.ptr.as_ptr().cast::<core::ffi::c_void>();
+            // SAFETY: our own allocation, released exactly once, after
+            // LockedBuf's Drop has wiped it. Failures can't be handled
+            // here.
+            unsafe {
+                if self.excluded {
+                    WerUnregisterExcludedMemoryBlock(raw);
+                }
+                if self.locked {
+                    VirtualUnlock(raw, self.map_len);
+                }
+                VirtualFree(raw, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod sys {
     use super::Error;
 
-    /// Windows support (`VirtualAlloc` + `VirtualLock`) arrives with M5.
-    /// Until then construction fails closed.
+    /// No implementation for this platform: construction fails closed.
     pub(super) struct Mapping;
 
     #[allow(clippy::unused_self, reason = "same signatures as the Unix mapping")]

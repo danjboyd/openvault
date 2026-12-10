@@ -934,6 +934,7 @@ name = "openvault-memlock"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

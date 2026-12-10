@@ -902,3 +902,19 @@ behind its seam until the owner decides otherwise.
   - The state directory and files get a protected DACL from SDDL, built
     from the process's own account, so the same code serves the service
     account and a console test run.
+
+- **N38. Locked memory on Windows (M5 step 4, 2026-12-10).**
+  - `memlock` on Windows: `VirtualAlloc`, `VirtualLock` (growing the
+    working set once on `ERROR_WORKING_SET_QUOTA`; the service holds
+    `SeIncreaseWorkingSetPrivilege` for that), then
+    `WerRegisterExcludedMemoryBlock`. Any failure refuses the buffer
+    (fail closed), as on Unix.
+  - Honest limits: only Windows Error Reporting respects the exclusion;
+    an administrator's debugger or `MiniDumpWriteDump` still reads the
+    pages (on Unix, root can read process memory too). There's no fork,
+    so wipe-on-fork doesn't apply; the C library's pid guard is inert.
+  - WER caps exclusions (512 by the SDK constant), below the agent
+    cache's 4096 entries. Kept fail-closed rather than skipping the
+    exclusion; the real limit gets measured on the Windows host (W4), and
+    the fix if it bites is one excluded arena for the cache, not weaker
+    buffers.
