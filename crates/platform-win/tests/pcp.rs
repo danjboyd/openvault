@@ -57,6 +57,13 @@ fn pcp_back_end_end_to_end() {
     assert_eq!(&t.0.unseal_seed().unwrap()[..], &seed);
 
     let [ek_pub, ak_pub, ident_pub] = t.0.publics().unwrap();
+    let hex = |b: &[u8]| b.iter().fold(String::new(), |mut s, x| {
+        use core::fmt::Write;
+        let _ = write!(s, "{x:02x}");
+        s
+    });
+    eprintln!("ak public: {}", hex(&ak_pub));
+    eprintln!("ident public: {}", hex(&ident_pub));
     let ek = Public::decode(&ek_pub).unwrap();
     let ak = Public::decode(&ak_pub).unwrap();
     let ident = Public::decode(&ident_pub).unwrap();
