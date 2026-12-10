@@ -1,0 +1,31 @@
+#!/bin/ksh
+#
+# rc.d script for vault-agent (install as /etc/rc.d/vault_agent, mode 0555).
+#
+#   groupadd _vaultclients            # apps that may fetch secrets join it
+#   install -d -m 0750 -g _vaultclients /var/run/vault-agent
+#   rcctl enable vault_agent
+#   rcctl set vault_agent flags "-H vault.example.org:8443 -N vault.example.org -c /etc/vault-agent/ca.crt"
+#   rcctl start vault_agent
+#
+# Enroll first: echo CODE | vault-agent ... enroll ID
+# The agent runs as root (it locks all its memory), then pledges
+# "stdio inet dns unix getpw" and gives up all filesystem access.
+
+daemon="/usr/local/sbin/vault-agent"
+daemon_flags="-H vault.example.org:8443 -N vault.example.org -c /etc/vault-agent/ca.crt"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=NO
+
+rc_pre() {
+	install -d -m 0750 -g _vaultclients /var/run/vault-agent
+}
+
+rc_start() {
+	rc_exec "${daemon} ${daemon_flags} -d /var/db/vault-agent -s /var/run/vault-agent/agent.sock run"
+}
+
+rc_cmd $1
