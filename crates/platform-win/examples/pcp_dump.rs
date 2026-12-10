@@ -20,14 +20,15 @@
 fn main() {
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_OPAQUE_KEY_BLOB, BCRYPT_RSA_ALGORITHM, BCryptBuffer,
-        BCryptBufferDesc, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_CLAIM_PLATFORM,
-        NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PCP_EKPUB_PROPERTY,
-        NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
+        BCryptBufferDesc, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT,
+        NCRYPT_CLAIM_PLATFORM, NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG,
+        NCRYPT_PCP_EKPUB_PROPERTY, NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
         NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, NCRYPT_PCP_RSA_SCHEME_PROPERTY,
-        NCRYPT_SILENT_FLAG, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
-        NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK, NCryptCreateClaim, NCryptCreatePersistedKey,
-        NCryptDeleteKey, NCryptExportKey, NCryptFinalizeKey, NCryptGetProperty, NCryptOpenKey,
-        NCryptOpenStorageProvider, NCryptSetProperty,
+        NCRYPT_SILENT_FLAG, NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE,
+        NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK,
+        NCryptCreateClaim, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey,
+        NCryptFinalizeKey, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
+        NCryptSetProperty,
     };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut prov = 0usize;
