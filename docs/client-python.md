@@ -27,7 +27,8 @@ with vaultclient.fetch("db/prod/password") as s:
   executor.
 - `vaultclient.harden_process()` turns off core dumps and, on Linux,
   `/proc` access to this process's memory by other processes of the same
-  user. Call it early.
+  user. Call it early. On Windows it raises `NotImplementedError`: there
+  is no per-process core-dump limit to set.
 
 ## Errors
 

@@ -385,6 +385,7 @@ fn fetch_async<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> 
 /// Make this process harder to read secrets from: no core dumps, and (on
 /// Linux) not dumpable, so other processes of the same user can't attach
 /// to it or read its memory through /proc.
+#[cfg(unix)]
 #[pyfunction]
 #[allow(unsafe_code, reason = "two libc calls")]
 fn harden_process() -> PyResult<()> {
@@ -408,6 +409,16 @@ fn harden_process() -> PyResult<()> {
         }
     }
     Ok(())
+}
+
+/// Windows has no per-process core-dump switch to turn off here, so this
+/// raises rather than pretend; see docs/client-python.md.
+#[cfg(not(unix))]
+#[pyfunction]
+fn harden_process() -> PyResult<()> {
+    Err(pyo3::exceptions::PyNotImplementedError::new_err(
+        "harden_process: not available on Windows (no core-dump limit to set)",
+    ))
 }
 
 /// Fetch secrets from the local vault-agent into locked memory.
