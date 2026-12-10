@@ -35,7 +35,9 @@ vaultd init -d /var/vaultd -k 3 -n 5 -s vault.example.org,10.0.0.5 \
 - `-s`: the names and addresses clients use to reach the vault, which go
   into the TLS server certificate.
 - `-a NAME=SPKI`: issues an admin client certificate per admin into `-o`,
-  alongside `ca.crt`.
+  alongside `ca.crt`, and lists them as the vault's admins. Give at least
+  three: deleting, changing policy and changing admins need two different
+  admins, and an admin can be removed only while two others remain.
 
 `init` prints five `share N: <hex>` lines once. Give each to a different
 holder, then clear the terminal. The data directory is mode 0700 and every
@@ -77,9 +79,11 @@ export OPENVAULT_ADDR=vault.example.org:8443 OPENVAULT_NAME=vault.example.org \
 | `vaultctl status` | `sealed` or `unsealed`, and the signed-root counter |
 | `echo <hex> \| vaultctl unseal` | Submit one share; after k distinct shares the vault unseals |
 | `printf %s "$VALUE" \| vaultctl put app/db/password` | Store a new version (value read from stdin, never argv) |
-| `vaultctl get app/db/password [VERSION]` | Print the latest or a given version to stdout (needs `serve -g`) |
+| `vaultctl get app/db/password [VERSION]` | Ask for a break-glass read (needs `serve -g`; two-person since M3). Once a second admin approves, `vaultctl get --op OPID app/db/password` prints it, for the admin who asked, once |
 | `vaultctl list [PREFIX]` | Names and latest versions |
-| `vaultctl delete app/db/password` | Tombstone the name (old versions stay readable by version) |
+| `vaultctl delete app/db/password` | Ask to tombstone the name (two-person since M3); old versions stay readable by version |
+| `vaultctl ops`, `vaultctl approve OPID` | List operations waiting for a second admin; approve one (a different admin) |
+| `vaultctl admin list`, `admin add NAME SPKI`, `admin remove NAME` | The admin allowlist; add and remove are two-person (M3) |
 
 While sealed, the vault answers only `status` and `unseal`. Errors print as
 `vault error N`. The codes are in `crates/proto` (`3` not found, `4` sealed,

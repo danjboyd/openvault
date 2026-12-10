@@ -22,8 +22,16 @@ secret "db/prod/password" {
 ```
 
 ```sh
-vaultctl policy policy.conf      # signed with your admin key; the keeper checks it
+vaultctl policy policy.conf      # signed with your admin key; prints an operation ID
 printf '%s' "$PW" | vaultctl put db/prod/password
+```
+
+A policy push is a two-person operation (M3, DECISIONS N23). A second,
+different admin reviews it and approves it within 24 hours:
+
+```sh
+vaultctl ops                     # ID, who asked, and which grants change
+vaultctl approve OPID            # as bob; signs exactly what ops showed
 ```
 
 `app` is the executable path the agent reports (Linux only; elsewhere a
@@ -55,12 +63,12 @@ The operator reads the fingerprint to the admin, who approves that exact key:
 
 ```sh
 vaultctl pending                 # shows the same fingerprint
-vaultctl approve "$ID" 2a59f573:548d0c43:2bb533f4:e41363dc web01
+vaultctl enroll approve "$ID" 2a59f573:548d0c43:2bb533f4:e41363dc web01
 ```
 
 Give the hostname (and tier, if not T3) you enrolled: the signature covers
 them, so the vault refuses if the enrollment was altered on the way.
-`approve` also refuses if the vault holds a different key for that
+`enroll approve` also refuses if the vault holds a different key for that
 enrollment (someone raced the code). Revoke a host with `vaultctl revoke ID`: its
 connected agent purges its cache at once and every later request fails.
 
