@@ -19,6 +19,12 @@
 
 #include "vaultclient.h"
 
+#ifdef _WIN32
+/* Windows has no explicit_bzero; SecureZeroMemory is its non-elided wipe. */
+#include <windows.h>
+#define explicit_bzero(p, n) SecureZeroMemory((p), (n))
+#endif
+
 struct cb_ctx {
 #ifdef MULTIPLICITY
 	PerlInterpreter	*perl;	/* threaded perls: the calling interpreter */

@@ -12,7 +12,7 @@ my $inc = $ENV{OPENVAULT_INCLUDE} || '../client-ffi/include';
 # On Windows (Strawberry Perl's gcc), link the DLL itself: the MSVC
 # toolchain's vaultclient.lib is a static library for MSVC, not for gcc.
 my @link = $^O eq 'MSWin32'
-    ? (LIBS => ["-L$lib -l:vaultclient.dll"])
+    ? (MYEXTLIB => "$lib/vaultclient.dll")
     : (LIBS => ["-L$lib -lvaultclient"],
        LDDLFLAGS => "$Config{lddlflags} -Wl,-rpath,$lib");
 
