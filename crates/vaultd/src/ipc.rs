@@ -642,6 +642,123 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// How the fake logger fails on its first append.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Crash {
+        /// The write fails and the logger says so.
+        ErrReply,
+        /// The logger dies before writing.
+        BeforeWrite,
+        /// The logger writes and fsyncs, then dies before answering.
+        AfterWrite,
+    }
+
+    /// A logger over the real file that fails its first append as `crash`.
+    fn failing_logger(dir: &std::path::Path, io: UnixStream, crash: Crash) {
+        use crate::audit::chan::{E_IO, L_APPEND, L_HEAD, R_ERR, R_OK};
+        let mut log = crate::audit::file::AuditFile::open(dir).unwrap();
+        let mut chan = Channel::new(io);
+        while let Some((op, body)) = chan.recv().unwrap() {
+            match op {
+                L_HEAD => {
+                    let h = log.head();
+                    let mut out = Vec::new();
+                    put_u64(&mut out, h.next_seq);
+                    out.extend_from_slice(&h.prev);
+                    chan.send(R_OK, &out).unwrap();
+                }
+                L_APPEND => match crash {
+                    Crash::ErrReply => chan.send(R_ERR, &[E_IO]).unwrap(),
+                    Crash::BeforeWrite => return,
+                    Crash::AfterWrite => {
+                        let (st, _) = crate::audit::Stored::decode_prefix(&body).unwrap().unwrap();
+                        log.append(&st).unwrap();
+                        return;
+                    }
+                },
+                _ => panic!("unexpected logger op {op}"),
+            }
+        }
+    }
+
+    /// What the frontend got, and how the keeper ended.
+    type Outcome = (Result<Zeroizing<Vec<u8>>, IpcError>, Result<(), IpcError>);
+
+    /// One admin status request through a keeper whose logger is `logger`;
+    /// returns the frontend's result and the keeper's.
+    fn status_through(
+        dir: &std::path::Path,
+        logger: impl FnOnce(UnixStream) + Send + 'static,
+    ) -> Outcome {
+        let (k_log, l_end) = UnixStream::pair().unwrap();
+        let (k_front, f_end) = UnixStream::pair().unwrap();
+        let lt = std::thread::spawn(move || logger(l_end));
+        let d = dir.to_path_buf();
+        let kt = std::thread::spawn(move || {
+            let mut state =
+                State::Sealed(SealedVault::open(&d).unwrap(), crate::agents::Agents::new());
+            let mut rec = Recorder::open(crate::audit::chan::LoggerClient::new(k_log)).unwrap();
+            serve_keeper(&mut Channel::new(k_front), &mut state, &mut rec, || 7)
+        });
+        let req = VaultMsg::AdminStatus(proto::vault::AdminSimple {
+            request_id: [9; 16],
+        });
+        let mut front = KeeperClient::new(f_end);
+        let got = front.admin("alice", &req.encode_frame().unwrap());
+        drop(front);
+        let kept = kt.join().unwrap();
+        lt.join().unwrap();
+        (got, kept)
+    }
+
+    /// The keeper never releases a reply the log hasn't durably taken: a
+    /// failed write, a logger that dies before writing, and one that dies
+    /// after writing but before answering all withhold the reply and stop
+    /// the keeper. The log is never left out of chain, and a restarted
+    /// logger carries on from what was written.
+    #[test]
+    fn keeper_withholds_replies_the_logger_did_not_confirm() {
+        for crash in [Crash::ErrReply, Crash::BeforeWrite, Crash::AfterWrite] {
+            let r: [u8; 8] = crypto::rng::array();
+            let dir = std::env::temp_dir().join(format!("ov-crash-{}", u64::from_be_bytes(r)));
+            drop(service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap());
+
+            let d = dir.clone();
+            let (got, kept) = status_through(&dir, move |io| failing_logger(&d, io, crash));
+            assert!(got.is_err(), "{crash:?}: a reply was released");
+            assert_eq!(kept, Err(IpcError::Io), "{crash:?}: keeper didn't stop");
+
+            let written = crate::audit::file::AuditFile::open(&dir)
+                .unwrap()
+                .head()
+                .next_seq;
+            assert_eq!(written, u64::from(crash == Crash::AfterWrite), "{crash:?}");
+
+            // Restart with a real logger: the chain carries on and verifies.
+            let d = dir.clone();
+            let (got, kept) = status_through(&dir, move |io| {
+                let mut log = crate::audit::file::AuditFile::open(&d).unwrap();
+                crate::audit::chan::serve_logger(&mut Channel::new(io), &mut log).unwrap();
+            });
+            assert!(got.is_ok(), "{crash:?}: {got:?}");
+            assert_eq!(kept, Ok(()));
+            let bytes = std::fs::read(dir.join("audit").join("log")).unwrap();
+            let audit = crypto::sign::DualPublicKey::decode(
+                &std::fs::read(dir.join(crate::audit::AUDIT_PUB)).unwrap(),
+            )
+            .unwrap();
+            let root = crate::adminseal::KeeperPub::decode(
+                &std::fs::read(dir.join(crate::adminseal::KEEPER_PUB)).unwrap(),
+            )
+            .unwrap()
+            .root;
+            let (report, torn) = crate::audit::verify_file(&bytes, &audit, &root).unwrap();
+            assert!(!torn);
+            assert_eq!(report.entries, written + 1, "{crash:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn malformed_frames_are_refused() {
         let (a, mut b) = UnixStream::pair().unwrap();

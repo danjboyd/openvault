@@ -92,9 +92,13 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
   and `vaultctl audit check LOG`, with `audit.pub` written at init and
   copied by `init -o` (the collector, piece 1, uses the same check).
   Tested at every truncation point and against a changed byte (unit
-  tests, and the M2 smoke). Still to do for piece 0: crash tests at each
-  logger step (killed between write and fsync, and between the logger's
-  fsync and the keeper's reply).
+  tests, and the M2 smoke). Crash tests are done: a write that fails, a
+  logger that dies before writing, and one that dies after its fsync but
+  before answering all withhold the reply and stop the keeper; a
+  restarted logger carries the chain on and the log verifies
+  (`ipc::tests::keeper_withholds_replies_the_logger_did_not_confirm`;
+  checked against a mutant that replies first). A write torn mid-entry is
+  cut at reopen (`audit::file` tests). Piece 0 is done.
 
 ### 1. Shipping and the collector
 

@@ -21,14 +21,14 @@ use proto::Reader;
 use proto::codec::{put_u32, put_u64};
 use std::io::{Read, Write};
 
-const L_APPEND: u8 = 1;
-const L_HEAD: u8 = 2;
+pub(crate) const L_APPEND: u8 = 1;
+pub(crate) const L_HEAD: u8 = 2;
 const L_READ: u8 = 3;
-const R_OK: u8 = 0x80;
-const R_ERR: u8 = 0x81;
+pub(crate) const R_OK: u8 = 0x80;
+pub(crate) const R_ERR: u8 = 0x81;
 
 const E_REFUSED: u8 = 1;
-const E_IO: u8 = 2;
+pub(crate) const E_IO: u8 = 2;
 
 /// Most entries one `READ` returns.
 pub const MAX_READ: u32 = 512;
