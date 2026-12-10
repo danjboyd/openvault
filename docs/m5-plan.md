@@ -141,6 +141,10 @@ activates through PCP.
 
 ### 5. Windows service
 
+Design: [`m5-service.md`](m5-service.md) (service account and token,
+process mitigations, file and key ACLs, the PCP keys and the sealed
+seed, the pipe).
+
 - A Windows service running as a virtual service account
   (`NT SERVICE\vault-agent`), with a restricted token, no interactive
   desktop, DEP and CFG on (linker flags), and an install and uninstall
