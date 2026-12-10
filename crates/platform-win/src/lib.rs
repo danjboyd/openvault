@@ -1,0 +1,25 @@
+//! vault-agent's key back end for Windows (spec § Platform key back ends:
+//! "Windows: identity key in the Platform Crypto Provider; KEM private key
+//! encrypted under a TPM-backed key"). Design: docs/m5-service.md.
+//!
+//! [`Pcp`] has the same methods as `platform_tpm::Tpm`, so the agent swaps
+//! one for the other by target. What the agent stores ([`platform_tpm::Blobs`])
+//! means something different here, because the PCP keeps its keys in its
+//! own machine store:
+//!
+//! | Field | On Windows |
+//! | --- | --- |
+//! | `ident.public`, `ak.public` | `TPMT_PUBLIC`, checked at every load |
+//! | `ident.private`, `ak.private` | the key's PCP name (`OpenVault-<tag>-…`) |
+//! | `seed.public` | the seed key's PCP name |
+//! | `seed.private` | the X-Wing seed, RSA-OAEP-SHA256 encrypted to the seed key |
+//!
+//! [`blob`] parses the byte layouts the PCP returns and builds without
+//! Windows, so its tests run everywhere.
+
+pub mod blob;
+
+#[cfg(windows)]
+mod pcp;
+#[cfg(windows)]
+pub use pcp::Pcp;

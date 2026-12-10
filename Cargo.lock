@@ -865,6 +865,7 @@ dependencies = [
  "openvault-crypto",
  "openvault-memlock",
  "openvault-platform-tpm",
+ "openvault-platform-win",
  "openvault-proto",
  "openvault-sandbox",
  "openvault-vaultd",
@@ -941,6 +942,16 @@ dependencies = [
  "openvault-crypto",
  "openvault-proto",
  "tss-esapi",
+ "zeroize",
+]
+
+[[package]]
+name = "openvault-platform-win"
+version = "0.0.1"
+dependencies = [
+ "openvault-platform-tpm",
+ "openvault-proto",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

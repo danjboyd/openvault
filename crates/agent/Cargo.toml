@@ -27,5 +27,8 @@ openvault-vaultd = { path = "../vaultd" }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
+[target.'cfg(windows)'.dependencies]
+openvault-platform-win = { path = "../platform-win" }
+
 [dev-dependencies]
 openvault-client = { path = "../client" }

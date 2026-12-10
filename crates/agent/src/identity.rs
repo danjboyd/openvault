@@ -18,6 +18,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+/// The TPM back end for this target: the Platform Crypto Provider on
+/// Windows (`platform_win`), `tss-esapi` elsewhere (`platform_tpm`, which
+/// fails closed where there is no TPM stack).
+#[cfg(windows)]
+type Tpm = platform_win::Pcp;
+#[cfg(not(windows))]
+type Tpm = platform_tpm::Tpm;
+
 const ID_FILE: &str = "enrollment";
 const IDENT_FILE: &str = "identity.key";
 const KEM_FILE: &str = "kem.seed";
@@ -26,7 +34,7 @@ const TCTI_FILE: &str = "tcti";
 
 /// A TPM-resident identity key.
 pub struct TpmKey {
-    tpm: Mutex<platform_tpm::Tpm>,
+    tpm: Mutex<Tpm>,
     point: [u8; 65],
     blobs: platform_tpm::Blobs,
     tcti: String,
@@ -43,7 +51,7 @@ impl core::fmt::Debug for TpmKey {
 impl TpmKey {
     /// Run `f` on the TPM. A poisoned lock means a thread panicked mid
     /// command; the TPM state is still sound, so carry on.
-    fn with<T>(&self, f: impl FnOnce(&mut platform_tpm::Tpm) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut Tpm) -> T) -> T {
         let mut g = self
             .tpm
             .lock()
@@ -259,7 +267,7 @@ impl Identity {
     /// [`AgentError::State`] if the TPM can't be used; [`AgentError::Crypto`].
     pub fn generate_tpm(id: [u8; 16], tcti: &str) -> Result<Self, AgentError> {
         let kem = AgentKemSecret::generate().map_err(|_| AgentError::Crypto)?;
-        let mut tpm = platform_tpm::Tpm::open(tcti).map_err(tpm_err)?;
+        let mut tpm = Tpm::open(tcti).map_err(tpm_err)?;
         let blobs = tpm.provision(kem.expose_seed()).map_err(tpm_err)?;
         let point = tpm.ident_point().map_err(tpm_err)?;
         Ok(Self {
@@ -322,7 +330,7 @@ impl Identity {
             let tcti = String::from_utf8(read(TCTI_FILE)?.to_vec())
                 .map_err(|_| AgentError::State("bad tcti file".into()))?;
             let blobs = platform_tpm::Blobs::decode(&read(TPM_FILE)?).map_err(tpm_err)?;
-            let mut tpm = platform_tpm::Tpm::open(tcti.trim()).map_err(tpm_err)?;
+            let mut tpm = Tpm::open(tcti.trim()).map_err(tpm_err)?;
             tpm.load(&blobs).map_err(tpm_err)?;
             let seed = tpm.unseal_seed().map_err(tpm_err)?;
             let kem = AgentKemSecret::from_seed(&seed).map_err(|_| AgentError::Crypto)?;

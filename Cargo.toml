@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/crypto", "crates/memlock", "crates/vaultd", "crates/vaultctl", "crates/sandbox", "crates/agent", "crates/client", "crates/client-ffi", "crates/fake-agent", "crates/client-py", "crates/platform-tpm"]
+members = ["crates/proto", "crates/crypto", "crates/memlock", "crates/vaultd", "crates/vaultctl", "crates/sandbox", "crates/agent", "crates/client", "crates/client-ffi", "crates/fake-agent", "crates/client-py", "crates/platform-tpm", "crates/platform-win"]
 
 [workspace.package]
 version = "0.0.1"

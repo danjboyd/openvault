@@ -837,3 +837,35 @@ behind its seam until the owner decides otherwise.
   - New tests: Perl `exit` in the callback (exit code kept, alias
     detached before END), the NUL name, a nested `withBytes:`, and the
     last reference dropped inside the block.
+
+- **N35. Windows key back end, `crates/platform-win` (M5 step 1,
+  2026-12-10).** Design: docs/m5-service.md.
+  - `platform_win::Pcp` has `platform_tpm::Tpm`'s methods; the agent picks
+    one by target (`type Tpm` in identity.rs), so nothing else in the
+    agent changes. `Pcp::event_log` and `Pcp::platform_claim` are extra,
+    for the evidence wiring still to come.
+  - The PCP keeps keys in its machine store, so the stored `Blobs` hold
+    names, not TPM-wrapped keys: `ident`/`ak` = (`TPMT_PUBLIC`, PCP name),
+    `seed` = (PCP name, RSA-OAEP-SHA256 ciphertext of the X-Wing seed).
+    `load` re-reads both public areas and refuses a key swapped in under
+    the same name.
+  - The EK comes from the PCP as a `BCRYPT_RSAPUBLIC_BLOB`; its
+    `TPMT_PUBLIC` is rebuilt from the TCG default template L-1, which the
+    vault needs for the EK's name. A TPM whose EK isn't from that
+    template fails activation (closed).
+  - Layouts from the Windows SDK (RSA and ECC public blobs, P1363
+    signatures) are certain. The opaque key blob, the platform and key
+    attestation claims and the activation blob are documented only in
+    Microsoft's PCP toolkit; their parsers follow it, check every length
+    and magic, and are unverified until the Windows host (W2). A wrong
+    layout refuses enrollment; it can't weaken a check, because the vault
+    verifies every structure and signature itself.
+  - **Open point for the host:** the AK is created as a P-256 PCP
+    identity key, because the vault verifies ECDSA AK signatures only. If
+    the PCP makes only RSA identity keys, the vault needs RSA AK
+    verification (RSASSA with SHA-256, through aws-lc-rs: no new crypto),
+    a change I'd make then rather than now.
+  - Not yet: the keys' security descriptors (service SID, with the
+    service work), and wiring the event log into the evidence message.
+  - `windows-sys` 0.61.2 becomes a direct, Windows-only dependency
+    (DEPENDENCIES.md); no new crate.
