@@ -147,6 +147,13 @@ It is changed only through a two-person operation, and checked by the
 keeper on every admin signature and by the frontend at TLS. Removing an
 admin takes effect at once.
 
+### 9. Linux sandbox (carried over from M2, DECISIONS N18)
+
+seccomp allowlists and Landlock rules for vaultd's children and for
+vault-agent, the Linux half of `crates/sandbox`, as the spec's process
+table lists them. Each process's allowlist is tested by a child that
+attempts one forbidden call and must be killed.
+
 ## Acceptance tests
 
 - **swtpm host enrolls at T1:** an integration test starts swtpm with a

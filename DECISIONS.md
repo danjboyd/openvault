@@ -299,3 +299,17 @@ behind its seam until the owner decides otherwise.
   4. Fixtures in `crates/proto/tests/fixtures/tpm/` were recorded from
      swtpm 0.7.1 with tpm2-tools 5.7. They hold public material only; the
      test CA's private keys were not kept.
+- **N18. M2 on Linux (2026-12-09).** `cargo test --release --workspace`
+  and `tools/m2-smoke/run.sh` pass on Debian 13 (Linux 6.12). Two findings:
+  1. Fixed: an unprivileged process under a finite `RLIMIT_MEMLOCK` could
+     `mlockall(MCL_FUTURE)` while small, count itself hardened, and then
+     fail with `EAGAIN` at its next large allocation (the agent died
+     starting a thread). `sandbox::lock_all_memory` now refuses on Linux
+     unless the process is root or the limit is unlimited. The systemd unit
+     already runs the agent as root with `LimitMEMLOCK=infinity`.
+  2. Open: vaultd and vault-agent have no Linux syscall or filesystem
+     sandbox yet. The spec asks for seccomp and Landlock on both, and
+     docs/m2-plan.md promised them for the agent. vaultd refuses to serve
+     unsandboxed without `-D`, so the Linux smoke runs with `SMOKE_DEV=1`.
+     This is due before Linux is called a supported server or agent
+     platform; it is tracked as an M3 item.

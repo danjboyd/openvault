@@ -3,6 +3,8 @@
 # vaultd serve (privsep), vaultctl enroll/approve/policy/rotate/revoke,
 # vault-agent enroll + run, and a C program linked against libvaultclient.
 # Usage: tools/m2-smoke/run.sh TARGETDIR   (after cargo build --release --workspace)
+# On Linux vaultd has no sandbox yet; set SMOKE_DEV=1 to serve with -D
+# (unsandboxed development mode, loopback only).
 set -eu
 B=${1:?target/release dir}
 R=$(cd "$(dirname "$0")" && pwd)
@@ -26,7 +28,8 @@ $SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
-$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT > $W/serve.log 2>&1 < /dev/null &"
+DEV=; [ "${SMOKE_DEV:-0}" = 1 ] && DEV=-D
+$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT $DEV > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
 grep '^share' init.out | sed -n 2p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal

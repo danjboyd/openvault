@@ -86,8 +86,32 @@ pub fn disable_core_dumps() -> Result<(), Error> {
 ///
 /// # Errors
 /// [`Error::MemLock`].
+///
+/// On Linux an unprivileged process under a finite `RLIMIT_MEMLOCK` is
+/// refused up front: `mlockall` would succeed while the process is small,
+/// and every later allocation past the limit (a thread stack, a buffer)
+/// would then fail with `EAGAIN`. Root (`CAP_IPC_LOCK`) is not bound by the
+/// limit; anyone else needs `LimitMEMLOCK=infinity`.
 #[cfg(unix)]
 pub fn lock_all_memory() -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` is a valid rlimit the kernel writes into; geteuid
+        // has no arguments.
+        let (rc, euid) = unsafe {
+            (
+                libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut lim),
+                libc::geteuid(),
+            )
+        };
+        if rc != 0 || (euid != 0 && lim.rlim_cur != libc::RLIM_INFINITY) {
+            return Err(Error::MemLock);
+        }
+    }
     // SAFETY: mlockall takes flags only and touches no Rust-managed memory.
     if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
         return Err(Error::MemLock);
