@@ -20,13 +20,14 @@ use windows_sys::Win32::Security::Cryptography::{
     NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PAD_OAEP_FLAG,
     NCRYPT_PCP_EKCERT_PROPERTY, NCRYPT_PCP_EKNVCERT_PROPERTY, NCRYPT_PCP_EKPUB_PROPERTY,
     NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
-    NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY, NCRYPT_SILENT_FLAG,
+    NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY, NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG,
     NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
     NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK, NCryptCreateClaim, NCryptCreatePersistedKey,
     NCryptDecrypt, NCryptDeleteKey, NCryptEncrypt, NCryptExportKey, NCryptFinalizeKey,
     NCryptFreeObject, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
     NCryptSetProperty, NCryptSignHash,
 };
+use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::System::TpmBaseServices::{TBS_TCGLOG_SRTM_CURRENT, Tbsi_Get_TCG_Log_Ex};
 use windows_sys::core::{HRESULT, PCWSTR};
 use zeroize::Zeroizing;
@@ -97,6 +98,23 @@ fn set_property(h: usize, name: PCWSTR, value: &[u8]) -> Result<()> {
     let n = u32::try_from(value.len()).map_err(|_| Error::InvalidInput)?;
     // SAFETY: `value` is `n` readable bytes for the call's duration.
     ok(unsafe { NCryptSetProperty(h, name, value.as_ptr(), n, NCRYPT_SILENT_FLAG) })
+}
+
+fn set_agent_acl(h: usize) -> Result<()> {
+    let (sd, size) = crate::sec::agent_object_sddl(false)
+        .and_then(|s| crate::sec::descriptor_sized(&s))
+        .map_err(|_| Error::Tpm)?;
+    // SAFETY: a self-relative descriptor of `size` bytes, alive for the
+    // call; the flags say only its DACL is applied.
+    ok(unsafe {
+        NCryptSetProperty(
+            h,
+            NCRYPT_SECURITY_DESCR_PROPERTY,
+            sd.0.cast::<u8>(),
+            size,
+            DACL_SECURITY_INFORMATION,
+        )
+    })
 }
 
 fn export(h: usize, blob_type: PCWSTR) -> Result<Vec<u8>> {
@@ -210,11 +228,16 @@ impl Pcp {
             )
         })?;
         let key = Handle(h);
-        // Not exportable: the PCP default, left as is.
-        if let Err(e) = setup(key.0).and_then(|()| {
-            // SAFETY: `key.0` is a key handle not yet finalized.
-            ok(unsafe { NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG) })
-        }) {
+        // Not exportable: the PCP default, left as is. Usable by SYSTEM,
+        // Administrators and the agent's service SID, named explicitly
+        // (enrollment runs as an administrator, the service as itself).
+        if let Err(e) = setup(key.0)
+            .and_then(|()| set_agent_acl(key.0))
+            .and_then(|()| {
+                // SAFETY: `key.0` is a key handle not yet finalized.
+                ok(unsafe { NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG) })
+            })
+        {
             key.delete();
             return Err(e);
         }

@@ -54,24 +54,36 @@ At start, before reading any key, the process turns on mitigations with
 
 ## Files
 
-The state directory is `%ProgramData%\OpenVault\agent`, created with a
-protected DACL (no inherited entries): full control for `SYSTEM` and the
-service SID, and read for `Administrators` (for support). It holds:
+The state directory is `%ProgramData%\OpenVault\agent`. Its objects get a
+protected DACL (no inherited entries), owner Administrators, full control
+for `SYSTEM`, Administrators and the service SID, named explicitly: never
+the account running the command, which during `enroll` is an
+administrator's own user. So `vault-agent install` comes first (it
+creates `NT SERVICE\vault-agent`), then `enroll`.
 
-- `id`: the enrollment ID;
-- `pcp.keys`: the names of the PCP keys (identity, AK, seed key);
-- `kem.sealed`: the X-Wing seed encrypted under the PCP seed key.
+Ordinary users can create folders under `%ProgramData%`, so the directory
+and its parent are opened without following reparse points and must be
+owned by `SYSTEM`, Administrators or `TrustedInstaller`; a folder or
+junction someone made first is refused. A missing parent is created with
+the same DACL; an existing parent is only checked, never re-permissioned.
+
+It holds:
+
+- `enrollment`: the enrollment ID;
+- `tpm.blobs`: the PCP key names and public areas, and the X-Wing seed
+  encrypted under the PCP seed key;
+- `tcti`: `pcp`.
 
 None of these is secret on its own: the private keys never leave the TPM.
-The Linux `write_private` and `private_dir` gain Windows versions that
-create files with this DACL, replacing today's fail-closed stubs.
+There are no software keys on Windows (`-t pcp` is the only choice): they
+would be files every process of an administrator could read.
 
 ## Keys in the Platform Crypto Provider
 
 All three are machine keys (`NCRYPT_MACHINE_KEY_FLAG`), created by
-`vault-agent enroll` and non-exportable. Their security descriptors
-(`NCRYPT_SECURITY_DESCR_PROPERTY`) grant use to `SYSTEM` and the service
-SID, and deletion to `Administrators` (for re-enrollment).
+`vault-agent enroll` and non-exportable. Before each is finalized its
+DACL (`NCRYPT_SECURITY_DESCR_PROPERTY`) is set to the same explicit list
+as the files: `SYSTEM`, Administrators and the service SID.
 
 | Key | Algorithm | PCP usage | Purpose |
 | --- | --- | --- | --- |
@@ -87,8 +99,8 @@ only encrypted to the TPM:
 
 - **seal:** `NCryptEncrypt` with the seed key, RSA-OAEP with SHA-256 (32
   bytes fits easily in 2048-bit OAEP);
-- **unseal:** at each start, `NCryptDecrypt` straight into a locked buffer
-  (memlock's Windows mapping), then the plaintext is never copied.
+- **unseal:** at each start, `NCryptDecrypt` into a zeroizing buffer that
+  the agent copies into locked memory and wipes, as on Linux.
 
 Not bound to PCRs: Windows updates change PCR values, and a seed that
 won't decrypt after Patch Tuesday would take the host offline. The
@@ -136,7 +148,9 @@ for every instance:
   and the agent's account; for `vault-clients` only read data, write
   data, read attributes, read control and synchronize (`0x120083`). Not
   `FILE_APPEND_DATA`, which on a pipe is the right to create an instance,
-  so clients can't add instances of their own;
+  so clients can't add instances of their own. The group is looked up
+  as `HOST\vault-clients` and must be a local group: on a domain-joined
+  host an unqualified name could resolve to a domain group or user;
 - `PIPE_REJECT_REMOTE_CLIENTS`;
 - `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance: the agent fails
   at start if anyone already holds the name. After that it always keeps
@@ -144,13 +158,17 @@ for every instance:
   out, so the name is never free while it runs.
 
 Each request's caller: the client's token, through
-`ImpersonateNamedPipeClient` (identification level is enough), then
-`RevertToSelf`; the process aborts if reverting fails. The token's user
+`ImpersonateNamedPipeClient` (identification level is enough), read with
+the effective-token pseudo-handle (no open, so no access check against
+the client token's DACL), then `RevertToSelf`; the process aborts if
+reverting fails. The token's user
 is the policy's `account` (`DOMAIN\name`). `GetNamedPipeClientProcessId`
 and `QueryFullProcessImageNameW` give the advisory `exe` and `app`, empty
 if Windows won't say.
 
-The client opens the pipe at identification level only (so the server
+The client opens only `\\.\pipe\…` names (a remote pipe could have any
+owner and would get our credentials over SMB), asks for exactly the
+rights the DACL grants (`0x120083`), and opens at identification level only (so the server
 can't act as the client) and, before sending anything, checks that the
 pipe object's **owner** is the agent's account
 (`$OPENVAULT_AGENT_ACCOUNT`, default `NT SERVICE\vault-agent`). A process
@@ -160,12 +178,28 @@ process with `GetNamedPipeServerProcessId`: an ordinary account can't
 open a service's process, but can read the owner of a pipe it may use
 (the DACL grants read control).
 
+Known limits:
+
+- The caller's `exe` is often empty: the service account usually can't
+  open another user's process. Policy rules naming an executable then
+  deny; on Windows, write policy by account. The PID is recorded at
+  connect, so a handle passed on is judged as the connecting process.
+- Any local user can hold the pipe name while the agent is stopped (for
+  example during the 5 s restart delay); the agent then refuses to start
+  until the name is free. Closed, but an outage.
+
 Known gap: synchronous pipe I/O has no timeout. A hung agent blocks the
 client, and a silent client holds one of the agent's 256 connection
 slots (only members of `vault-clients` can connect). Fix with overlapped
 I/O when the Windows host can test it.
 
 ## Open points for the Windows host
+
+- Which PCR bank the PCP quotes (there is no hash-algorithm parameter);
+  the vault accepts SHA-256 only, so a SHA-1 quote fails enrollment.
+- On a stop request the control handler calls `exit`, which runs DLL
+  detach under the loader lock while other threads may be in NCrypt or
+  TBS; if that misbehaves, signal the serving loop instead.
 
 - Whether a restricted service SID can use machine keys whose
   security descriptor names that SID (expected yes; W2 checks it).

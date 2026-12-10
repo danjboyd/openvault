@@ -12,9 +12,12 @@
 //!   always keeps one unconnected instance, so the name is never free while
 //!   it runs.
 //! * **Caller** ([`client_identity`]): the account comes from the client's
-//!   own token (`ImpersonateNamedPipeClient` at identification level, then
-//!   back to ourselves); the executable, advisory as on Linux, from the
-//!   client's process ID.
+//!   own token (`ImpersonateNamedPipeClient` at identification level, read
+//!   through the effective-token pseudo-handle, then back to ourselves).
+//!   The executable comes from the client's process ID, recorded once at
+//!   connect: the service account usually can't open another user's
+//!   process, so it is often empty, and a policy rule naming an
+//!   executable then denies. On Windows, write policy by account.
 //! * **Client** ([`connect`]): opens at identification level only (a
 //!   server can't act as the client), then checks that the pipe's owner is
 //!   the agent's account before sending anything. A process that created
@@ -29,8 +32,8 @@
 )]
 
 use crate::sec::{
-    Handle, Local, account_name, account_sid, descriptor, last, own_sid_string, sid_string,
-    token_user, wide,
+    Handle, Local, account_name, account_sid, descriptor, last, local_group_sid, own_sid_string,
+    sid_string, token_user, wide,
 };
 use core::ffi::c_void;
 use std::fs::File;
@@ -41,9 +44,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
-use windows_sys::Win32::Security::{
-    OWNER_SECURITY_INFORMATION, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-};
+use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, RevertToSelf, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
 };
@@ -53,8 +54,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, OpenProcess, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 /// The agent's pipe.
@@ -65,8 +65,29 @@ pub const DEFAULT_AGENT_ACCOUNT: &str = r"NT SERVICE\vault-agent";
 pub const DEFAULT_CLIENTS_GROUP: &str = "vault-clients";
 
 /// `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL |
-/// SYNCHRONIZE`: no `FILE_APPEND_DATA` (create a pipe instance).
+/// SYNCHRONIZE`: no `FILE_APPEND_DATA` (create a pipe instance). Granted
+/// to clients, and exactly what [`connect`] asks for (`READ_CONTROL` for
+/// the owner check).
+const CLIENT_ACCESS_MASK: u32 = 0x0012_0083;
 const CLIENT_ACCESS: &str = "0x120083";
+
+/// Only local pipes: for `\\host\pipe\…` a remote administrator could
+/// set any owner, and opening it would send our credentials over SMB.
+fn check_local_name(name: &str) -> io::Result<()> {
+    let prefix = r"\\.\pipe\";
+    let ok = name.len() > prefix.len()
+        && name
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix));
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name}: not a local pipe name (\\\\.\\pipe\\…)"),
+        ))
+    }
+}
 /// Pipe buffer sizes; a frame is at most 64 KiB plus header.
 const BUFFER: u32 = 1 << 16;
 
@@ -91,7 +112,8 @@ impl PipeServer {
     /// earlier agent, or a squatter).
     pub fn bind(name: &str, clients_group: &str) -> io::Result<Self> {
         let owner = own_sid_string()?;
-        let clients = sid_string(&account_sid(clients_group)?)?;
+        check_local_name(name)?;
+        let clients = sid_string(&local_group_sid(clients_group)?)?;
         // Deny first (canonical order); protected, so nothing inherits.
         let sd = descriptor(&format!(
             "O:{owner}D:P(D;;FA;;;NU)(A;;FA;;;SY)(A;;FA;;;{owner})(A;;{CLIENT_ACCESS};;;{clients})"
@@ -109,15 +131,18 @@ impl PipeServer {
         let h = self.pending.as_raw_handle();
         // SAFETY: an unconnected pipe instance we own; synchronous wait.
         let ok = unsafe { ConnectNamedPipe(h, core::ptr::null_mut()) };
-        // SAFETY: reads this thread's last error.
-        let connected = ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        // SAFETY: reads this thread's last error, before anything else.
+        let err = unsafe { GetLastError() };
+        let connected = ok != 0 || err == ERROR_PIPE_CONNECTED;
         // A fresh instance first, so the name is never without one.
         let next = create(&self.name, &self.sd, false)?;
         let conn = core::mem::replace(&mut self.pending, next);
         if connected {
             Ok(File::from(conn))
         } else {
-            Err(last())
+            Err(io::Error::from_raw_os_error(
+                i32::try_from(err).unwrap_or(i32::MAX),
+            ))
         }
     }
 }
@@ -177,20 +202,18 @@ pub fn client_identity(pipe: &File) -> io::Result<Peer> {
     if unsafe { ImpersonateNamedPipeClient(h) } == 0 {
         return Err(last());
     }
-    let mut t: HANDLE = core::ptr::null_mut();
-    // SAFETY: this thread is impersonating; open its token checked against
-    // our own context (`openasself`).
-    let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut t) };
-    let err = last();
+    // GetCurrentThreadEffectiveToken() (an inline function in the SDK
+    // headers): the pseudo-handle -6, which reads the impersonation token
+    // without opening it, so no access check against the client token's
+    // DACL (which usually doesn't name our service SID).
+    let effective: HANDLE = core::ptr::without_provenance_mut(usize::MAX - 5);
+    let user = token_user(effective);
     // SAFETY: ends the impersonation. If it fails this thread would go on
     // as the client: stop the process instead (fail closed).
     if unsafe { RevertToSelf() } == 0 {
         std::process::abort();
     }
-    if opened == 0 {
-        return Err(err);
-    }
-    let account = account_name(&token_user(&Handle(t))?)?;
+    let account = account_name(&user?)?;
     let mut pid = 0u32;
     // SAFETY: a connected server-side pipe handle; `pid` an out pointer.
     if unsafe { GetNamedPipeClientProcessId(h, &raw mut pid) } == 0 {
@@ -225,9 +248,12 @@ fn exe_path(pid: u32) -> String {
 /// I/O errors; [`io::ErrorKind::PermissionDenied`] if someone else owns
 /// the pipe.
 pub fn connect(name: &str, agent_account: &str) -> io::Result<File> {
+    check_local_name(name)?;
+    // Exactly the rights the pipe grants clients: `read(true)` and
+    // `write(true)` would ask for GENERIC_READ | GENERIC_WRITE, which
+    // includes rights clients don't have, and every open would fail.
     let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
+        .access_mode(CLIENT_ACCESS_MASK)
         .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(name)?;
     let expected = account_sid(agent_account)?;

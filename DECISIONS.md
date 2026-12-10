@@ -918,3 +918,29 @@ behind its seam until the owner decides otherwise.
     exclusion; the real limit gets measured on the Windows host (W4), and
     the fix if it bites is one excluded arena for the cache, not weaker
     buffers.
+
+- **N39. Independent review of the Windows code (2026-12-10).** Not yet
+  run on Windows; the review read the code against the Win32 contracts.
+  - **Fixed (high):** the client asked for `GENERIC_READ|GENERIC_WRITE`,
+    more than the pipe grants, so no client could connect; it now asks
+    for exactly `0x120083`. State files and PCP keys were permissioned
+    for whoever ran the command (an administrator during `enroll`), which
+    for software keys would have let every process of that admin read
+    them, and left the service unable to open anything: they now name
+    `SYSTEM`, Administrators and `NT SERVICE\vault-agent` explicitly
+    (install before enroll), and Windows refuses software keys.
+  - **Fixed (medium):** the caller's token is read through the
+    effective-token pseudo-handle (no access check against the client's
+    token DACL); the state directory and its parent refuse reparse points
+    and untrusted owners; a failed install deletes the half-configured
+    service; recovery restarts after reported failures too; start errors
+    go to the event log with a service-specific exit code; the clients
+    group must be a local group, looked up qualified.
+  - **Fixed (low):** `accept` reports the right error; the client and
+    server refuse non-local pipe names; service arguments refuse a
+    trailing backslash; the working-set privilege is enabled at start.
+  - **Recorded, not changed:** `exe` often empty (write Windows policy
+    by account), PID captured at connect, pipe-name hold during restarts,
+    `exit` in the control handler, and the PCR bank (docs/m5-service.md).
+    The seed decrypts into a zeroizing buffer, as on Linux; the doc that
+    said "locked buffer" was corrected.

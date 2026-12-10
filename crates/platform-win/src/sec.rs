@@ -13,9 +13,10 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     EqualSid, GetLengthSid, GetTokenInformation, IsValidSid, LookupAccountNameW, LookupAccountSidW,
-    SID_AND_ATTRIBUTES, SID_NAME_USE, TOKEN_QUERY, TokenUser,
+    SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias, TOKEN_QUERY, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
 
 pub(crate) fn last() -> io::Error {
     io::Error::last_os_error()
@@ -84,6 +85,56 @@ impl Sid {
 
 /// The SID of the account or group `name`.
 pub(crate) fn account_sid(name: &str) -> io::Result<Sid> {
+    lookup(name).map(|(sid, _)| sid)
+}
+
+/// The SID of the **local** group `name` (`HOST\name` unless `name` is
+/// already qualified, such as `BUILTIN\Users`), which must be a local
+/// group (an alias): on a domain-joined host an unqualified name could
+/// otherwise resolve to a domain group or user.
+pub(crate) fn local_group_sid(name: &str) -> io::Result<Sid> {
+    let qualified = if name.contains('\\') {
+        name.to_owned()
+    } else {
+        format!("{}\\{name}", computer_name()?)
+    };
+    let (sid, use_) = lookup(&qualified)?;
+    if use_ != SidTypeAlias {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{qualified} is not a local group"),
+        ));
+    }
+    Ok(sid)
+}
+
+/// The SID of `NT SERVICE\vault-agent`, which exists once the service is
+/// installed.
+pub(crate) fn agent_sid() -> io::Result<Sid> {
+    account_sid(&format!("NT SERVICE\\{}", crate::service::SERVICE_NAME)).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "NT SERVICE\\{} not found (install the service first): {e}",
+                crate::service::SERVICE_NAME
+            ),
+        )
+    })
+}
+
+fn computer_name() -> io::Result<String> {
+    let mut buf = [0u16; 64];
+    let mut n = u32::try_from(buf.len()).unwrap_or(0);
+    // SAFETY: `buf` holds `n` u16s.
+    if unsafe { GetComputerNameW(buf.as_mut_ptr(), &raw mut n) } == 0 {
+        return Err(last());
+    }
+    Ok(String::from_utf16_lossy(
+        buf.get(..usize::try_from(n).unwrap_or(0)).unwrap_or(&[]),
+    ))
+}
+
+fn lookup(name: &str) -> io::Result<(Sid, SID_NAME_USE)> {
     let w = wide(name);
     let (mut cb_sid, mut cch_dom, mut use_) = (0u32, 0u32, 0 as SID_NAME_USE);
     // SAFETY: a size query: null buffers with zero sizes.
@@ -118,7 +169,7 @@ pub(crate) fn account_sid(name: &str) -> io::Result<Sid> {
     if ok == 0 {
         return Err(last());
     }
-    Ok(Sid(sid))
+    Ok((Sid(sid), use_))
 }
 
 /// A wide, NUL-terminated string at `p`, as UTF-8.
@@ -192,25 +243,18 @@ pub(crate) fn account_name(sid: &Sid) -> io::Result<String> {
     })
 }
 
-/// The user SID of an access token.
-pub(crate) fn token_user(token: &Handle) -> io::Result<Sid> {
+/// The user SID of an access token (a real handle or a pseudo-handle).
+pub(crate) fn token_user(token: HANDLE) -> io::Result<Sid> {
     let mut len = 0u32;
     // SAFETY: a size query.
-    unsafe { GetTokenInformation(token.0, TokenUser, core::ptr::null_mut(), 0, &raw mut len) };
+    unsafe { GetTokenInformation(token, TokenUser, core::ptr::null_mut(), 0, &raw mut len) };
     if len == 0 {
         return Err(last());
     }
     let mut buf = vec![0u64; usize::try_from(len).unwrap_or(0).div_ceil(8)];
     // SAFETY: `buf` holds `len` bytes, 8-aligned.
-    if unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            len,
-            &raw mut len,
-        )
-    } == 0
+    if unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &raw mut len) }
+        == 0
     {
         return Err(last());
     }
@@ -229,12 +273,19 @@ pub(crate) fn own_account() -> io::Result<Sid> {
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut t) } == 0 {
         return Err(last());
     }
-    token_user(&Handle(t))
+    let t = Handle(t);
+    token_user(t.0)
 }
 
 /// A security descriptor from SDDL, freed on drop.
 pub(crate) fn descriptor(sddl: &str) -> io::Result<Local> {
+    descriptor_sized(sddl).map(|(sd, _)| sd)
+}
+
+/// As [`descriptor`], with its (self-relative) size.
+pub(crate) fn descriptor_sized(sddl: &str) -> io::Result<(Local, u32)> {
     let w = wide(sddl);
+    let mut size = 0u32;
     let mut sd: *mut c_void = core::ptr::null_mut();
     // SAFETY: a NUL-terminated SDDL string; Windows allocates `sd`.
     let ok = unsafe {
@@ -242,13 +293,26 @@ pub(crate) fn descriptor(sddl: &str) -> io::Result<Local> {
             w.as_ptr(),
             SDDL_REVISION_1,
             &raw mut sd,
-            core::ptr::null_mut(),
+            &raw mut size,
         )
     };
     if ok == 0 {
         return Err(last());
     }
-    Ok(Local(sd))
+    Ok((Local(sd), size))
+}
+
+/// The SDDL for the agent's own objects (state directory and files, PCP
+/// keys): full control for `SYSTEM`, Administrators and the agent's
+/// service SID, named explicitly, never whoever runs the command (an
+/// administrator during `enroll`). `inherit` adds container and object
+/// inheritance for a directory.
+pub(crate) fn agent_object_sddl(inherit: bool) -> io::Result<String> {
+    let svc = sid_string(&agent_sid()?)?;
+    let i = if inherit { "OICI" } else { "" };
+    Ok(format!(
+        "O:BAD:P(A;{i};FA;;;SY)(A;{i};FA;;;BA)(A;{i};FA;;;{svc})"
+    ))
 }
 
 /// This process's own account as an SDDL SID string.

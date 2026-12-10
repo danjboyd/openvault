@@ -35,7 +35,7 @@ zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 # Already in the tree (rustls, aws-lc, getrandom pull 0.61.2 on Windows);
 # made direct here for NCrypt, TBS, named pipes and token queries. Windows only. See DEPENDENCIES.md.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Services", "Win32_System_Threading", "Win32_System_TpmBaseServices"] }
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Services", "Win32_System_Threading", "Win32_System_TpmBaseServices", "Win32_System_WindowsProgramming", "Win32_System_EventLog"] }
 
 [dev-dependencies]
 openvault-proto = { path = "../proto" }

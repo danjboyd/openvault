@@ -13,20 +13,24 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::NO_ERROR;
+use windows_sys::Win32::Foundation::{ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows_sys::Win32::Storage::FileSystem::DELETE;
+use windows_sys::Win32::System::EventLog::{
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
     SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
-    SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
-    SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING, SERVICE_SID_INFO,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-    SetServiceStatus, StartServiceCtrlDispatcherW,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+    SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW,
+    SERVICE_RUNNING, SERVICE_SID_INFO, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 
 /// The service's name; its virtual account is `NT SERVICE\` + this.
@@ -105,11 +109,21 @@ pub fn install(exe: &Path, args: &str) -> io::Result<()> {
         return Err(last());
     }
     let svc = Sc(h);
+    if let Err(e) = harden_config(&svc) {
+        // Never leave an unhardened service registered.
+        // SAFETY: the service handle we just created.
+        unsafe { DeleteService(svc.0) };
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn harden_config(svc: &Sc) -> io::Result<()> {
     let sid = SERVICE_SID_INFO {
         dwServiceSidType: SID_TYPE_RESTRICTED,
     };
     config(
-        &svc,
+        svc,
         SERVICE_CONFIG_SERVICE_SID_INFO,
         (&raw const sid).cast(),
     )?;
@@ -121,7 +135,7 @@ pub fn install(exe: &Path, args: &str) -> io::Result<()> {
         pmszRequiredPrivileges: privs.as_mut_ptr(),
     };
     config(
-        &svc,
+        svc,
         SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
         (&raw const p).cast(),
     )?;
@@ -136,12 +150,50 @@ pub fn install(exe: &Path, args: &str) -> io::Result<()> {
         cActions: 3,
         lpsaActions: actions.as_mut_ptr(),
     };
-    config(&svc, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const fa).cast())?;
+    config(svc, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const fa).cast())?;
+    // Restart after a reported error stop too (a TPM or network hiccup at
+    // start), not only after a crash.
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+        fFailureActionsOnNonCrashFailures: 1,
+    };
+    config(
+        svc,
+        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+        (&raw const flag).cast(),
+    )?;
     let mut text = wide("Serves OpenVault secrets to local applications.");
     let d = SERVICE_DESCRIPTIONW {
         lpDescription: text.as_mut_ptr(),
     };
-    config(&svc, SERVICE_CONFIG_DESCRIPTION, (&raw const d).cast())
+    config(svc, SERVICE_CONFIG_DESCRIPTION, (&raw const d).cast())
+}
+
+/// Write an error to the Application event log (a service has no
+/// console). Best effort.
+pub fn log_error(msg: &str) {
+    let src = wide(SERVICE_NAME);
+    // SAFETY: local machine; a NUL-terminated source name.
+    let h = unsafe { RegisterEventSourceW(core::ptr::null(), src.as_ptr()) };
+    if h.is_null() {
+        return;
+    }
+    let text = wide(&format!("vault-agent: {msg}"));
+    let strings = [text.as_ptr()];
+    // SAFETY: one NUL-terminated string, alive for the call; no raw data.
+    unsafe {
+        ReportEventW(
+            h,
+            EVENTLOG_ERROR_TYPE,
+            0,
+            1,
+            core::ptr::null_mut(),
+            1,
+            0,
+            strings.as_ptr(),
+            core::ptr::null(),
+        );
+        DeregisterEventSource(h);
+    }
 }
 
 /// Stop (if running) and remove the service. Keys and state stay.
@@ -191,7 +243,7 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE, exit: u32) {
             0
         },
         dwWin32ExitCode: exit,
-        dwServiceSpecificExitCode: 0,
+        dwServiceSpecificExitCode: u32::from(exit == ERROR_SERVICE_SPECIFIC_ERROR),
         dwCheckPoint: 0,
         dwWaitHint: if state == SERVICE_RUNNING || state == SERVICE_STOPPED {
             0
@@ -244,10 +296,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
     let rc = match body.map(|f| f()) {
         Some(Ok(())) => NO_ERROR,
         Some(Err(e)) => {
-            eprintln!("vault-agent: {e}");
-            1
+            log_error(&e);
+            ERROR_SERVICE_SPECIFIC_ERROR
         }
-        None => 1,
+        None => ERROR_SERVICE_SPECIFIC_ERROR,
     };
     report(SERVICE_STOPPED, rc);
 }

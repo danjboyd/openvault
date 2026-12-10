@@ -46,3 +46,65 @@ pub fn harden() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Enable `SeIncreaseWorkingSetPrivilege` in this process's token: the
+/// service holds it (required privileges) but it may start disabled, and
+/// `memlock` needs it to grow the working set for locked buffers.
+///
+/// # Errors
+/// If the token doesn't hold it or can't be adjusted.
+pub fn enable_working_set_privilege() -> io::Result<()> {
+    use crate::sec::{Handle, wide};
+    use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let name = wide("SeIncreaseWorkingSetPrivilege");
+    let mut luid = LUID::default();
+    // SAFETY: local system; a NUL-terminated name; `luid` an out pointer.
+    if unsafe { LookupPrivilegeValueW(core::ptr::null(), name.as_ptr(), &raw mut luid) } == 0 {
+        return Err(last());
+    }
+    let mut t: HANDLE = core::ptr::null_mut();
+    // SAFETY: the current-process pseudo-handle; `t` an out pointer.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &raw mut t,
+        )
+    } == 0
+    {
+        return Err(last());
+    }
+    let t = Handle(t);
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: an open token with TOKEN_ADJUST_PRIVILEGES; `tp` alive for
+    // the call; no previous state wanted.
+    let ok = unsafe {
+        AdjustTokenPrivileges(
+            t.0,
+            0,
+            &raw const tp,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    // SAFETY: reads this thread's last error, right after the call.
+    let err = unsafe { GetLastError() };
+    if ok == 0 || err == ERROR_NOT_ALL_ASSIGNED {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(err).unwrap_or(i32::MAX),
+        ));
+    }
+    Ok(())
+}

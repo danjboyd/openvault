@@ -7,6 +7,10 @@
 //! vault-agent [conn] run [-D]           # serve in the console (testing)
 //! vault-agent [conn] service            # what the Service Control Manager runs
 //!
+//! Order: `install` first (it creates `NT SERVICE\vault-agent`, which the
+//! state files and keys are permissioned for), then `enroll`, then
+//! `sc start vault-agent`. Keys are always in the Platform Crypto Provider.
+//!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -d STATEDIR -s PIPE -g GROUP -t pcp
 //!       (defaults: -d %ProgramData%\OpenVault\agent, -s \\.\pipe\vault-agent,
 //!        -g vault-clients)
@@ -31,6 +35,11 @@ fn usage() -> ExitCode {
 
 /// Build the agent and its pipe; mitigations first.
 fn start(o: &Opts, dev: bool) -> Result<(Arc<Agent>, pipe::PipeServer), String> {
+    // Locked buffers may need a bigger working set; without the privilege
+    // they fail closed later, so this only warns.
+    if let Err(e) = mitigate::enable_working_set_privilege() {
+        eprintln!("vault-agent: WARNING: SeIncreaseWorkingSetPrivilege: {e}");
+    }
     match mitigate::harden() {
         Ok(()) => {}
         Err(e) if dev => eprintln!("vault-agent: WARNING: {e}; continuing (-D)"),
@@ -90,8 +99,11 @@ fn service_args(o: &Opts) -> Result<String, String> {
         if val.is_empty() {
             continue;
         }
-        if val.contains('"') {
-            return Err(format!("{flag}: quotes are not allowed"));
+        // A trailing backslash would escape the closing quote.
+        if val.contains('"') || val.ends_with('\\') {
+            return Err(format!(
+                "{flag}: quotes and a trailing backslash are not allowed"
+            ));
         }
         out.push(format!("{flag} \"{val}\""));
     }
@@ -118,7 +130,19 @@ pub(crate) fn main() -> ExitCode {
         |_| r"C:\ProgramData\OpenVault\agent".to_owned(),
         |p| format!(r"{p}\OpenVault\agent"),
     );
-    let (o, rest) = Opts::parse(&args, &dir, pipe::DEFAULT_PIPE, pipe::DEFAULT_CLIENTS_GROUP);
+    let (mut o, rest) = Opts::parse(&args, &dir, pipe::DEFAULT_PIPE, pipe::DEFAULT_CLIENTS_GROUP);
+    // Keys live in the Platform Crypto Provider only (spec: Windows
+    // identity key in the PCP). No software keys on Windows: they'd be
+    // files an administrator's every process could read.
+    match o.tcti.as_deref() {
+        None | Some("pcp") => o.tcti = Some("pcp".to_owned()),
+        Some(other) => {
+            eprintln!(
+                "vault-agent: -t {other}: only the Platform Crypto Provider (pcp) on Windows"
+            );
+            return ExitCode::from(2);
+        }
+    }
     let res = match rest.as_slice() {
         [cmd, id] if cmd == "enroll" => enroll(&o, id),
         [cmd] if cmd == "install" => install(&o),

@@ -145,8 +145,10 @@ pub fn handle_conn<S: Read + Write>(
     while let Some(frame) = vaultd::tls::read_frame(s)? {
         let msg = match LocalMsg::decode_frame(&frame) {
             Ok(LocalMsg::Fetch(m)) => {
-                // Identified per request, so a process that execs another
-                // program after connecting is judged as that program.
+                // Identified per request, so on Unix a process that execs
+                // another program after connecting is judged as that
+                // program. On Windows the pipe records the client's PID at
+                // connect, so the connecting process is what's judged.
                 let res = identify(s).and_then(|c| agent.fetch(&m.name, &c));
                 match res {
                     Ok((version, value)) => LocalMsg::Ok(LocalOk {
