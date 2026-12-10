@@ -96,10 +96,9 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
   standby's latest root, the collector's latest root (through the
   frontend, verified by the keeper), and on Linux the TPM NV counter.
 - Refuse to serve (stay sealed, say why in `status`) if the local root's
-  counter is below any witness. An unreachable witness is reported; the
-  rule when **all** are unreachable needs your decision before code (my
-  recommendation: refuse, unless an admin pair approves a one-time
-  `unseal --without-witnesses`, logged).
+  counter is below any witness. An unreachable witness is reported. When
+  **all** are unreachable: refuse, unless two admins approve a one-time
+  `unseal --without-witnesses`, logged (Dan, ask 11735; DECISIONS N40).
 - `vaultctl restore --allow-rollback BUNDLE`: two-person; installs an
   older database, bumps the counter past every witness (a rollback is
   then a new, higher root), logs both counters.
@@ -159,7 +158,6 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
 
 ## What M6 needs that I don't have yet
 
-- Your answer on the all-witnesses-unreachable rule (piece 2).
 - Your go before daily keeper restarts reseal the vault (piece 4).
 - For the drills: two hosts or two loopback instances (tests use
   loopback; the real drill wants two machines), and an object-storage

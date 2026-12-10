@@ -944,3 +944,11 @@ behind its seam until the owner decides otherwise.
     `exit` in the control handler, and the PCR bank (docs/m5-service.md).
     The seed decrypts into a zeroizing buffer, as on Linux; the doc that
     said "locked buffer" was corrected.
+
+- **N40. Rollback witnesses all unreachable at unseal (Dan, ask 11735,
+  2026-12-10).** The vault refuses to serve: it stays sealed and
+  `status` says why. Two admins can approve a one-time
+  `unseal --without-witnesses` (the two-person flow, N23). It is logged,
+  and the first witness to come back is checked against the counter; a
+  witness ahead of the local root then halts the vault. Built in M6
+  piece 2 (docs/m6-plan.md).
