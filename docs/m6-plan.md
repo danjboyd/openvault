@@ -82,8 +82,15 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
   a 0700 directory). The keeper logs every request, and every root a
   request produced, before releasing the reply (`audit/recorder.rs`); a
   logger failure withholds the reply and restarts the set sealed. The M2
-  smoke test checks that the log fills. Next: `vaultctl audit tail` and
-  `audit verify`, and crash tests at each logger step.
+  smoke test checks that the log fills.
+- `vaultctl audit tail [N]` and `audit verify` work end to end (the smoke
+  test runs both). Verify runs in the keeper with its public keys, and
+  also fails if the store's root is newer than the log's last root. The
+  log starts at the first `serve`, so roots signed by `vaultd init`
+  (counters 1–2) are not in it; the log's first root is checked against
+  nothing before it. Still to do for piece 0: crash tests at each logger
+  step, and an offline verifier that doesn't trust the keeper (needed
+  anyway for the collector, piece 1).
 
 ### 1. Shipping and the collector
 

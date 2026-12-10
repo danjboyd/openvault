@@ -129,6 +129,10 @@ AUDIT_BYTES=$($SUDO wc -c "$W/data/audit/log" 2>/dev/null | awk '{print $1}')
 AUDIT_BYTES=${AUDIT_BYTES:-0}
 [ "$AUDIT_BYTES" -gt 10000 ] || { echo "FAIL: audit log has $AUDIT_BYTES bytes"; exit 1; }
 echo "audit log: $AUDIT_BYTES bytes"
+"$B/vaultctl" audit tail 5
+"$B/vaultctl" audit tail 5 | grep -q "audit-tail" || { echo "FAIL: audit tail shows no audit-tail entry"; exit 1; }
+"$B/vaultctl" audit verify | tee verify.out
+grep -q "^ok:" verify.out || { echo "FAIL: audit verify"; exit 1; }
 echo "--- revoke"
 "$B/vaultctl" revoke "$ID"
 sleep 0.5

@@ -43,9 +43,9 @@ use proto::SecretName;
 mod signer;
 
 use proto::vault::{
-    AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush,
-    AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet, AdminPolicyPush,
-    AdminSimple, Tier, VaultMsg,
+    AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminAuditTail, AdminById, AdminDelete,
+    AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet,
+    AdminPolicyPush, AdminSimple, Tier, VaultMsg,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify"
     );
     ExitCode::from(2)
 }
@@ -276,9 +276,46 @@ fn show(reply: VaultMsg) -> Result<(), String> {
                 );
             }
         }
+        VaultMsg::AdminAuditEntries(a) => {
+            for e in &a.entries {
+                show_audit(e)?;
+            }
+        }
         VaultMsg::Error(e) => return Err(format!("vault error {}", e.code.0)),
         other => return Err(format!("unexpected reply {:?}", other.msg_type())),
     }
+    Ok(())
+}
+
+/// One `audit tail` entry, or `audit verify`'s result line.
+fn show_audit(bytes: &[u8]) -> Result<(), String> {
+    use vaultd::audit::{Entry, Stored};
+    if let Ok(Some((s, used))) = Stored::decode_prefix(bytes)
+        && used == bytes.len()
+        && let Ok(e) = Entry::decode(&s.entry)
+    {
+        println!(
+            "{}\t{}\t{}\t{}\t{}{}\t{}\t{}",
+            e.seq,
+            e.time,
+            e.who,
+            e.op,
+            e.name.as_deref().unwrap_or("-"),
+            e.version.map_or_else(String::new, |v| format!("@{v}")),
+            e.decision.as_str(),
+            if s.sig.is_some() {
+                "signed"
+            } else {
+                "unsigned"
+            }
+        );
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    if text.starts_with("FAIL") {
+        return Err(format!("audit verify: {text}"));
+    }
+    println!("{text}");
     Ok(())
 }
 
@@ -342,6 +379,19 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             return approve(&c, id, fp, host, tier).map(Some);
         }
         [cmd] if cmd == "ops" => VaultMsg::AdminOpsPending(AdminSimple { request_id: rid() }),
+        [cmd, sub, rest @ ..] if cmd == "audit" && sub == "tail" && rest.len() <= 1 => {
+            let count = match rest.first() {
+                Some(n) => n.parse().map_err(|_| "bad count")?,
+                None => 20,
+            };
+            VaultMsg::AdminAuditTail(AdminAuditTail {
+                request_id: rid(),
+                count,
+            })
+        }
+        [cmd, sub] if cmd == "audit" && sub == "verify" => {
+            VaultMsg::AdminAuditVerify(AdminSimple { request_id: rid() })
+        }
         [cmd, sub, rest @ ..] if cmd == "admin" => return admin_cmd(&c, sub, rest).map(Some),
         [cmd, id] if cmd == "approve" => return approve_op(&c, id, false).map(Some),
         [cmd, y, id] if cmd == "approve" && y == "-y" => return approve_op(&c, id, true).map(Some),
