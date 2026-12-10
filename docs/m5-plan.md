@@ -277,8 +277,12 @@ $code | .\target\release\vault-agent.exe -d C:\ov-agent enroll $id   # keys in t
 Then `vaultctl enroll approve $id <fingerprint> win01` on iep-agent1.
 Pass: the agent's state directory holds key names and the encrypted seed,
 never a private key; `vaultctl pending` showed TPM evidence (EK, AK,
-quote, log); the vault recorded the host at T1 (the replayed log matches
-the quote); approving the wrong fingerprint failed.
+quote, log); the vault recorded the host at T1 if the EK certificate
+chains to a trusted CA, else T3 (the OCI test vTPM has none, so T3 there);
+approving the wrong fingerprint failed.
+
+W2 passed on the OCI vTPM on 2026-12-10, after the fixes it found (N42,
+N43, the PCP's real blob layouts, the event-log bank rule).
 
 ### W4. The agent as a service, and a fetch
 
