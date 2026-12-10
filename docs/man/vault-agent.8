@@ -1,0 +1,89 @@
+.\" ISC license; see LICENSE.
+.Dd $Mdocdate: December 9 2026 $
+.Dt VAULT-AGENT 8
+.Os
+.Sh NAME
+.Nm vault-agent
+.Nd fetch and cache secrets for local programs
+.Sh SYNOPSIS
+.Nm vault-agent
+.Op Fl H Ar address : Ns Ar port
+.Op Fl N Ar servername
+.Op Fl c Ar ca.crt
+.Op Fl d Ar statedir
+.Op Fl s Ar socket
+.Cm enroll
+.Ar id
+.Nm vault-agent
+.Op Fl H Ar address : Ns Ar port
+.Op Fl N Ar servername
+.Op Fl c Ar ca.crt
+.Op Fl d Ar statedir
+.Op Fl s Ar socket
+.Cm run
+.Op Fl D
+.Sh DESCRIPTION
+.Nm
+runs on each host that reads secrets from
+.Xr vaultd 8 .
+It holds the host's identity, keeps one connection to the vault, caches
+secrets under their leases and answers local programs, which use
+.Xr vaultclient 3 ,
+over a Unix socket.
+.Pp
+.Cm enroll
+creates the host's keys in
+.Ar statedir ,
+reads the one-time code an administrator obtained with
+.Xr vaultctl 8
+.Cm enroll
+from standard input, and submits the keys.
+It prints the key's fingerprint, which the administrator must see unchanged in
+.Xr vaultctl 8
+.Cm pending
+before approving.
+.Pp
+.Cm run
+serves
+.Ar socket
+.Pq mode 0660 .
+For each request it identifies the calling program from the kernel
+.Pq user, and on Linux the executable
+and forwards that to the vault, which decides access.
+Cached secrets are sealed under a per-process key in locked memory, never
+written to disk, refreshed after their soft expiry and served at most until
+their hard expiry while the vault is unreachable.
+A rotate, delete or policy change pushed by the vault removes cached copies
+at once; revocation removes all of them.
+On
+.Ox
+it then runs under
+.Xr pledge 2
+with no filesystem access.
+.Bl -tag -width Ds
+.It Fl D
+Development: continue without memory locking, and without a sandbox.
+.El
+.Pp
+The connection options may instead come from
+.Ev OPENVAULT_ADDR ,
+.Ev OPENVAULT_NAME
+and
+.Ev OPENVAULT_CA .
+.Sh FILES
+.Bl -tag -width "/run/vault-agent/agent.sock" -compact
+.It Pa /var/db/vault-agent
+default
+.Ar statedir
+.It Pa /run/vault-agent/agent.sock
+default
+.Ar socket
+.El
+.Sh SEE ALSO
+.Xr vaultclient 3 ,
+.Xr vaultctl 8 ,
+.Xr vaultd 8
+.Sh CAVEATS
+Until the M3 milestone the host's keys are software keys in
+.Ar statedir
+rather than TPM keys, so hosts enroll at tier T3 only.

@@ -1,0 +1,93 @@
+.\" ISC license; see LICENSE.
+.Dd $Mdocdate: December 9 2026 $
+.Dt VAULTCLIENT 3
+.Os
+.Sh NAME
+.Nm vault_fetch ,
+.Nm vault_with_bytes ,
+.Nm vault_secret_free
+.Nd fetch secrets from the local vault-agent
+.Sh SYNOPSIS
+.In vaultclient.h
+.Ft int
+.Fn vault_fetch "const char *name" "vault_secret **out" "char *err" "size_t errlen"
+.Ft int
+.Fn vault_with_bytes "vault_secret *s" "void (*fn)(const uint8_t *p, size_t len, void *ctx)" "void *ctx"
+.Ft void
+.Fn vault_secret_free "vault_secret *s"
+.Sh DESCRIPTION
+.Fn vault_fetch
+asks
+.Xr vault-agent 8
+for the secret
+.Fa name
+and stores a new handle in
+.Fa *out .
+The bytes are read from the agent's socket straight into memory that is
+locked, excluded from core dumps and wiped when released.
+The socket is
+.Pa /run/vault-agent/agent.sock
+unless
+.Ev OPENVAULT_AGENT_SOCKET
+names another.
+.Pp
+.Fn vault_with_bytes
+calls
+.Fa fn
+with the secret's bytes.
+.Fa p
+and
+.Fa len
+are valid only during the call;
+.Fa fn
+must not keep them, and must not unwind.
+No function returns a pointer to the bytes.
+.Pp
+.Fn vault_secret_free
+wipes and frees
+.Fa s .
+It waits for a
+.Fn vault_with_bytes
+in progress on another thread.
+.Fa s
+must not be used afterwards.
+.Sh RETURN VALUES
+.Fn vault_fetch
+returns 0 on success.
+On failure it leaves
+.Fa *out
+NULL, writes a NUL-terminated message of at most
+.Fa errlen
+bytes to
+.Fa err
+.Pq which may be NULL ,
+and returns a positive protocol error code such as
+.Dv VAULT_E_DENIED
+or
+.Dv VAULT_E_REVOKED ,
+or \-1 for any other failure.
+.Pp
+.Fn vault_with_bytes
+returns 0, or \-1 if
+.Fa s
+or
+.Fa fn
+is NULL.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+static void
+use(const uint8_t *p, size_t len, void *ctx)
+{
+	connect_db(ctx, p, len);
+}
+
+vault_secret *s;
+char err[256];
+
+if (vault_fetch("db/prod/password", &s, err, sizeof(err)) != 0)
+	errx(1, "%s", err);
+vault_with_bytes(s, use, db);
+vault_secret_free(s);
+.Ed
+.Sh SEE ALSO
+.Xr vault-agent 8

@@ -1,0 +1,92 @@
+.\" ISC license; see LICENSE.
+.Dd $Mdocdate: December 9 2026 $
+.Dt VAULTCTL 8
+.Os
+.Sh NAME
+.Nm vaultctl
+.Nd administer a vaultd secrets vault
+.Sh SYNOPSIS
+.Nm vaultctl
+.Cm keygen
+.Ar prefix
+.Nm vaultctl
+.Op Fl H Ar address : Ns Ar port
+.Op Fl N Ar servername
+.Op Fl c Ar ca.crt
+.Op Fl C Ar admin.crt
+.Op Fl K Ar admin.key
+.Ar command
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+talks to
+.Xr vaultd 8
+over hybrid post-quantum TLS with an administrator certificate.
+The connection options may instead come from
+.Ev OPENVAULT_ADDR ,
+.Ev OPENVAULT_NAME ,
+.Ev OPENVAULT_CA ,
+.Ev OPENVAULT_CERT
+and
+.Ev OPENVAULT_KEY .
+.Pp
+The commands are:
+.Bl -tag -width Ds
+.It Cm keygen Ar prefix
+Write a new administrator key to
+.Ar prefix Ns .key
+.Pq mode 0600
+and its public key to
+.Ar prefix Ns .spki
+for
+.Xr vaultd 8
+.Cm init .
+.It Cm status
+Show whether the vault is sealed, and its record counter.
+.It Cm unseal
+Read one share, in hex, from standard input and submit it.
+.It Cm put Ar name
+Store a new version of
+.Ar name ,
+read from standard input.
+.It Cm rotate Ar name
+As
+.Cm put ,
+and tell every connected agent to drop its cached copy.
+.It Cm get Ar name Op Ar version
+Print a secret; only if the vault runs with
+.Fl g .
+.It Cm delete Ar name
+Delete a secret; agents drop cached copies.
+.It Cm list Op Ar prefix
+List names and their latest versions.
+.It Cm policy Ar file
+Push a
+.Xr policy.conf 5 ,
+signed with the administrator key.
+The vault checks the signature itself and refuses a policy older than the
+current one.
+.It Cm enroll Ar host Op Cm T1 | T2 | T3
+Start enrolling
+.Ar host
+and print its enrollment ID and one-time code
+.Pq valid for 15 minutes .
+.It Cm pending
+List hosts waiting for approval, with their key fingerprints.
+.It Cm approve Ar id fingerprint
+Approve the host key with
+.Ar fingerprint ,
+as printed by
+.Xr vault-agent 8
+.Cm enroll
+on the host.
+Refused if the vault holds a different key.
+.It Cm revoke Ar id
+Revoke a host; its agent purges its cache and is refused from then on.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr policy.conf 5 ,
+.Xr vault-agent 8 ,
+.Xr vaultd 8

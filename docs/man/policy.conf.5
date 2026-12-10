@@ -1,0 +1,58 @@
+.\" ISC license; see LICENSE.
+.Dd $Mdocdate: December 9 2026 $
+.Dt POLICY.CONF 5
+.Os
+.Sh NAME
+.Nm policy.conf
+.Nd which hosts and programs may read which secrets
+.Sh DESCRIPTION
+An administrator pushes a policy with
+.Xr vaultctl 8
+.Cm policy .
+The default is deny: a secret no rule names can be read by no host.
+Lines starting with
+.Sq #
+are comments.
+.Bl -tag -width Ds
+.It Ic group Ar name Brq Ar host ...
+Name a set of hosts.
+Groups may be defined after use.
+.It Ic secret Qq Ar name Brq Ar rules
+Rules for one secret, named exactly
+.Pq no wildcards .
+Inside the braces:
+.Bl -tag -width Ds
+.It Ic allow Oo Ic host Ar host | Ic group Ar group Oc Oo Ic account Do Ar user Dc Oc Oo Ic app Do Ar path Dc Oc Op Ic tier Cm T1 | T2 | T3
+Grant reading to matching callers.
+.Ic account
+is the calling user;
+.Ic app
+is the calling executable's path, as
+.Xr vault-agent 8
+reports it.
+.Ic tier
+is the weakest host trust tier accepted; without it, T1 is required.
+.It Ic lease soft Ar duration Ic hard Ar duration
+Shorten the agent cache lease
+.Pq default soft 1h, hard 24h .
+.It Ic location Cm onprem | oci | any
+Where the host must run.
+.El
+.El
+.Pp
+Names under
+.Pa sys/
+belong to the vault and can't be granted.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+group web { web01 web02 }
+
+secret "db/prod/password" {
+	allow group web account "billing" app "/usr/local/bin/billing-api" tier T3
+	lease soft 30m hard 4h
+}
+.Ed
+.Sh SEE ALSO
+.Xr vault-agent 8 ,
+.Xr vaultctl 8 ,
+.Xr vaultd 8
