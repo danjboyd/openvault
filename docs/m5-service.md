@@ -37,6 +37,17 @@ service with the Service Control Manager:
 - **Start:** automatic, with recovery restarting it after a crash (the
   cache is lost then, as on Linux).
 - `vault-agent uninstall` stops and removes it; it doesn't delete keys.
+- **Command line:** `"EXE" -H … -N … -c … -d … -s … -g … service`:
+  options first, as the agent parses them.
+- **Clients' group:** the administrator creates the local group the pipe
+  admits (`-g`, default `vault-clients`) and adds the accounts that may
+  fetch, before starting the service; the agent refuses to start without
+  it. Membership takes effect at the member's next logon.
+
+  ```powershell
+  New-LocalGroup vault-clients
+  Add-LocalGroupMember vault-clients -Member HOST\app-account
+  ```
 
 At start, before reading any key, the process turns on mitigations with
 `SetProcessMitigationPolicy`, refusing to run if any call fails:

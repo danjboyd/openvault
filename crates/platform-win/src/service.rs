@@ -69,7 +69,19 @@ fn config(svc: &Sc, level: u32, info: *const c_void) -> io::Result<()> {
     }
 }
 
-/// Register the service: `"EXE" service ARGS`, started at boot as
+/// The service's command line: options first, then `service`, as the
+/// agent parses them (`vault-agent [conn] service`). The first draft put
+/// `service` first; the agent printed its usage and exited, which the SCM
+/// reports as a start timeout (found on the Windows host).
+fn command_line(exe: &str, args: &str) -> String {
+    if args.is_empty() {
+        format!("\"{exe}\" service")
+    } else {
+        format!("\"{exe}\" {args} service")
+    }
+}
+
+/// Register the service: `"EXE" ARGS service`, started at boot as
 /// `NT SERVICE\vault-agent`.
 ///
 /// # Errors
@@ -84,7 +96,7 @@ pub fn install(exe: &Path, args: &str) -> io::Result<()> {
     let mgr = scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let name = wide(SERVICE_NAME);
     let display = wide("OpenVault agent");
-    let cmd = wide(&format!("\"{exe}\" service {args}"));
+    let cmd = wide(&command_line(exe, args));
     let account = wide(&format!("NT SERVICE\\{SERVICE_NAME}"));
     // SAFETY: NUL-terminated strings alive for the call; a virtual account
     // takes no password; no load order group, tag or dependencies.
@@ -334,5 +346,17 @@ pub fn dispatch(
         Err(last())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn options_come_before_the_command() {
+        assert_eq!(
+            super::command_line(r"C:\ov\vault-agent.exe", r#"-H "h:1" -d "C:\x""#),
+            r#""C:\ov\vault-agent.exe" -H "h:1" -d "C:\x" service"#
+        );
+        assert_eq!(super::command_line("a.exe", ""), r#""a.exe" service"#);
     }
 }
