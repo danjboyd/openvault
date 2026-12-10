@@ -161,6 +161,124 @@ activates through PCP.
   vaultd, admin approval, then a FETCH through each binding, with the
   agent running as the service.
 
+## Windows host test plan
+
+What runs on the Windows host, in order, and what passes. The vault never
+runs on Windows: vaultd runs on iep-agent1 in development mode (loopback
+only), and an ssh reverse tunnel carries the Windows agent's connection
+to it, so no port opens anywhere. Commands are PowerShell unless they're
+marked as run on iep-agent1. Each session ends by stopping the VM.
+
+### W0. One-time setup (I do it, as the VM's admin)
+
+```powershell
+winget install --id Rustlang.Rustup -e
+rustup target add x86_64-pc-windows-gnu x86_64-pc-windows-msvc
+winget install --id MSYS2.MSYS2 -e        # then, in MSYS2: pacman -S mingw-w64-x86_64-gcc
+winget install --id Kitware.CMake -e
+winget install --id NASM.NASM -e
+winget install --id Python.Python.3.12 -e
+winget install --id StrawberryPerl.StrawberryPerl -e
+git clone https://github.com/danjboyd/openvault C:\ov
+```
+
+Pass: `tpm.msc` (or `Get-Tpm`) shows a ready TPM 2.0; `Get-Tpm` reports
+`TpmPresent`, `TpmReady` true. `rustc -V`, `python -V`, `perl -v` work.
+
+### W1. Build and unit tests
+
+```powershell
+cd C:\ov
+cargo build --release --workspace --exclude openvault-client-py
+cargo test --workspace --exclude openvault-client-py
+```
+
+Pass: the build links (the first real proof for everything `win-check`
+only type-checks), and every test passes or is skipped with a stated
+Windows reason. Expected skips are listed in the test output, not
+discovered here.
+
+### W2. PCP and TBS back end against the TPM
+
+```powershell
+cargo test -p openvault-platform-win -- --include-ignored
+```
+
+The ignored tests need the TPM. Pass, each a separate test:
+- an identity key created in the PCP, reopened by name in a new process,
+  signs a digest that `crypto::ident::verify` accepts;
+- the KEM seed, encrypted under the PCP key, decrypts to the same bytes
+  and nothing else does;
+- a nonce-bound quote that `crypto::tpm::verify_attest` accepts with the
+  AK, whose PCR digest matches `crypto::tpm::replay` of the log from
+  `Tbsi_Get_TCG_Log` (the parser's first real Windows input: the log is
+  saved as a test fixture, public data only);
+- the vault's `make_credential` for the AK activates through the PCP, and
+  one made for another key doesn't;
+- the EK certificate (if the vTPM has one) chains under the vendor's CA,
+  or its absence is reported.
+
+### W3. Enrollment through TBS against a test vault
+
+On iep-agent1 (development vault, loopback only; same setup as
+`tools/m2-smoke/run.sh`):
+
+```sh
+SMOKE_KEEP=1 sh tools/m2-smoke/run.sh "$PWD/target/release"   # SMOKE_KEEP (to add): leave vaultd up
+ssh -F ~/.cache/openvault-build/oci/ssh_config -R 7443:127.0.0.1:7443 win
+vaultctl enroll win01                    # prints id and code
+```
+
+On the Windows host:
+
+```powershell
+$code | .\target\release\vault-agent.exe -d C:\ov-agent -t pcp enroll $id
+```
+
+Then `vaultctl enroll approve $id <fingerprint> win01` on iep-agent1.
+Pass: the agent's state directory holds key names and the encrypted seed,
+never a private key; `vaultctl pending` showed TPM evidence (EK, AK,
+quote, log); the vault recorded the host at T1 (the replayed log matches
+the quote); approving the wrong fingerprint failed.
+
+### W4. The agent as a service, and a fetch
+
+```powershell
+.\target\release\vault-agent.exe install -d C:\ov-agent
+Start-Service vault-agent
+.\target\release\examples\fetch.exe app/key     # through \\.\pipe\vault-agent
+```
+
+Pass: the service runs as `NT SERVICE\vault-agent` with a restricted
+token (checked with `Get-Process -IncludeUserName` and the token's
+privileges); the fetch returns the secret; a process outside
+`vault-clients` is refused at the pipe; a fake pipe server started first
+is detected and the client refuses it; `vaultctl revoke` makes the next
+fetch fail.
+
+### W5. Python client suite
+
+```powershell
+$env:OPENVAULT_REQUIRE_ALL = "0"
+sh tools/m4-suite/run.sh          # from MSYS2's shell; python runner
+```
+
+Pass: the Python runner passes every case against the fake agent on a
+named pipe. The /proc memory scan is Linux-only; on Windows the scan uses
+`ReadProcessMemory` on our own process if step 4 adds it, else it's
+skipped with that reason.
+
+### W6. Perl client suite
+
+Same run, Perl runner, with Strawberry Perl's `perl` and `gmake` on PATH.
+Pass: all Perl tests pass, or are skipped with a Windows reason (fork:
+Windows has no fork; Perl's emulation is threads and is refused).
+
+### Acceptance
+
+M5 passes when W3 (enrollment with the TPM through TBS) and W5 and W6
+(the Python and Perl tests on Windows) pass, with W1, W2 and W4 green.
+
 ## What M5 needs that I don't have yet
 
 - **A Windows host with a TPM 2.0** (or vTPM), reachable over ssh, that I
