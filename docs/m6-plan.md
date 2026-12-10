@@ -170,6 +170,56 @@ Recorded as N44-N47.
 - Drill: kill the primary mid-load, promote, unseal, fetch every secret,
   write, and check `audit verify` across the takeover.
 
+#### Design (2026-12-10)
+
+Setup. `vaultd init ... -S NAME[,NAME]` also issues the standby's
+server certificate and a node client certificate for the primary
+(`urn:openvault:node`), into `-o`. The operator copies the initialised
+data directory to the standby host once (it holds only ciphertext and
+public keys), plus the standby certificate.
+
+Processes. The keeper has no network, so the primary gets one more
+child, `replica` (`pledge("stdio inet")`, keeper channel 6), which holds
+the TLS connection to the standby and nothing else. `vaultd serve -R
+HOST:PORT` names the standby. A standby is `vaultd serve --standby`: the
+same processes; its frontend admits the primary's node certificate for
+the replication messages only, and its keeper applies them to its store
+whether sealed or not (they need only `root.pub`).
+
+Messages (new `VaultMsg` types, vault framing over TLS):
+- `REPL_HELLO` → the standby's tree size and root (a witness answer, and
+  where catch-up starts).
+- `REPL_APPEND{index, record}` → the standby appends and `fsync`s, and
+  answers its tree state; the primary's keeper compares it with its own
+  before signing (spec step 5).
+- `REPL_ROOT{signed root}` → the standby verifies it against `root.pub`,
+  checks the counter is exactly one more, and commits it.
+- `REPL_CATCHUP{records…, latest root}` → after an outage: the records
+  the standby lacks and the primary's current root, committed together
+  (the counter may jump; it never goes back). The primary keeps no
+  historical roots, so this is the only way to bring a standby current.
+
+Write path. `Vault::commit` gains a `Replica` seam (a no-op without
+`-R`): after read-back and the tree check, `REPL_APPEND` must return the
+same size and Merkle root, else no root is signed and the write fails
+(fail closed: no standby, no write); after the root is committed
+locally, `REPL_ROOT`. A crash between the two leaves the standby with a
+pending record, which its store discards at restart, exactly as the
+primary's does; the next `REPL_HELLO` shows where to resume.
+
+Unseal. The primary does `REPL_HELLO`, then catch-up if behind, before
+serving; the standby's root is also a rollback witness (refuse if
+ahead).
+
+Promote (N44). `vaultctl promote` on an unsealed standby, two-person:
+the role file flips to primary and replication messages are refused
+from then on. Fencing the old primary is the operator's (runbook).
+
+Steps: (a) store batch catch-up and the standby's apply path, unit
+tested; (b) the `Replica` seam in `Vault::commit` with a channel client,
+crash-tested; (c) the processes, certificates and flags; (d) promote;
+(e) the drill.
+
 ### 4. Scrub and restarts
 
 - Every 24 hours: the store re-reads every record and checks its MAC and
