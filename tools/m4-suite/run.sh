@@ -15,7 +15,13 @@ cases=$root/tests/shared/cases.txt
 work=$(mktemp -d "${TMPDIR:-/tmp}/ov-m4.XXXXXX")
 sock=$work/agent.sock
 case $(uname -s) in
-MINGW*|MSYS*|CYGWIN*) sock="\\\\.\\pipe\\ov-m4-$$" ;;	# a named pipe
+MINGW*|MSYS*|CYGWIN*)
+	sock="\\\\.\\pipe\\ov-m4-$$"	# a named pipe
+	# The fake agent runs as us, not as the service account, and admits
+	# every local user (tests only).
+	export OPENVAULT_AGENT_ACCOUNT="$COMPUTERNAME\\$USERNAME"
+	export OPENVAULT_CLIENTS_GROUP='BUILTIN\Users'
+	;;
 esac
 agent_pid=
 cleanup() {
