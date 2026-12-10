@@ -447,3 +447,55 @@ compromised frontend? Dan said yes, in M3, on 2026-12-09. M3 also does this:
   admin-list changes. vaultctl checks it, and reports failure without one.
 - About one day of work, done alongside step 7, since both change vaultctl's
   signing and pinning.
+
+### Design (written 2026-12-10, before the code)
+
+Threat: the frontend is compromised. Today it sees put/rotate values,
+unseal shares and break-glass replies in plaintext, and it can tell
+vaultctl that an operation succeeded when it didn't. After this change it
+sees ciphertext only, can't redirect a reply, and can't fake a result.
+
+* **Keys, all made at `vaultd init`:**
+  - *Admin seal key* (X-Wing), its seed in the keys blob under RK, with
+    the signing seeds and CA key. It opens put/rotate values. Usable only
+    while unsealed.
+  - *Unseal key* (X-Wing), its seed in a new file `unseal.key` (0600),
+    which only the store reads. It opens unseal shares. Shares arrive
+    while the keeper is sealed, so this key can't be under RK: it is the
+    one secret at rest outside the sealed blobs. Trade-off: someone who
+    can read the vault's disk *and* runs the frontend can read shares.
+    Today the frontend alone can.
+  - *Receipts* are signed with the existing root signing key (label
+    `openvault-receipt`). No new signing key.
+* **Pinning.** `init -o` writes `keeper.pub`: version, unseal public key,
+  admin seal public key, root public key. vaultctl reads it (default: next
+  to `OPENVAULT_CA`; or `OPENVAULT_KEEPER`) as it reads `ca.crt`, and
+  refuses sealed operations without it.
+* **Sealing** uses `crypto::e2e`'s construction unchanged (X-Wing,
+  HKDF-SHA-512 with the context, XChaCha20-Poly1305 with the context as
+  AAD), with its own context: `"openvault/admin-seal/v1" | purpose |
+  request_id | fields`.
+  - put/rotate value: purpose `put`, fields = name.
+  - unseal share: purpose `unseal`, fields = the keeper's *unseal nonce*.
+    That is 16 random bytes made per keeper start and returned by
+    `status`, so a share sealed for one start can't be replayed after a
+    restart (a frontend that kept old sealed shares could otherwise
+    unseal the vault without the admins).
+  - break-glass reply: vaultctl makes a one-time X-Wing key pair for each
+    collect. The admin's collect signature now covers the SHA-512/256 of
+    its public key, so the frontend can't swap in its own. The keeper
+    seals the value to that key (purpose `get`, fields = op ID, name,
+    version).
+* **Receipts:** `ADMIN_RECEIPT {request_id, kind, body, signature}`
+  replaces `ADMIN_OK` for put/rotate (body: name, version, SHA-512/256 of
+  the sealed value as the keeper received it), revoke (enrollment ID),
+  enroll approve (ID, fingerprint, host, tier), approve (op ID, review
+  hash, outcome) and collect (op ID). The keeper signs `request_id | kind |
+  body`. vaultctl checks the signature against the pinned root key, the
+  request ID it sent, and the body it expects. It reports failure
+  otherwise, even if the reply said OK.
+* **Not covered:** names and versions are still visible to the frontend
+  (they route requests, and the policy and lists show them anyway), and
+  `list`, `status` and `ops` replies are not signed (they are read-only;
+  approval already checks the record itself).
+
