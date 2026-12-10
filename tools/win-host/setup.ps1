@@ -5,13 +5,15 @@
 #
 # Windows Server 2022 has no winget, so this downloads pinned installers,
 # checks each one's SHA-256 and Authenticode signature, and installs them
-# silently. Git's and CMake's hashes match what those projects publish;
-# Python, Strawberry Perl and NASM publish no SHA-256, so theirs were taken
-# from an HTTPS download (2026-12-10) and the signature check carries the
-# rest. Strawberry Perl's MSI and NASM's installer are not code-signed: for them the pinned
-# hash is the only check (both matched again on the VM's own download, from
-# a different network). rustup-init and the VS Build Tools bootstrapper change with every
-# release: signature check only.
+# silently.
+#
+# - Git and CMake: hashes match what those projects publish; signed.
+# - rustup-init 1.29.3: the hash rustup publishes beside it; unsigned.
+# - Python: hash from an HTTPS download (2026-12-10); signed.
+# - Strawberry Perl and NASM: hash from an HTTPS download (2026-12-10),
+#   matched again by the VM's own download from another network; both
+#   unsigned, so the hash is the only check.
+# - VS Build Tools bootstrapper: changes with every release; signature only.
 #
 # Safe to rerun: an installed tool is skipped. Takes about 20 minutes, most
 # of it the VS Build Tools. Ends by printing the versions and the TPM state.
@@ -123,7 +125,10 @@ if (-not $haveVc) {
 
 Update-Path
 if (-not (Have rustup)) {
-    $f = Get-Installer 'https://win.rustup.rs/x86_64' $null
+    # A fixed rustup release and the SHA-256 rustup publishes beside it
+    # (rustup-init is not Authenticode-signed).
+    $f = Get-Installer 'https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe' `
+                       '38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db' -Unsigned
     # The toolchain itself comes from rust-toolchain.toml at first build.
     Invoke-Installer $f @('-y', '--default-host', 'x86_64-pc-windows-msvc', '--default-toolchain', 'none', '--profile', 'minimal')
     Update-Path
@@ -140,11 +145,23 @@ Pop-Location
 
 Write-Host ''
 Write-Host "TPM: present=$($tpm.TpmPresent) ready=$($tpm.TpmReady) spec=$spec"
-git --version
-python -V
-& 'C:\Strawberry\perl\bin\perl.exe' -e 'print "perl $^V\n"'
-cmake --version | Select-Object -First 1
-& "$nasmDir\nasm.exe" -v
-rustc -V
-cargo -V
+# Inside the repo, where rust-toolchain.toml picks the Rust version.
+Push-Location C:\ov
+$checks = @(
+    { git --version },
+    { python -V },
+    { & 'C:\Strawberry\perl\bin\perl.exe' -v | Select-String 'This is perl' },
+    { (Get-Command cmake).Source; cmake --version | Select-Object -First 1 },
+    { & "$nasmDir\nasm.exe" -v },
+    { rustc -V },
+    { cargo -V }
+)
+$failed = 0
+foreach ($c in $checks) {
+    $global:LASTEXITCODE = 0
+    & $c
+    if ($LASTEXITCODE -ne 0) { $failed++ }
+}
+Pop-Location
+if ($failed) { throw "W0 setup: $failed tool check(s) failed" }
 Write-Host 'W0 setup: PASS'

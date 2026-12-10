@@ -20,6 +20,7 @@
 //! `len u32 | entry | signed u8 | [dual signature]`, with `len` covering
 //! the entry only.
 
+pub mod chan;
 pub mod file;
 
 use crate::root::{self, SignedRoot};
