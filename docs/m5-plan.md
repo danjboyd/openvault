@@ -267,7 +267,8 @@ vaultctl enroll win01                    # prints id and code
 On the Windows host:
 
 ```powershell
-$code | .\target\release\vault-agent.exe -d C:\ov-agent -t pcp enroll $id
+.\target\release\vault-agent.exe -H 127.0.0.1:7443 -N vault -c C:\ov\ca.crt -d C:\ov-agent install
+$code | .\target\release\vault-agent.exe -d C:\ov-agent enroll $id   # keys in the PCP
 ```
 
 Then `vaultctl enroll approve $id <fingerprint> win01` on iep-agent1.
@@ -279,8 +280,7 @@ the quote); approving the wrong fingerprint failed.
 ### W4. The agent as a service, and a fetch
 
 ```powershell
-.\target\release\vault-agent.exe install -d C:\ov-agent
-Start-Service vault-agent
+Start-Service vault-agent        # installed in W3, before enrolling
 .\target\release\examples\fetch.exe app/key     # through \\.\pipe\vault-agent
 ```
 
