@@ -119,6 +119,20 @@ pub struct Store {
     /// An append failed at the I/O level: after a failed `fsync` the page
     /// cache can't be trusted, so no further appends until restart.
     failed: bool,
+    /// A standby's catch-up in progress.
+    catchup: Option<CatchUp>,
+}
+
+/// A catch-up in progress (see [`Store::catch_up_begin`]).
+#[derive(Debug)]
+struct CatchUp {
+    root: SignedRoot,
+    /// Latest version and deletion of each name the batch touched.
+    latest: BTreeMap<SecretName, (u64, bool)>,
+    /// Where the log stood before the first record, to cut back to.
+    undo: Option<u64>,
+    /// The tree before the first record.
+    frontier: Frontier,
 }
 
 fn to_u64(n: usize) -> Result<u64, StoreError> {
@@ -191,6 +205,7 @@ impl Store {
             root: None,
             index: BTreeMap::new(),
             failed: false,
+            catchup: None,
         }
     }
 
@@ -271,6 +286,7 @@ impl Store {
             root,
             index: BTreeMap::new(),
             failed: false,
+            catchup: None,
         };
         store.index_through(tree_size)?;
         Ok(store)
@@ -345,73 +361,144 @@ impl Store {
         self.tree_size().checked_sub(1).ok_or(StoreError::Corrupt)
     }
 
-    /// A standby's catch-up (M6 piece 3): append `recs` and commit `root`,
-    /// which must cover exactly them on top of what is committed, with a
-    /// counter at least the next one (it may jump: the primary keeps no
-    /// roots between). All of it is checked before anything is written; a
-    /// crash part way leaves the old root, and the records are discarded
-    /// at the next open.
+    /// A standby's catch-up (M6 piece 3), all at once: [`Store::catch_up_begin`],
+    /// each record, [`Store::catch_up_finish`]. On any error nothing stays
+    /// written.
     ///
     /// # Errors
-    /// [`StoreError::Conflict`] if a write is pending or the batch doesn't
-    /// match the root; [`StoreError::Corrupt`] for a bad signature;
-    /// version errors as [`Store::append`]; [`StoreError::Io`].
+    /// As the three steps.
     pub fn catch_up(&mut self, recs: &[Record], root: &SignedRoot) -> Result<(), StoreError> {
+        self.catch_up_begin(root)?;
+        for rec in recs {
+            self.catch_up_record(rec)?;
+        }
+        self.catch_up_finish()
+    }
+
+    /// Start bringing a standby up to `root`, the primary's current one:
+    /// the records it covers beyond ours follow one at a time
+    /// ([`Store::catch_up_record`]), then [`Store::catch_up_finish`]
+    /// commits it. The counter may jump (the primary keeps no roots
+    /// between), never go back. A marker holding `root` is written first,
+    /// so a crash before the finish is discarded at the next open.
+    ///
+    /// # Errors
+    /// [`StoreError::Conflict`] if a write or catch-up is pending, or the
+    /// root is behind ours; [`StoreError::Corrupt`] for a bad signature;
+    /// [`StoreError::Io`].
+    pub fn catch_up_begin(&mut self, root: &SignedRoot) -> Result<(), StoreError> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if self.has_pending() {
+        if self.has_pending() || self.catchup.is_some() {
             return Err(StoreError::Conflict);
         }
-        // Versions, in order, against the committed index and the batch.
-        let mut latest: BTreeMap<&SecretName, (u64, bool)> = BTreeMap::new();
-        for rec in recs {
-            let (v, deleted) = latest.get(rec.name()).copied().unwrap_or_else(|| {
-                self.index
-                    .get(rec.name())
-                    .map_or((0, true), |s| (s.latest, s.deleted))
-            });
-            if rec.version() != v.checked_add(1).ok_or(StoreError::Invalid)? {
-                return Err(StoreError::Conflict);
-            }
-            let tomb = rec.kind() == Kind::Tombstone;
-            if tomb && deleted {
-                return Err(StoreError::NotFound);
-            }
-            latest.insert(rec.name(), (rec.version(), tomb));
-        }
-        let mut frontier = self.frontier.clone();
-        for rec in recs {
-            frontier.push_record(&rec.encode())?;
-        }
-        let b = &root.body;
-        let size = self
-            .tree_size()
-            .checked_add(to_u64(recs.len())?)
-            .ok_or(StoreError::Invalid)?;
-        if b.tree_size != size
-            || !crypto::ct_eq(&b.merkle_root, &frontier.root())
-            || b.counter < self.next_counter()
-        {
+        if root.body.counter < self.next_counter() || root.body.tree_size < self.tree_size() {
             return Err(StoreError::Conflict);
         }
         root.verify(&self.root_pk)
             .map_err(|_| StoreError::Corrupt)?;
-
         fsutil::replace(&self.dir, CATCHUP_FILE, &root.encode())?;
-        for rec in recs {
-            let offset = log::append(&self.dir.join(log::LOG_FILE), rec).inspect_err(|_| {
-                self.failed = true;
-            })?;
-            self.records.push(rec.clone());
-            self.log_offsets.push(offset);
+        self.catchup = Some(CatchUp {
+            root: root.clone(),
+            latest: BTreeMap::new(),
+            undo: None,
+            frontier: self.frontier.clone(),
+        });
+        Ok(())
+    }
+
+    /// The next record of a catch-up. A version error or a record past the
+    /// root's size abandons the catch-up (nothing stays written).
+    ///
+    /// # Errors
+    /// [`StoreError::Conflict`] with no catch-up begun or for a version or
+    /// size error; [`StoreError::NotFound`] for a bad tombstone;
+    /// [`StoreError::Io`].
+    pub fn catch_up_record(&mut self, rec: &Record) -> Result<(), StoreError> {
+        let Some(cu) = self.catchup.as_ref() else {
+            return Err(StoreError::Conflict);
+        };
+        let (v, deleted) = cu.latest.get(rec.name()).copied().unwrap_or_else(|| {
+            self.index
+                .get(rec.name())
+                .map_or((0, true), |st| (st.latest, st.deleted))
+        });
+        let tomb = rec.kind() == Kind::Tombstone;
+        let bad = if self.tree_size() >= cu.root.body.tree_size
+            || Some(rec.version()) != v.checked_add(1)
+        {
+            Some(StoreError::Conflict)
+        } else if tomb && deleted {
+            Some(StoreError::NotFound)
+        } else {
+            None
+        };
+        if let Some(e) = bad {
+            self.catch_up_abandon()?;
+            return Err(e);
         }
-        self.frontier = frontier;
-        fsutil::replace(&self.dir, ROOT_FILE, &root.encode()).inspect_err(|_| {
+        let offset = match log::append(&self.dir.join(log::LOG_FILE), rec) {
+            Ok(o) => o,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        self.frontier.push_record(&rec.encode())?;
+        self.records.push(rec.clone());
+        self.log_offsets.push(offset);
+        if let Some(cu) = self.catchup.as_mut() {
+            cu.undo.get_or_insert(offset);
+            cu.latest.insert(rec.name().clone(), (rec.version(), tomb));
+        }
+        Ok(())
+    }
+
+    /// Commit the catch-up's root, if the records received are exactly
+    /// what it covers; otherwise abandon it.
+    ///
+    /// # Errors
+    /// [`StoreError::Conflict`] if the size or Merkle root doesn't match
+    /// (abandoned) or none was begun; [`StoreError::Io`].
+    pub fn catch_up_finish(&mut self) -> Result<(), StoreError> {
+        let Some(cu) = self.catchup.as_ref() else {
+            return Err(StoreError::Conflict);
+        };
+        let b = &cu.root.body;
+        if b.tree_size != self.tree_size() || !crypto::ct_eq(&b.merkle_root, &self.frontier.root())
+        {
+            self.catch_up_abandon()?;
+            return Err(StoreError::Conflict);
+        }
+        let root = cu.root.clone();
+        if let Err(e) = fsutil::replace(&self.dir, ROOT_FILE, &root.encode()) {
             self.failed = true;
-        })?;
-        self.root = Some(root.clone());
+            return Err(e);
+        }
+        self.root = Some(root);
+        self.catchup = None;
         self.index_through(self.records.len())?;
+        std::fs::remove_file(self.dir.join(CATCHUP_FILE))?;
+        fsutil::sync_dir(&self.dir)
+    }
+
+    /// Undo a catch-up in place: the log cut back, the records and tree
+    /// as they were, the marker gone.
+    fn catch_up_abandon(&mut self) -> Result<(), StoreError> {
+        let Some(cu) = self.catchup.take() else {
+            return Ok(());
+        };
+        if let Some(at) = cu.undo
+            && let Err(e) = log::truncate(&self.dir.join(log::LOG_FILE), at)
+        {
+            self.failed = true;
+            return Err(e);
+        }
+        self.records.truncate(self.committed);
+        let keep = self.committed.saturating_sub(to_usize(self.log_base)?);
+        self.log_offsets.truncate(keep);
+        self.frontier = cu.frontier;
         std::fs::remove_file(self.dir.join(CATCHUP_FILE))?;
         fsutil::sync_dir(&self.dir)
     }
@@ -471,6 +558,10 @@ impl Store {
     /// match; [`StoreError::Corrupt`] if the signature fails;
     /// [`StoreError::Io`].
     pub fn commit_root(&mut self, root: &SignedRoot) -> Result<(), StoreError> {
+        // Never over a catch-up's records: only its finish commits them.
+        if self.catchup.is_some() {
+            return Err(StoreError::Conflict);
+        }
         let b = &root.body;
         if b.tree_size != self.tree_size()
             || !crypto::ct_eq(&b.merkle_root, &self.frontier.root())

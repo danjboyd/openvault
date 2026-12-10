@@ -511,8 +511,15 @@ fn bad_catch_up_batches_are_refused_and_write_nothing() {
     assert_eq!(s.catch_up(&recs, &back), Err(StoreError::Conflict));
     assert_eq!(fs::read(sb.0.join(log::LOG_FILE)).unwrap(), log_before);
     assert_committed_state(&s);
-    // Not while a write is pending.
-    s.append(&recs[0]).unwrap();
+    assert!(!sb.0.join(CATCHUP_FILE).exists());
+    // After all that, the right batch still goes in.
+    s.catch_up(&recs, &root).unwrap();
+    assert_eq!(s.root(), pri.root());
+    drop(s);
+    let mut s = Store::open(&sb.0, k.public()).unwrap();
+    assert_eq!(s.root(), pri.root());
+    // Not while a write is pending, and no commit over a catch-up.
+    s.append(&value("d", 1, b"pending")).unwrap();
     assert_eq!(s.catch_up(&recs, &root), Err(StoreError::Conflict));
 }
 
@@ -546,4 +553,29 @@ fn a_catch_up_cut_short_is_discarded_only_with_its_marker() {
         Store::open(&sb.0, k.public()).unwrap_err(),
         StoreError::Corrupt
     );
+}
+
+#[test]
+fn no_root_commits_over_a_catch_up_in_progress() {
+    let (p, sb) = (TempDir::new(), TempDir::new());
+    let k = DualSigningKey::generate().unwrap();
+    let (pri, recs) = ahead(&p.0, &sb.0, &k);
+    let mut s = Store::open(&sb.0, k.public()).unwrap();
+    s.catch_up_begin(pri.root().unwrap()).unwrap();
+    s.catch_up_record(&recs[0]).unwrap();
+    // A root over just the first record, validly signed: refused.
+    let partial = RootBody {
+        tree_size: s.tree_size(),
+        merkle_root: s.merkle_root(),
+        counter: s.next_counter(),
+        timestamp: 1,
+    }
+    .sign(&k)
+    .unwrap();
+    assert_eq!(s.commit_root(&partial), Err(StoreError::Conflict));
+    assert_eq!(s.append(&value("e", 1, b"x")), Err(StoreError::Conflict));
+    s.catch_up_record(&recs[1]).unwrap();
+    s.catch_up_record(&recs[2]).unwrap();
+    s.catch_up_finish().unwrap();
+    assert_eq!(s.root(), pri.root());
 }
