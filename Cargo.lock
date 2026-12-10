@@ -902,6 +902,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvault-fake-agent"
+version = "0.0.1"
+dependencies = [
+ "openvault-client",
+ "openvault-proto",
+]
+
+[[package]]
 name = "openvault-memlock"
 version = "0.0.1"
 dependencies = [

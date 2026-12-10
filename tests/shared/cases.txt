@@ -1,0 +1,40 @@
+# The shared client test cases (docs/m4-plan.md step 1). Every language's
+# runner reads this file, and vault-fake-agent serves from it, so the
+# suites can't drift.
+#
+# One case per line: NAME EXPECT...
+#   NAME     a secret name; "" is the empty name
+#   EXPECT   ok HEX                 the secret's bytes
+#            ok repeat HEXBYTE N    N copies of one byte
+#            refused CODE           the protocol error code (vaultclient.h)
+#            error bad-name         refused by the library before sending
+#            error agent            connection failed or cut off
+#            error protocol         the agent's reply is malformed
+#
+# The C ABI reports refused CODE as a positive return and every "error"
+# kind as -1, so the C-based runners check only that much for "error".
+# Names under fake/ make vault-fake-agent misbehave (crates/fake-agent).
+# Any name not listed here is refused with 2 (DENIED), like the real agent.
+
+app/simple		ok 68756e74657232
+app/one-byte		ok 2a
+app/nuls		ok 00ff000102fe00
+app/utf8		ok e382b5e382afe383aae38383e38388
+app/max			ok repeat a5 65536
+app/denied		refused 2
+app/not-found		refused 3
+app/sealed		refused 4
+app/revoked		refused 5
+app/unavailable		refused 6
+app/internal		refused 7
+app/unlisted		refused 2
+""			error bad-name
+/abs			error bad-name
+has space		error bad-name
+fake/close		error agent
+fake/truncate		error agent
+fake/bad-rid		error protocol
+fake/zero-len		error protocol
+fake/oversize		error protocol
+fake/garbage		error protocol
+fake/wrong-type		error protocol

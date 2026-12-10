@@ -1,0 +1,25 @@
+[package]
+name = "openvault-fake-agent"
+description = "vault-fake-agent: serves the shared client test cases over the local protocol (test tool, M4)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "fake_agent"
+
+[[bin]]
+name = "vault-fake-agent"
+path = "src/main.rs"
+
+[dependencies]
+openvault-proto = { path = "../proto" }
+
+[dev-dependencies]
+openvault-client = { path = "../client" }
