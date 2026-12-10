@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod admins;
+pub mod adminseal;
 pub mod adminsig;
 pub mod agents;
 pub mod authz;

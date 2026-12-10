@@ -151,12 +151,14 @@ impl<S: Storage> State<S> {
             VaultMsg::AdminStatus(m) => self.status(m.request_id),
             VaultMsg::AdminUnseal(m) => self.unseal(m.request_id, m.kind, m.material.expose()),
             VaultMsg::AdminPut(m) => self.with_vault(rid, |v, _| {
-                v.put(&m.name, m.value.expose(), NO_POLICY, now)
+                let value = v.open_put(&rid, &m.name, m.value.expose())?;
+                v.put(&m.name, value.as_slice(), NO_POLICY, now)
                     .map(|_| ok())
             }),
             VaultMsg::AdminRotate(m) => {
                 let r = self.with_vault(rid, |v, _| {
-                    v.put(&m.name, m.value.expose(), NO_POLICY, now)
+                    let value = v.open_put(&rid, &m.name, m.value.expose())?;
+                    v.put(&m.name, value.as_slice(), NO_POLICY, now)
                         .map(|_| ok())
                 });
                 if matches!(r, VaultMsg::AdminOk(_)) {
@@ -423,9 +425,14 @@ impl<S: Storage> State<S> {
     }
 
     fn status(&mut self, request_id: [u8; 16]) -> VaultMsg {
-        let (sealed, counter) = match self {
-            Self::Unsealed(v, _) => (false, v.root().ok().flatten().map_or(0, |r| r.body.counter)),
-            _ => (true, 0),
+        let (sealed, counter, unseal_nonce) = match self {
+            Self::Unsealed(v, _) => (
+                false,
+                v.root().ok().flatten().map_or(0, |r| r.body.counter),
+                [0; 16],
+            ),
+            Self::Sealed(sv, _) => (true, 0, sv.unseal_nonce()),
+            Self::Poisoned => (true, 0, [0; 16]),
         };
         VaultMsg::AdminStatusInfo(AdminStatusInfo {
             request_id,
@@ -433,6 +440,7 @@ impl<S: Storage> State<S> {
             role: NodeRole::Primary,
             counter,
             last_scrub: 0,
+            unseal_nonce,
         })
     }
 
@@ -444,7 +452,11 @@ impl<S: Storage> State<S> {
         let Self::Sealed(sv, _) = self else {
             return VaultMsg::AdminOk(AdminOk { request_id: rid });
         };
-        match sv.submit(material) {
+        let share = match sv.open_share(&rid, material) {
+            Ok(s) => s,
+            Err(e) => return err(rid, code_for(e)),
+        };
+        match sv.submit(share.as_slice()) {
             Err(e) => return err(rid, code_for(e)),
             Ok(Progress::NeedMore { .. }) => return self.status(rid),
             Ok(Progress::Ready) => {}
@@ -570,7 +582,7 @@ mod tests {
     use super::*;
     use crate::service;
     use proto::SecretName;
-    use proto::vault::{AdminGet, AdminPut, AdminSimple, AdminUnseal};
+    use proto::vault::{AdminGet, AdminSimple, AdminUnseal};
 
     fn tmp() -> std::path::PathBuf {
         let r: [u8; 8] = crypto::rng::array();
@@ -631,26 +643,42 @@ mod tests {
         drop(v);
         let mut st = State::Sealed(SealedVault::open(&dir).unwrap(), Agents::new());
         let name = SecretName::new("a/b").unwrap();
+        let kp = crate::adminseal::KeeperPub::load(&dir).unwrap();
         let put = || {
-            VaultMsg::AdminPut(AdminPut {
-                request_id: [1; 16],
-                name: name.clone(),
-                value: SecretBytes::from_slice(b"v"),
-            })
+            VaultMsg::AdminPut(
+                crate::adminseal::put_message(&kp, [1; 16], name.clone(), b"v").unwrap(),
+            )
         };
         assert!(
             matches!(st.handle("alice", put(), 2), VaultMsg::Error(e) if e.code == ErrorCode::SEALED)
         );
 
+        let State::Sealed(sv, _) = &st else {
+            panic!("not sealed")
+        };
+        let nonce = sv.unseal_nonce();
         let unseal = |s: &[u8]| {
-            VaultMsg::AdminUnseal(AdminUnseal {
-                request_id: [2; 16],
-                kind: UnsealKind::Share,
-                material: SecretBytes::from_slice(s),
-            })
+            VaultMsg::AdminUnseal(
+                crate::adminseal::unseal_message(&kp, [2; 16], &nonce, s).unwrap(),
+            )
         };
         assert!(
             matches!(st.handle("alice", unseal(b"junk"), 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
+        // A share in plaintext, or sealed for another keeper start, is refused.
+        let plain = VaultMsg::AdminUnseal(AdminUnseal {
+            request_id: [2; 16],
+            kind: UnsealKind::Share,
+            material: SecretBytes::from_slice(shares[0].as_slice()),
+        });
+        assert!(
+            matches!(st.handle("alice", plain, 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
+        let stale = VaultMsg::AdminUnseal(
+            crate::adminseal::unseal_message(&kp, [2; 16], &[0; 16], shares[0].as_slice()).unwrap(),
+        );
+        assert!(
+            matches!(st.handle("alice", stale, 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
         assert!(
             matches!(st.handle("alice", unseal(shares[0].as_slice()), 2), VaultMsg::AdminStatusInfo(s) if s.sealed)
@@ -659,6 +687,12 @@ mod tests {
             matches!(st.handle("alice", unseal(shares[1].as_slice()), 2), VaultMsg::AdminStatusInfo(s) if !s.sealed)
         );
         assert!(st.is_unsealed());
+        // A put the frontend redirected to another name is refused.
+        let mut bad = crate::adminseal::put_message(&kp, [1; 16], name.clone(), b"v").unwrap();
+        bad.name = SecretName::new("a/c").unwrap();
+        assert!(
+            matches!(st.handle("alice", VaultMsg::AdminPut(bad), 3), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
 
         assert!(matches!(st.handle("alice", put(), 3), VaultMsg::AdminOk(_)));
         let op = Op::Get {

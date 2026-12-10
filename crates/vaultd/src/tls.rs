@@ -689,8 +689,8 @@ mod tests {
     use crate::admin::State;
     use crate::pki::{Ca, generate_admin_key};
     use crate::service;
-    use proto::vault::{AdminPut, AdminSimple};
-    use proto::{SecretBytes, SecretName};
+    use proto::SecretName;
+    use proto::vault::AdminSimple;
     use std::net::TcpListener;
 
     #[test]
@@ -733,11 +733,15 @@ mod tests {
         let mut c = Client::connect(TcpStream::connect(addr).unwrap(), ccfg, "vault.test").unwrap();
         assert_eq!(c.kx_group(), Some(rustls::NamedGroup::X25519MLKEM768));
         let name = SecretName::new("svc/token").unwrap();
-        let put = VaultMsg::AdminPut(AdminPut {
-            request_id: [1; 16],
-            name: name.clone(),
-            value: SecretBytes::from_slice(b"s3cret"),
-        });
+        let put = VaultMsg::AdminPut(
+            crate::adminseal::put_message(
+                &crate::adminseal::KeeperPub::load(&dir).unwrap(),
+                [1; 16],
+                name.clone(),
+                b"s3cret",
+            )
+            .unwrap(),
+        );
         assert!(matches!(c.call(&put).unwrap(), VaultMsg::AdminOk(_)));
         let list = VaultMsg::AdminList(proto::vault::AdminList {
             request_id: [2; 16],
@@ -922,11 +926,15 @@ mod tests {
             VaultMsg::AdminOk(_)
         ));
         // sys/ names are the vault's own.
-        let sys_put = VaultMsg::AdminPut(AdminPut {
-            request_id: [3; 16],
-            name: SecretName::new("sys/policy").unwrap(),
-            value: SecretBytes::from_slice(b"x"),
-        });
+        let sys_put = VaultMsg::AdminPut(
+            crate::adminseal::put_message(
+                &crate::adminseal::KeeperPub::load(&dir).unwrap(),
+                [3; 16],
+                SecretName::new("sys/policy").unwrap(),
+                b"x",
+            )
+            .unwrap(),
+        );
         assert!(
             matches!(admin.call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
@@ -1034,11 +1042,15 @@ mod tests {
         // With its certificate the agent fetches, then sees INVALIDATE.
         let agent_cfg = client_config(&ca_der, &cert.cert_der, ident.expose_pkcs8()).unwrap();
         let mut agent = connect(agent_cfg.clone()).unwrap();
-        let put = VaultMsg::AdminPut(AdminPut {
-            request_id: [8; 16],
-            name: SecretName::new("app/key").unwrap(),
-            value: SecretBytes::from_slice(b"v1"),
-        });
+        let put = VaultMsg::AdminPut(
+            crate::adminseal::put_message(
+                &crate::adminseal::KeeperPub::load(&dir).unwrap(),
+                [8; 16],
+                SecretName::new("app/key").unwrap(),
+                b"v1",
+            )
+            .unwrap(),
+        );
         assert!(matches!(admin.call(&put).unwrap(), VaultMsg::AdminOk(_)));
         let rid = [9; 16];
         let VaultMsg::Secret(sec) = agent.call(&fetch(rid)).unwrap() else {
@@ -1056,11 +1068,15 @@ mod tests {
                 .as_slice(),
             b"v1"
         );
-        let rotate = VaultMsg::AdminRotate(AdminPut {
-            request_id: [10; 16],
-            name: SecretName::new("app/key").unwrap(),
-            value: SecretBytes::from_slice(b"v2"),
-        });
+        let rotate = VaultMsg::AdminRotate(
+            crate::adminseal::put_message(
+                &crate::adminseal::KeeperPub::load(&dir).unwrap(),
+                [10; 16],
+                SecretName::new("app/key").unwrap(),
+                b"v2",
+            )
+            .unwrap(),
+        );
         assert!(matches!(admin.call(&rotate).unwrap(), VaultMsg::AdminOk(_)));
         match agent.recv(Duration::from_secs(5)).unwrap() {
             VaultMsg::Invalidate(inv) => assert_eq!(inv.entries[0].name.as_str(), "app/key"),

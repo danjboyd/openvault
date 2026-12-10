@@ -35,7 +35,7 @@ vaultd init -d /var/vaultd -k 3 -n 5 -s vault.example.org,10.0.0.5 \
 - `-s`: the names and addresses clients use to reach the vault, which go
   into the TLS server certificate.
 - `-a NAME=SPKI`: issues an admin client certificate per admin into `-o`,
-  alongside `ca.crt`, and lists them as the vault's admins. Give at least
+  alongside `ca.crt` and `keeper.pub`, and lists them as the vault's admins. Give at least
   three: deleting, changing policy and changing admins need two different
   admins, and an admin can be removed only while two others remain.
 
@@ -43,9 +43,13 @@ vaultd init -d /var/vaultd -k 3 -n 5 -s vault.example.org,10.0.0.5 \
 holder, then clear the terminal. The data directory is mode 0700 and every
 file in it is 0600. `mk.blob` and `keys.blob` (MK, the signing keys and the
 CA key, sealed under the root key) are useless without 3 shares. `tls.key`
-is stored unencrypted by design (DECISIONS F4).
+is stored unencrypted by design (DECISIONS F4). So is `unseal.key`, which
+opens unseal shares sealed to the keeper (DECISIONS N26).
 
-Each admin receives `ca.crt` and their own `NAME.crt`.
+Each admin receives `ca.crt`, `keeper.pub` and their own `NAME.crt`.
+vaultctl seals values and shares to the keys in `keeper.pub`, so the
+vault's network-facing process never sees them; keep it next to `ca.crt`
+or point `OPENVAULT_KEEPER` at it.
 
 ## 3. Run the vault
 

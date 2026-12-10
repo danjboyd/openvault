@@ -15,6 +15,7 @@
 .Op Fl c Ar ca.crt
 .Op Fl C Ar admin.crt
 .Op Fl K Ar admin.key
+.Op Fl P Ar keeper.pub
 .Ar command
 .Op Ar argument ...
 .Sh DESCRIPTION
@@ -26,9 +27,26 @@ The connection options may instead come from
 .Ev OPENVAULT_ADDR ,
 .Ev OPENVAULT_NAME ,
 .Ev OPENVAULT_CA ,
-.Ev OPENVAULT_CERT
+.Ev OPENVAULT_CERT ,
+.Ev OPENVAULT_KEY
 and
-.Ev OPENVAULT_KEY .
+.Ev OPENVAULT_KEEPER .
+.Pp
+Secret values and unseal shares are sealed end to end to the vault's
+keeper with the public keys in
+.Pa keeper.pub ,
+written by
+.Xr vaultd 8
+.Cm init ,
+so the vault's network-facing frontend never sees them.
+Without
+.Fl P
+or
+.Ev OPENVAULT_KEEPER ,
+.Nm
+reads
+.Pa keeper.pub
+from the directory holding the CA certificate.
 .Pp
 Deleting a secret, pushing a policy and a break-glass read are two-person
 operations: the

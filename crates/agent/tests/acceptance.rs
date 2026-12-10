@@ -15,15 +15,16 @@
 use openvault_agent::identity::Identity;
 use openvault_agent::link::{self, Server};
 use openvault_agent::{Agent, AgentError, local};
+use proto::SecretName;
 use proto::vault::{
     AdminApproveOp, AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AdminPut,
     AdminSimple, ErrorCode, Tier, VaultMsg,
 };
-use proto::{SecretBytes, SecretName};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vaultd::admin::State;
+use vaultd::adminseal::KeeperPub;
 use vaultd::tls::{self, Client, Hub};
 
 fn now() -> u64 {
@@ -48,12 +49,8 @@ fn admin_call(c: &mut Client, m: &VaultMsg) -> VaultMsg {
     c.call(m).unwrap()
 }
 
-fn put(rid: u8, name: &str, v: &[u8]) -> AdminPut {
-    AdminPut {
-        request_id: [rid; 16],
-        name: SecretName::new(name).unwrap(),
-        value: SecretBytes::from_slice(v),
-    }
+fn put(k: &KeeperPub, rid: u8, name: &str, v: &[u8]) -> AdminPut {
+    vaultd::adminseal::put_message(k, [rid; 16], SecretName::new(name).unwrap(), v).unwrap()
 }
 
 #[test]
@@ -71,6 +68,7 @@ fn m2_acceptance() {
         vaultd::service::initialise(&dir, 2, 3, t, &["vault.test".to_string()]).unwrap();
     let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
     let ca_der = read(vaultd::service::CA_CERT);
+    let kp = KeeperPub::load(&dir).unwrap();
     let (akey, spki) = vaultd::pki::generate_admin_key().unwrap();
     let acert = vault.issue_admin("alice", &spki, t).unwrap();
     let (bkey, bspki) = vaultd::pki::generate_admin_key().unwrap();
@@ -171,11 +169,17 @@ fn m2_acceptance() {
         VaultMsg::AdminOk(_)
     ));
     assert!(matches!(
-        admin_call(&mut admin, &VaultMsg::AdminPut(put(2, "app/key", b"v1"))),
+        admin_call(
+            &mut admin,
+            &VaultMsg::AdminPut(put(&kp, 2, "app/key", b"v1"))
+        ),
         VaultMsg::AdminOk(_)
     ));
     assert!(matches!(
-        admin_call(&mut admin, &VaultMsg::AdminPut(put(3, "app/other", b"x"))),
+        admin_call(
+            &mut admin,
+            &VaultMsg::AdminPut(put(&kp, 3, "app/other", b"x"))
+        ),
         VaultMsg::AdminOk(_)
     ));
 
@@ -292,7 +296,10 @@ fn m2_acceptance() {
 
     // Rotate: the vault pushes INVALIDATE; the agent drops the entry at once.
     assert!(matches!(
-        admin_call(&mut admin, &VaultMsg::AdminRotate(put(6, "app/key", b"v2"))),
+        admin_call(
+            &mut admin,
+            &VaultMsg::AdminRotate(put(&kp, 6, "app/key", b"v2"))
+        ),
         VaultMsg::AdminOk(_)
     ));
     wait_for("cache purge", || agent.cached() == 0);

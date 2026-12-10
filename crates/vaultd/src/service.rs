@@ -9,6 +9,7 @@
 //! further work, and the operator restarts it. On restart the store drops
 //! the uncommitted record (docs/m1-plan.md "Recovery").
 
+use crate::adminseal::{self, KEEPER_PUB, KeeperPub, UNSEAL_KEY};
 use crate::keeper::{self, CeremonyOutput, KeeperError, Sealed, Unsealed};
 use crate::ledger::Ledger;
 use crate::pki::{Ca, PkiError};
@@ -17,6 +18,7 @@ use crate::storage::{KeyFile, Storage};
 use crate::store::record::{RECORD_FORMAT, Record};
 use crate::store::{Store, StoreError, fsutil};
 use core::fmt;
+use crypto::e2e::AgentKemSecret;
 use crypto::hash::Hash;
 use crypto::record::RecordAad;
 use crypto::sign::DualPublicKey;
@@ -91,6 +93,12 @@ impl From<PkiError> for ServiceError {
     }
 }
 
+impl From<crypto::Error> for ServiceError {
+    fn from(e: crypto::Error) -> Self {
+        Self::Keeper(KeeperError::Crypto(e))
+    }
+}
+
 impl From<KeeperError> for ServiceError {
     fn from(e: KeeperError) -> Self {
         Self::Keeper(e)
@@ -131,6 +139,8 @@ pub fn initialise(
         ROOT_PUB,
         CA_CERT,
         TLS_KEY,
+        UNSEAL_KEY,
+        KEEPER_PUB,
         crate::store::ROOT_FILE,
     ] {
         if dir.join(f).exists() {
@@ -152,6 +162,16 @@ pub fn initialise(
     fsutil::replace(dir, CA_CERT, ca.cert_der())?;
     fsutil::replace(dir, TLS_CERT, &tls.cert_der)?;
     fsutil::replace(dir, TLS_KEY, &tls.key_pkcs8)?;
+    // Sealed admin traffic (N26): the unseal key at rest, and what
+    // vaultctl pins.
+    let unseal = AgentKemSecret::generate()?;
+    fsutil::replace(dir, UNSEAL_KEY, unseal.expose_seed())?;
+    let pinned = KeeperPub {
+        unseal: unseal.public_key()?,
+        admin: keeper.admin_seal_public()?,
+        root: keeper.root_public().clone(),
+    };
+    fsutil::replace(dir, KEEPER_PUB, &pinned.encode())?;
     let mut store = Store::open(dir, keeper.root_public())?;
     store.commit_root(&genesis_root)?;
     let ledger = Ledger::rebuild(&mut store, keeper.root_public())?;
@@ -165,6 +185,8 @@ pub struct SealedVault<S: Storage = Store> {
     storage: S,
     shares: Sealed,
     admin_get: bool,
+    unseal_key: AgentKemSecret,
+    unseal_nonce: [u8; 16],
 }
 
 impl SealedVault<Store> {
@@ -194,12 +216,35 @@ impl<S: Storage> SealedVault<S> {
         if storage.root()?.is_none() {
             return Err(ServiceError::NotInitialised);
         }
+        let seed = storage
+            .read_file(KeyFile::UnsealKey)?
+            .ok_or(ServiceError::NotInitialised)?;
+        let unseal_key = AgentKemSecret::from_seed(&seed)?;
         Ok(Self {
             root_pk,
             storage,
             shares: Sealed::new(),
             admin_get: false,
+            unseal_key,
+            unseal_nonce: crypto::rng::array(),
         })
+    }
+
+    /// The nonce shares must be sealed with for this keeper start.
+    #[must_use]
+    pub fn unseal_nonce(&self) -> [u8; 16] {
+        self.unseal_nonce
+    }
+
+    /// Open a share sealed to the unseal key for request `rid` and this
+    /// start's nonce.
+    ///
+    /// # Errors
+    /// [`KeeperError::BadShare`] for anything else.
+    pub fn open_share(&self, rid: &[u8; 16], blob: &[u8]) -> Result<LockedBuf> {
+        let info = adminseal::unseal_info(rid, &self.unseal_nonce)?;
+        crypto::e2e::open_with(&self.unseal_key, &info, blob)
+            .map_err(|_| ServiceError::Keeper(KeeperError::BadShare))
     }
 
     /// Allow admin reads of secret values (break-glass). Off by default
@@ -313,6 +358,18 @@ impl<S: Storage> Vault<S> {
             halted: false,
             admin_get: false,
         }
+    }
+
+    /// Open a `put` or `rotate` value sealed for request `rid`.
+    ///
+    /// # Errors
+    /// [`ServiceError::AdminAuth`] if it doesn't open: the frontend changed
+    /// it, or vaultctl pinned another vault's keys.
+    pub fn open_put(&self, rid: &[u8; 16], name: &SecretName, blob: &[u8]) -> Result<LockedBuf> {
+        let info = adminseal::put_info(rid, name)?;
+        self.keeper
+            .open_admin(&info, blob)
+            .map_err(|_| ServiceError::AdminAuth)
     }
 
     /// Whether a failed write has halted the vault.

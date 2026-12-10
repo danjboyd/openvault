@@ -44,6 +44,8 @@ issues an administrator certificate for a public key made by
 .Cm keygen ,
 written with
 .Pa ca.crt
+and
+.Pa keeper.pub
 to
 .Ar outdir .
 .Pp
@@ -88,7 +90,7 @@ Hosts enroll and fetch secrets through
 what each may read is set by
 .Xr policy.conf 5 .
 .Sh FILES
-.Bl -tag -width "dir/tls.key" -compact
+.Bl -tag -width "dir/keeper.pub" -compact
 .It Ar dir Ns /mk.blob
 master key, sealed under the root key
 .It Ar dir Ns /keys.blob
@@ -97,6 +99,12 @@ signing keys and CA key, sealed under the root key
 append-only, signed record log
 .It Ar dir Ns /tls.key
 TLS server key, stored unencrypted so a sealed vault can be unsealed over TLS
+.It Ar dir Ns /unseal.key
+key that opens unseal shares sealed by
+.Xr vaultctl 8 ,
+stored unencrypted for the same reason
+.It Ar dir Ns /keeper.pub
+the keeper's public keys, which administrators pin
 .El
 .Sh SEE ALSO
 .Xr vaultclient 3 ,

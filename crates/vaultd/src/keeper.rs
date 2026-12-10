@@ -22,6 +22,7 @@
 
 use crate::root::{RootBody, SignedRoot};
 use core::fmt;
+use crypto::e2e::AgentKemSecret;
 use crypto::keys::{KEY_LEN, Key32};
 use crypto::record::{self, RecordAad, SealedRecord};
 use crypto::sign::{DualPublicKey, DualSigningKey};
@@ -37,6 +38,7 @@ const MK_KCV_LABEL: &[u8] = b"openvault/mk";
 const TAG_ROOT_SEEDS: u8 = 1;
 const TAG_AUDIT_SEEDS: u8 = 2;
 const TAG_CA_KEY: u8 = 3;
+const TAG_ADMIN_SEAL: u8 = 4;
 
 /// Keeper failures. Messages carry no key material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +186,7 @@ pub fn ceremony(k: u8, n: u8, now: u64, ca_key_pkcs8: &[u8]) -> Result<(Ceremony
     let mk = Key32::generate()?;
     let root_key = DualSigningKey::generate()?;
     let audit_key = DualSigningKey::generate()?;
+    let admin_seal = AgentKemSecret::generate()?;
     let mk_kcv = kcv::compute(mk.expose(), MK_KCV_LABEL)?;
 
     let mk_blob = seal_blob(&rk, KIND_MK, &mk_kcv, mk.expose())?;
@@ -191,6 +194,7 @@ pub fn ceremony(k: u8, n: u8, now: u64, ca_key_pkcs8: &[u8]) -> Result<(Ceremony
         (TAG_ROOT_SEEDS, root_key.expose_seeds()),
         (TAG_AUDIT_SEEDS, audit_key.expose_seeds()),
         (TAG_CA_KEY, ca_key_pkcs8),
+        (TAG_ADMIN_SEAL, admin_seal.expose_seed()),
     ])?;
     let ca_key = LockedBuf::from_slice(ca_key_pkcs8).map_err(crypto::Error::from)?;
     let keys_blob = seal_blob(&rk, KIND_KEYS, &mk_kcv, bundle.as_slice())?;
@@ -203,6 +207,7 @@ pub fn ceremony(k: u8, n: u8, now: u64, ca_key_pkcs8: &[u8]) -> Result<(Ceremony
         root_key,
         audit_key,
         ca_key,
+        admin_seal,
     };
     let genesis_root = keeper.sign_root(RootBody {
         tree_size: 0,
@@ -320,12 +325,15 @@ impl Sealed {
             DualSigningKey::from_seeds(bundle_item(bundle.as_slice(), TAG_AUDIT_SEEDS)?)?;
         let ca_key = LockedBuf::from_slice(bundle_item(bundle.as_slice(), TAG_CA_KEY)?)
             .map_err(crypto::Error::from)?;
+        let admin_seal =
+            AgentKemSecret::from_seed(bundle_item(bundle.as_slice(), TAG_ADMIN_SEAL)?)?;
         Ok(Unsealed {
             mk,
             mk_kcv,
             root_key,
             audit_key,
             ca_key,
+            admin_seal,
         })
     }
 }
@@ -338,6 +346,7 @@ pub struct Unsealed {
     root_key: DualSigningKey,
     audit_key: DualSigningKey,
     ca_key: LockedBuf,
+    admin_seal: AgentKemSecret,
 }
 
 impl Unsealed {
@@ -351,6 +360,23 @@ impl Unsealed {
     #[must_use]
     pub fn root_public(&self) -> &DualPublicKey {
         self.root_key.public()
+    }
+
+    /// The admin seal public key (X-Wing), pinned by vaultctl.
+    ///
+    /// # Errors
+    /// Never for a key made here.
+    pub fn admin_seal_public(&self) -> Result<Vec<u8>> {
+        Ok(self.admin_seal.public_key()?)
+    }
+
+    /// Open a value an admin sealed to the keeper under `info`
+    /// ([`crate::adminseal`]).
+    ///
+    /// # Errors
+    /// `Decrypt` for anything not sealed to this key under `info`.
+    pub fn open_admin(&self, info: &[u8], blob: &[u8]) -> Result<LockedBuf> {
+        Ok(crypto::e2e::open_with(&self.admin_seal, info, blob)?)
     }
 
     /// The audit-signing public key.

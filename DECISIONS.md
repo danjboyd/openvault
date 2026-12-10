@@ -590,3 +590,28 @@ behind its seam until the owner decides otherwise.
      later. The m2 smoke and the TPM test (`AGENT_ROOT=1`) run the agent
      as root under its filter, with no kills logged.
   9. aarch64 builds the same lists but is untested.
+- **N26. Admin traffic sealed to the keeper (ask #11617, 2026-12-10).**
+  Design in docs/m3-plan.md ("Admin traffic sealed to the keeper"). Done
+  so far:
+  1. `crypto::e2e::seal_to` and `open_with`: the agent construction
+     (X-Wing, HKDF-SHA-512, XChaCha20-Poly1305) with a caller-built
+     context, starting with its own domain label. No new primitive and no
+     new dependency.
+  2. `vaultd init` makes two X-Wing keys. The *admin seal key* is in the
+     keys blob under RK and opens `put`/`rotate` values. The *unseal key*
+     is `unseal.key` (0600): shares arrive while the keeper is sealed, so
+     it can't be under RK. **Trade-off:** someone who reads the vault's
+     disk *and* controls the frontend can read shares as they arrive. Before
+     this change, the frontend alone could.
+  3. `keeper.pub` (both public keys plus the root signing key) goes to
+     `init -o` with `ca.crt`. vaultctl pins it (`-P`, `OPENVAULT_KEEPER`, or
+     next to the CA). `ADMIN_PUT`/`ADMIN_ROTATE` values and `ADMIN_UNSEAL`
+     material are now sealed blobs. That is a wire change, made in place:
+     nothing is deployed.
+  4. Contexts bind the purpose, the request ID, and the name (put) or the
+     keeper's unseal nonce (shares). The nonce is 16 random bytes per
+     keeper start, given in `ADMIN_STATUS_INFO`, so shares a frontend kept
+     from one start don't open at the next. A value the frontend moves to
+     another name doesn't open, and is refused as `DENIED`.
+  5. Still to come: sealed break-glass replies (to a per-request vaultctl
+     key bound into the collect signature), and keeper-signed receipts.

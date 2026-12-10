@@ -572,9 +572,16 @@ impl AdminSimple {
 pub struct AdminUnseal {
     pub request_id: RequestId,
     pub kind: UnsealKind,
-    /// The share or PIN. Secret.
+    /// The share or PIN, sealed to the keeper's unseal key with its current
+    /// unseal nonce (vaultd `adminseal`).
     pub material: SecretBytes,
 }
+
+/// Largest sealed unseal material: a 1 KiB share or PIN, sealed.
+pub const MAX_UNSEAL: usize = 1024 + crate::SEAL_OVERHEAD;
+
+/// Largest sealed `put` or `rotate` value.
+pub const MAX_SEALED_SECRET: usize = MAX_SECRET + crate::SEAL_OVERHEAD;
 
 impl Message for AdminUnseal {
     const TYPE: MsgType = MsgType::AdminUnseal;
@@ -582,14 +589,14 @@ impl Message for AdminUnseal {
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
         put_u8(out, self.kind.code());
-        put_blob(out, self.material.expose(), 1024)
+        put_blob(out, self.material.expose(), MAX_UNSEAL)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             request_id: read_rid(r)?,
             kind: UnsealKind::read(r)?,
-            material: r.secret(1024)?,
+            material: r.secret(MAX_UNSEAL)?,
         })
     }
 }
@@ -600,7 +607,7 @@ impl Message for AdminUnseal {
 pub struct AdminPut {
     pub request_id: RequestId,
     pub name: SecretName,
-    /// The secret value, at most 64 KiB. Secret.
+    /// The value (at most 64 KiB) sealed to the keeper's admin seal key.
     pub value: SecretBytes,
 }
 
@@ -608,14 +615,14 @@ impl AdminPut {
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
         self.name.write(out)?;
-        put_blob(out, self.value.expose(), MAX_SECRET)
+        put_blob(out, self.value.expose(), MAX_SEALED_SECRET)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             request_id: read_rid(r)?,
             name: SecretName::read(r)?,
-            value: r.secret(MAX_SECRET)?,
+            value: r.secret(MAX_SEALED_SECRET)?,
         })
     }
 
@@ -1348,6 +1355,9 @@ pub struct AdminStatusInfo {
     pub counter: u64,
     /// Unix seconds of the last completed scrub; 0 if never.
     pub last_scrub: u64,
+    /// While sealed: the nonce unseal shares must be sealed with (new at
+    /// each keeper start). Zero when unsealed.
+    pub unseal_nonce: [u8; 16],
 }
 
 impl Message for AdminStatusInfo {
@@ -1359,6 +1369,7 @@ impl Message for AdminStatusInfo {
         put_u8(out, self.role.code());
         put_u64(out, self.counter);
         put_u64(out, self.last_scrub);
+        out.extend_from_slice(&self.unseal_nonce);
         Ok(())
     }
 
@@ -1369,6 +1380,7 @@ impl Message for AdminStatusInfo {
             role: NodeRole::read(r)?,
             counter: r.u64()?,
             last_scrub: r.u64()?,
+            unseal_nonce: r.array()?,
         })
     }
 }
@@ -2152,6 +2164,7 @@ mod tests {
                 role: NodeRole::Primary,
                 counter: 12,
                 last_scrub: 0,
+                unseal_nonce: [7; 16],
             }),
             VaultMsg::AdminListResult(AdminListResult {
                 request_id: RID,
@@ -2286,7 +2299,7 @@ mod tests {
         let put = AdminPut {
             request_id: RID,
             name: name("x"),
-            value: SecretBytes::from_slice(&vec![0; MAX_SECRET + 1]),
+            value: SecretBytes::from_slice(&vec![0; MAX_SEALED_SECRET + 1]),
         };
         assert_eq!(
             VaultMsg::AdminPut(put).encode_frame(),
@@ -2294,8 +2307,8 @@ mod tests {
         );
         let mut body = RID.to_vec();
         put_string(&mut body, "x").unwrap();
-        put_u32(&mut body, u32::try_from(MAX_SECRET + 1).unwrap());
-        body.extend(vec![0; MAX_SECRET + 1]);
+        put_u32(&mut body, u32::try_from(MAX_SEALED_SECRET + 1).unwrap());
+        body.extend(vec![0; MAX_SEALED_SECRET + 1]);
         assert_eq!(
             VaultMsg::decode(MsgType::AdminPut, &body),
             Err(ProtoError::TooLarge)

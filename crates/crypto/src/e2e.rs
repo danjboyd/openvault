@@ -79,7 +79,8 @@ impl Context<'_> {
     }
 }
 
-/// An agent's KEM private key: the 32-byte X-Wing seed, in locked memory.
+/// A KEM private key (an agent's, or one of the keeper's sealing keys):
+/// the 32-byte X-Wing seed, in locked memory.
 #[derive(Debug)]
 pub struct AgentKemSecret {
     seed: Key32,
@@ -162,16 +163,27 @@ pub(crate) fn seal_with(
     eseed: &[u8; ENCAPSULATION_RANDOMNESS_LEN],
     nonce: &[u8; NONCE_LEN],
 ) -> Result<Vec<u8>> {
-    if plaintext.is_empty() {
+    seal_info(agent_public_key, &ctx.encode()?, plaintext, eseed, nonce)
+}
+
+/// The construction with a caller-built context (`info`), shared by
+/// [`seal_to_agent`] and [`seal_to`].
+fn seal_info(
+    agent_public_key: &[u8],
+    info: &[u8],
+    plaintext: &[u8],
+    eseed: &[u8; ENCAPSULATION_RANDOMNESS_LEN],
+    nonce: &[u8; NONCE_LEN],
+) -> Result<Vec<u8>> {
+    if plaintext.is_empty() || info.is_empty() {
         return Err(Error::InvalidInput);
     }
-    let info = ctx.encode()?;
     let ek = EncapsulationKey::try_from(agent_public_key).map_err(|_| Error::InvalidKey)?;
     let (kem_ct, mut shared) = ek.encapsulate_deterministic(&(*eseed).into());
-    let key = derive_key(shared.as_slice(), &info);
+    let key = derive_key(shared.as_slice(), info);
     shared.zeroize();
     let key = key?;
-    let sealed = aead::seal(key.as_slice(), nonce, &info, plaintext)?;
+    let sealed = aead::seal(key.as_slice(), nonce, info, plaintext)?;
 
     let mut out = Vec::with_capacity(OVERHEAD.saturating_add(plaintext.len()));
     out.push(BLOB_VERSION);
@@ -191,7 +203,34 @@ pub fn open_from_vault(
     ctx: &Context<'_>,
     blob: &[u8],
 ) -> Result<LockedBuf> {
-    let info = ctx.encode()?;
+    open_info(secret, &ctx.encode()?, blob)
+}
+
+/// Seal `plaintext` to `public_key` under a context the caller builds,
+/// which must start with its own domain label (for example
+/// `"openvault/admin-seal/v1"`) so blobs for one purpose never open as
+/// another. The same construction as [`seal_to_agent`].
+///
+/// # Errors
+/// As [`seal_to_agent`].
+pub fn seal_to(public_key: &[u8], info: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    let mut eseed = Zeroizing::new([0u8; ENCAPSULATION_RANDOMNESS_LEN]);
+    rng::fill(eseed.as_mut_slice());
+    seal_info(public_key, info, plaintext, &eseed, &rng::array())
+}
+
+/// Open a [`seal_to`] blob made with the same `info`.
+///
+/// # Errors
+/// As [`open_from_vault`].
+pub fn open_with(secret: &AgentKemSecret, info: &[u8], blob: &[u8]) -> Result<LockedBuf> {
+    open_info(secret, info, blob)
+}
+
+fn open_info(secret: &AgentKemSecret, info: &[u8], blob: &[u8]) -> Result<LockedBuf> {
+    if info.is_empty() {
+        return Err(Error::InvalidInput);
+    }
     let (ver, rest) = blob.split_first().ok_or(Error::Decrypt)?;
     if *ver != BLOB_VERSION || rest.len() < KEM_CT_LEN + NONCE_LEN + TAG_LEN {
         return Err(Error::Decrypt);
@@ -203,9 +242,9 @@ pub fn open_from_vault(
 
     let dk = secret.decap_key()?;
     let mut shared = dk.try_decapsulate(&kem_ct).map_err(|_| Error::Decrypt)?;
-    let key = derive_key(shared.as_slice(), &info);
+    let key = derive_key(shared.as_slice(), info);
     shared.zeroize();
-    aead::open_locked(key?.as_slice(), &nonce, &info, sealed)
+    aead::open_locked(key?.as_slice(), &nonce, info, sealed)
 }
 
 #[cfg(test)]
@@ -367,5 +406,22 @@ mod tests {
             seal_to_agent(&[0u8; 10], &c, b"s").unwrap_err(),
             Error::InvalidKey
         );
+    }
+
+    #[test]
+    fn seal_to_binds_its_context() {
+        let k = AgentKemSecret::generate().unwrap();
+        let pk = k.public_key().unwrap();
+        let blob = seal_to(&pk, b"openvault/test/v1|a", b"value").unwrap();
+        assert_eq!(
+            open_with(&k, b"openvault/test/v1|a", &blob)
+                .unwrap()
+                .as_slice(),
+            b"value"
+        );
+        assert!(open_with(&k, b"openvault/test/v1|b", &blob).is_err());
+        let other = AgentKemSecret::generate().unwrap();
+        assert!(open_with(&other, b"openvault/test/v1|a", &blob).is_err());
+        assert!(seal_to(&pk, b"", b"value").is_err());
     }
 }

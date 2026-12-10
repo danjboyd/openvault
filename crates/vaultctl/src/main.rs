@@ -26,28 +26,35 @@
 //! vaultctl [conn] ekca FILE            # push the trusted EK CA bundle (PEM, signed)
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -C ADMIN.crt -K ADMIN.key
+//!       -P KEEPER.pub
 //!       (or OPENVAULT_ADDR, OPENVAULT_NAME, OPENVAULT_CA, OPENVAULT_CERT,
-//!        OPENVAULT_KEY)
+//!        OPENVAULT_KEY, OPENVAULT_KEEPER; keeper.pub defaults to the file
+//!        next to the CA certificate)
 //! ```
+//!
+//! Values, shares and break-glass replies are sealed end to end to the
+//! keeper's pinned keys, so the vault's TLS frontend never sees them
+//! (`vaultd::adminseal`, DECISIONS N26).
 //!
 //! In M1 the admin key is a software P-256 key; YubiKey PIV comes later and
 //! changes only where the key lives.
 
+use proto::SecretName;
 use proto::vault::{
     AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush,
     AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet, AdminPolicyPush,
-    AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
+    AdminPut, AdminSimple, Tier, VaultMsg,
 };
-use proto::{SecretBytes, SecretName};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::ExitCode;
+use vaultd::adminseal::{self, KeeperPub};
 use vaultd::tls::Client;
 use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME"
     );
     ExitCode::from(2)
 }
@@ -116,6 +123,49 @@ struct Conn {
     ca: String,
     cert: String,
     key: String,
+    keeper: String,
+}
+
+impl Conn {
+    /// The pinned keeper keys: `-P`, or `keeper.pub` next to the CA.
+    fn keeper(&self) -> Result<KeeperPub, String> {
+        let path = if self.keeper.is_empty() {
+            std::path::Path::new(&self.ca).with_file_name(vaultd::adminseal::KEEPER_PUB)
+        } else {
+            std::path::PathBuf::from(&self.keeper)
+        };
+        let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        KeeperPub::decode(&b).map_err(|_| format!("{}: not a keeper.pub file", path.display()))
+    }
+}
+
+/// Seal a `put` or `rotate` value for request `request_id`.
+fn sealed_put(c: &Conn, request_id: [u8; 16], name: SecretName) -> Result<AdminPut, String> {
+    let k = c.keeper()?;
+    adminseal::put_message(&k, request_id, name, &read_stdin()?).map_err(|e| e.to_string())
+}
+
+/// Read a share and seal it to the unseal key with the keeper's current
+/// nonce (asked for first, on the same connection).
+fn unseal(c: &Conn) -> Result<(), String> {
+    let k = c.keeper()?;
+    let input = read_stdin()?;
+    let text = std::str::from_utf8(&input).map_err(|_| "share is not hex")?;
+    let share = unhex(text).ok_or("share is not hex")?;
+    let mut client = connect(c)?;
+    let status = client
+        .call(&VaultMsg::AdminStatus(AdminSimple { request_id: rid() }))
+        .map_err(|e| e.to_string())?;
+    let nonce = match status {
+        VaultMsg::AdminStatusInfo(s) if s.sealed => s.unseal_nonce,
+        VaultMsg::AdminStatusInfo(_) => return show(status),
+        other => return show(other),
+    };
+    let m = adminseal::unseal_message(&k, rid(), &nonce, &share).map_err(|e| e.to_string())?;
+    let reply = client
+        .call(&VaultMsg::AdminUnseal(m))
+        .map_err(|e| e.to_string())?;
+    show(reply)
 }
 
 fn env(k: &str) -> String {
@@ -200,6 +250,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         ca: env("OPENVAULT_CA"),
         cert: env("OPENVAULT_CERT"),
         key: env("OPENVAULT_KEY"),
+        keeper: env("OPENVAULT_KEEPER"),
     };
     let mut rest = args;
     while let [flag, val, tail @ ..] = rest {
@@ -209,6 +260,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             "-c" => &mut c.ca,
             "-C" => &mut c.cert,
             "-K" => &mut c.key,
+            "-P" => &mut c.keeper,
             _ => break,
         };
         val.clone_into(slot);
@@ -218,21 +270,8 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
     let req = match rest {
         [cmd, prefix] if cmd == "keygen" => return keygen(prefix).map(Some),
         [cmd] if cmd == "status" => VaultMsg::AdminStatus(AdminSimple { request_id: rid() }),
-        [cmd] if cmd == "unseal" => {
-            let input = read_stdin()?;
-            let text = std::str::from_utf8(&input).map_err(|_| "share is not hex")?;
-            let share = unhex(text).ok_or("share is not hex")?;
-            VaultMsg::AdminUnseal(AdminUnseal {
-                request_id: rid(),
-                kind: UnsealKind::Share,
-                material: SecretBytes::from_slice(&share),
-            })
-        }
-        [cmd, n] if cmd == "put" => VaultMsg::AdminPut(AdminPut {
-            request_id: rid(),
-            name: name(n)?,
-            value: SecretBytes::from_slice(&read_stdin()?),
-        }),
+        [cmd] if cmd == "unseal" => return unseal(&c).map(Some),
+        [cmd, n] if cmd == "put" => VaultMsg::AdminPut(sealed_put(&c, rid(), name(n)?)?),
         [cmd, flag, id, n] if cmd == "get" && flag == "--op" => collect(&c, id, name(n)?)?,
         [cmd, n, rest @ ..] if cmd == "get" && rest.len() <= 1 => {
             let version = match rest.first() {
@@ -241,11 +280,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             };
             get(&c, name(n)?, version)?
         }
-        [cmd, n] if cmd == "rotate" => VaultMsg::AdminRotate(AdminPut {
-            request_id: rid(),
-            name: name(n)?,
-            value: SecretBytes::from_slice(&read_stdin()?),
-        }),
+        [cmd, n] if cmd == "rotate" => VaultMsg::AdminRotate(sealed_put(&c, rid(), name(n)?)?),
         [cmd, host, rest @ ..] if cmd == "enroll" && rest.len() <= 1 => {
             VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
                 request_id: rid(),

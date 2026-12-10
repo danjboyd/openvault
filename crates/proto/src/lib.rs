@@ -39,6 +39,10 @@ pub const MAX_PAYLOAD: usize = 128 * 1024;
 /// Largest secret value in bytes (64 KiB; spec § Non-goals).
 pub const MAX_SECRET: usize = 64 * 1024;
 
+/// What sealing a value to the keeper adds (`crypto::e2e::OVERHEAD`: version,
+/// X-Wing ciphertext, nonce, tag); vaultd's tests check the two agree.
+pub const SEAL_OVERHEAD: usize = 1 + 1120 + 24 + 16;
+
 /// A 128-bit request identifier, carried by every request and echoed by its
 /// response so the audit log can record it.
 pub type RequestId = [u8; 16];

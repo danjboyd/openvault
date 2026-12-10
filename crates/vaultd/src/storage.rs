@@ -22,6 +22,8 @@ pub enum KeyFile {
     RootPub,
     /// Internal CA certificate.
     CaCert,
+    /// The unseal key's seed (sealed admin traffic, N26).
+    UnsealKey,
 }
 
 impl KeyFile {
@@ -33,6 +35,7 @@ impl KeyFile {
             Self::KeysBlob => crate::service::KEYS_BLOB,
             Self::RootPub => crate::service::ROOT_PUB,
             Self::CaCert => crate::service::CA_CERT,
+            Self::UnsealKey => crate::adminseal::UNSEAL_KEY,
         }
     }
 
@@ -44,6 +47,7 @@ impl KeyFile {
             Self::KeysBlob => 2,
             Self::RootPub => 3,
             Self::CaCert => 4,
+            Self::UnsealKey => 5,
         }
     }
 
@@ -55,6 +59,7 @@ impl KeyFile {
             2 => Self::KeysBlob,
             3 => Self::RootPub,
             4 => Self::CaCert,
+            5 => Self::UnsealKey,
             _ => return None,
         })
     }
