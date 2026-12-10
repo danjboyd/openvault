@@ -1,0 +1,155 @@
+# M5 plan: the Windows agent
+
+Spec acceptance for M5: **the agent enrolls with the TPM via TBS, and the
+Python and Perl client tests pass on Windows.**
+
+Spec sources: § Per-platform evidence (Windows: TPM via TBS, identity key
+in the Microsoft Platform Crypto Provider, quote plus the TCG measured
+boot log), § Local protocol (named pipe `\\.\pipe\vault-agent`, DACL for
+`vault-clients`, caller from `GetNamedPipeClientProcessId` and the token
+SID), § Platform key back ends (Windows: KEM private key encrypted under
+a TPM-backed key; Windows service with a virtual service account),
+§ Hardening (restricted service token, DEP and CFG, no interactive
+desktop), § Client libraries (Python wheels for Windows, Strawberry Perl).
+
+## What already exists
+
+- The agent's key seam from M3 (N19): software keys (T3), or TPM keys
+  through `crates/platform-tpm` (Linux, `tss-esapi`). The agent signs
+  attestation responses and TLS handshakes through the seam and unseals
+  the X-Wing seed once into locked memory.
+- The vault verifies TPM evidence without tpm2-tss (N17): hand-written
+  parsers in `proto::tpm`, `crypto::tpm::verify_attest` and
+  `make_credential`. These don't care which OS produced the quote.
+- The client core, C ABI and the three bindings (M4), with
+  `vault-fake-agent` and `tools/m4-suite/run.sh`. All of them speak the
+  local protocol over a Unix socket today.
+- `crates/platform-win` is an empty placeholder.
+
+## Decision before code: TBS and NCrypt directly, not tpm2-tss
+
+The spec asks for this to be settled before M5: does `tss-esapi` work on
+Windows through TBS, or does the agent call TBS and NCrypt directly?
+
+**Recommendation: call them directly, through `windows-sys`.**
+
+- The spec puts the identity key in the Platform Crypto Provider. The PCP
+  owns its TPM keys (it creates them under its own storage key, with its
+  own authorization). A key that tss-esapi created through TBS is not a
+  PCP key, so tss-esapi alone can't satisfy the spec, and the agent
+  would need both stacks.
+- What tss-esapi would add on Windows is covered by the PCP and TBS:
+  - keys: `NCryptCreatePersistedKey` on `MS_PLATFORM_CRYPTO_PROVIDER`;
+  - quote: `NCryptCreateClaim` with a platform claim and our nonce;
+  - EK public key and certificate: PCP properties;
+  - credential activation: the PCP activation property;
+  - the measured boot log: `Tbsi_Get_TCG_Log`.
+- tss-esapi on Windows needs tpm2-tss built for Windows (a separate C
+  build with its own toolchain) and a TBS TCTI. That's more native code
+  to ship and audit, for less spec coverage.
+- `windows-sys` is Microsoft's raw binding crate: no runtime, no COM
+  wrappers. It would be justified in DEPENDENCIES.md and scoped to Windows
+  targets only, like tss-esapi is to Linux.
+
+This is recorded as a decision behind the existing key seam. If PCP
+turns out unable to do something the vault needs, for example a quote
+format the verifier can't accept, the fallback is raw TPM commands over
+`Tbsip_Submit_Command`. The vault already parses those structures. That
+check is the first thing step 1 does on real hardware.
+
+## Pieces, in build order
+
+### 0. Windows target in the build
+
+- `cargo check` and `clippy` for `x86_64-pc-windows-gnu` from Linux, under
+  the memory cap. Gate the Unix-only code (memlock's mmap, `SO_PEERCRED`,
+  fork guards, seccomp, Landlock) behind `cfg(unix)`, so the agent and
+  client crates compile for Windows before any Windows code is written.
+- Add `windows-sys` with only the features used. Update cargo-deny and
+  cargo-vet.
+
+### 1. Platform Crypto Provider back end (`crates/platform-win`)
+
+The same interface as `platform-tpm`:
+
+- an ECDSA P-256 identity key in the PCP, non-exportable;
+- an AK, created as a PCP identity (attestation) key;
+- the EK public key and certificate, if the TPM has one;
+- a nonce-bound quote over the configured PCRs, plus the TCG log;
+- credential activation of the vault's MakeCredential blob for the AK;
+- the X-Wing seed encrypted under a PCP RSA-2048 key (OAEP), and
+  decrypted once at start into locked memory.
+
+The PCP keeps the private keys; `statedir` holds only key names and the
+encrypted seed. Tests run against the real TPM (or vTPM) on the Windows
+host. The first test checks that the PCP quote verifies with
+`crypto::tpm::verify_attest`, and that the vault's MakeCredential
+activates through PCP.
+
+### 2. TCG event log on the vault
+
+- A parser for the TCG PC Client event log (crypto-agile format), with a
+  fuzz target like every other parser. It rejects trailing bytes and
+  oversize fields.
+- Replay the log's PCR extends and require the result to equal the
+  quoted PCR digest; then compare with the golden values as on Linux.
+  Linux agents can send their log too (optional there, as IMA is off).
+
+### 3. Local transport: named pipe
+
+- Agent: a `\\.\pipe\vault-agent` server with a DACL that grants
+  `vault-clients` and the service's own SID, rejects remote clients
+  (`PIPE_REJECT_REMOTE_CLIENTS`), and accepts one instance per client.
+- Caller identity: `GetNamedPipeClientProcessId`, then the client token's
+  user SID (the policy's `account`) and `QueryFullProcessImageNameW` (the
+  advisory `app`), forwarded with each FETCH as on Linux.
+- Client core: open the pipe instead of the socket. The frame format and
+  the read-straight-into-the-locked-buffer path stay the same.
+
+### 4. Locked memory on Windows (`crates/memlock`)
+
+- `VirtualAlloc` and `VirtualLock`, with the working set raised as
+  needed, then `VirtualFree` after a zeroize.
+- Excluding the buffer from crash dumps: Windows Error Reporting can be
+  told to exclude a block. The plan records honestly what each kind of
+  dump does and doesn't respect.
+- No fork on Windows, so no wipe-on-fork; the pid guards are no-ops there.
+- The seven-rule tests from M4 step 0 get Windows variants, or are marked
+  as not applicable with a reason.
+
+### 5. Windows service
+
+- A Windows service running as a virtual service account
+  (`NT SERVICE\vault-agent`), with a restricted token, no interactive
+  desktop, DEP and CFG on (linker flags), and an install and uninstall
+  path in the agent binary.
+- The MSI is packaging (M9's job); M5 installs with the agent's own
+  `install` command.
+
+### 6. Client libraries on Windows and the acceptance run
+
+- `vault-fake-agent` on a named pipe, so `m4-suite` runs on Windows.
+- Python: an abi3 wheel for Windows (`maturin` or a plain cargo build plus
+  the `.pyd` rename). The Python runner passes.
+- Perl: Strawberry Perl with its MinGW toolchain, linking the
+  `libvaultclient` DLL. The Perl runner passes.
+- Objective-C on Windows waits until the GNUstep toolchain there is
+  confirmed (the C ABI build must match it).
+- Acceptance: on the Windows host, `vault-agent enroll` against a test
+  vaultd, admin approval, then a FETCH through each binding, with the
+  agent running as the service.
+
+## What M5 needs that I don't have yet
+
+- **A Windows host with a TPM 2.0** (or vTPM), reachable over ssh, that I
+  can start and stop like the OpenBSD build VM. I've asked devops.
+  Steps 0, 2 and parts of 3 and 4 can be done from Linux before it exists
+  (cross-compile, the event-log parser and fuzzing, the vault side).
+- The new dependency (`windows-sys`), justified in DEPENDENCIES.md as
+  usual.
+
+## Not in M5
+
+- The MSI package and code signing (M9).
+- Objective-C on Windows (waits for the toolchain decision).
+- macOS (M7).
