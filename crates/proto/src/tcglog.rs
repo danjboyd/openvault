@@ -141,13 +141,18 @@ impl EventLog {
                 .ok()
                 .filter(|p| usize::from(*p) < PCR_COUNT)
                 .ok_or(ProtoError::BadValue)?;
-            // TPML_DIGEST_VALUES: one digest per announced algorithm.
-            if len32(&mut r)? != algs.len() {
+            // TPML_DIGEST_VALUES: at most one digest per announced
+            // algorithm. Windows logs its own events in the active bank
+            // only (SHA-256 on the test host, which announces four), so
+            // not every announced bank need be present; an extended event
+            // still needs SHA-256, the only one replayed.
+            let count = len32(&mut r)?;
+            if count == 0 || count > algs.len() {
                 return Err(ProtoError::BadValue);
             }
             let mut sha256 = None;
             let mut got = 0u16;
-            for _ in 0..algs.len() {
+            for _ in 0..count {
                 let alg = le16(&mut r)?;
                 let (i, (_, size)) = algs
                     .iter()
@@ -241,6 +246,21 @@ mod tests {
             self
         }
 
+        /// An event carrying digests for `algs` only (a subset, or a
+        /// malformed list).
+        pub(crate) fn event_in(mut self, pcr: u32, ty: u32, algs: &[(u16, usize)]) -> Self {
+            self.out.extend_from_slice(&pcr.to_le_bytes());
+            self.out.extend_from_slice(&ty.to_le_bytes());
+            self.out
+                .extend_from_slice(&u32::try_from(algs.len()).unwrap().to_le_bytes());
+            for (a, s) in algs {
+                self.out.extend_from_slice(&a.to_le_bytes());
+                self.out.extend(core::iter::repeat_n(0x33, *s));
+            }
+            self.out.extend_from_slice(&0u32.to_le_bytes());
+            self
+        }
+
         pub(crate) fn build(self) -> Vec<u8> {
             self.out
         }
@@ -311,5 +331,42 @@ mod tests {
         // Wrong SHA-256 size in the Spec ID event.
         let wrong = Builder::new(&[(ALG_SHA256, 20)]).build();
         assert_eq!(EventLog::decode(&wrong), Err(ProtoError::BadValue));
+    }
+
+    #[test]
+    fn events_may_carry_a_subset_of_the_banks() {
+        let sha256 = [(ALG_SHA256, 32)];
+        let ok = Builder::new(&BOTH).event_in(12, 6, &sha256).build();
+        let l = EventLog::decode(&ok).unwrap();
+        assert_eq!(l.events[0].sha256, [0x33; 32]);
+        // An extended event without SHA-256, an empty list, more digests
+        // than banks, or one bank twice: refused.
+        for bad in [
+            &[(ALG_SHA1, 20)][..],
+            &[][..],
+            &[(ALG_SHA1, 20), (ALG_SHA256, 32), (ALG_SHA256, 32)][..],
+            &[(ALG_SHA256, 32), (ALG_SHA256, 32)][..],
+        ] {
+            let b = Builder::new(&BOTH).event_in(12, 6, bad).build();
+            assert!(EventLog::decode(&b).is_err(), "{bad:?}");
+        }
+        // EV_NO_ACTION needs no SHA-256.
+        let b = Builder::new(&BOTH)
+            .event_in(0, EV_NO_ACTION, &[(ALG_SHA1, 20)])
+            .build();
+        assert!(EventLog::decode(&b).is_ok());
+    }
+
+    /// The boot log of the Windows Server 2022 test host (OCI shielded
+    /// instance, vTPM; 2026-12-10). Public measurement data. Firmware
+    /// events carry four banks, Windows' own only SHA-256.
+    #[test]
+    fn real_windows_log_parses() {
+        let b = include_bytes!("../tests/fixtures/tpm/windows-tcglog.bin");
+        let l = EventLog::decode(b).unwrap();
+        assert!(l.events.len() > 20);
+        assert!(l.events.iter().any(|e| e.pcr == 0));
+        assert!(l.events.iter().any(|e| e.pcr == 7));
+        assert!(l.events.iter().any(|e| e.pcr == 12));
     }
 }
