@@ -11,8 +11,9 @@
 //! vaultctl [conn] rotate NAME          # like put; agents drop cached copies
 //! vaultctl [conn] enroll HOST [T1|T2|T3]   # prints the enrollment ID and one-time code
 //! vaultctl [conn] pending              # hosts waiting for approval
-//! vaultctl [conn] approve ID | revoke ID
-//! vaultctl [conn] policy FILE          # push a policy file
+//! vaultctl [conn] approve ID FINGERPRINT   # the key fingerprint the host printed
+//! vaultctl [conn] revoke ID
+//! vaultctl [conn] policy FILE          # push a policy file (signed with your key)
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -C ADMIN.crt -K ADMIN.key
 //!       (or OPENVAULT_ADDR, OPENVAULT_NAME, OPENVAULT_CA, OPENVAULT_CERT,
@@ -23,8 +24,8 @@
 //! changes only where the key lives.
 
 use proto::vault::{
-    AdminById, AdminDelete, AdminEnrollBegin, AdminGet, AdminList, AdminPolicyPush, AdminPut,
-    AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
+    AdminById, AdminDelete, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList,
+    AdminPolicyPush, AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::io::{Read, Write};
@@ -35,7 +36,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID|revoke ID|policy FILE"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID FINGERPRINT|revoke ID|policy FILE"
     );
     ExitCode::from(2)
 }
@@ -147,9 +148,10 @@ fn show(reply: VaultMsg) -> Result<(), String> {
         VaultMsg::AdminEnrollList(l) => {
             for e in l.entries {
                 println!(
-                    "{}\t{}\tmax {:?}\t{}",
+                    "{}\t{}\tkey {}\tmax {:?}\t{}",
                     vaultd::pki::hex16(&e.enrollment_id),
                     e.hostname,
+                    vaultd::adminsig::short_fingerprint(&e.key_fingerprint),
                     e.max_tier,
                     e.summary
                 );
@@ -229,23 +231,12 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd] if cmd == "pending" => {
             VaultMsg::AdminEnrollPending(AdminSimple { request_id: rid() })
         }
-        [cmd, id] if cmd == "approve" || cmd == "revoke" => {
-            let m = AdminById {
-                request_id: rid(),
-                id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
-            };
-            if cmd == "approve" {
-                VaultMsg::AdminEnrollApprove(m)
-            } else {
-                VaultMsg::AdminEnrollRevoke(m)
-            }
-        }
-        [cmd, file] if cmd == "policy" => VaultMsg::AdminPolicyPush(AdminPolicyPush {
+        [cmd, id, fp] if cmd == "approve" => return approve(&c, id, fp).map(Some),
+        [cmd, id] if cmd == "revoke" => VaultMsg::AdminEnrollRevoke(AdminById {
             request_id: rid(),
-            policy: std::fs::read(file).map_err(|e| format!("{file}: {e}"))?,
-            // Signed with the admin's hardware key once that exists (M3).
-            signature: Vec::new(),
+            id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
         }),
+        [cmd, file] if cmd == "policy" => policy_push(&c, file)?,
         [cmd, n] if cmd == "delete" => VaultMsg::AdminDelete(AdminDelete {
             request_id: rid(),
             name: name(n)?,
@@ -259,6 +250,84 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
     let mut client = connect(&c)?;
     let reply = client.call(&req).map_err(|e| e.to_string())?;
     show(reply).map(Some)
+}
+
+/// A policy push signed with this admin's key, issued now.
+fn policy_push(c: &Conn, file: &str) -> Result<VaultMsg, String> {
+    let policy = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let issued_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let auth = sign(
+        c,
+        vaultd::adminsig::POLICY_LABEL,
+        &vaultd::adminsig::policy_message(issued_at, &policy),
+    )?;
+    Ok(VaultMsg::AdminPolicyPush(AdminPolicyPush {
+        request_id: rid(),
+        policy,
+        issued_at,
+        auth,
+    }))
+}
+
+/// Sign with this admin's key (the keeper checks it itself; DECISIONS N13).
+fn sign(c: &Conn, label: &str, msg: &[u8]) -> Result<proto::vault::AdminAuth, String> {
+    let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let key = Zeroizing::new(read(&c.key)?);
+    vaultd::adminsig::sign(&key, &read(&c.cert)?, label, msg).map_err(|e| e.to_string())
+}
+
+/// Approve a pending host, but only if its key fingerprint is the one the
+/// host's operator read out from `vault-agent enroll`.
+fn approve(c: &Conn, id: &str, fp: &str) -> Result<(), String> {
+    let id = vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?;
+    let want: String = fp
+        .chars()
+        .filter(|ch| *ch != ':')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let mut client = connect(c)?;
+    let reply = client
+        .call(&VaultMsg::AdminEnrollPending(AdminSimple {
+            request_id: rid(),
+        }))
+        .map_err(|e| e.to_string())?;
+    let VaultMsg::AdminEnrollList(list) = reply else {
+        return show(reply);
+    };
+    let entry = list
+        .entries
+        .iter()
+        .find(|e| e.enrollment_id == id)
+        .ok_or("no pending enrollment with that ID")?;
+    let have: String = vaultd::adminsig::short_fingerprint(&entry.key_fingerprint)
+        .chars()
+        .filter(|ch| *ch != ':')
+        .collect();
+    if want.len() < 32 || have != want {
+        return Err(format!(
+            "fingerprint mismatch: the vault has {} for {}; do not approve",
+            vaultd::adminsig::short_fingerprint(&entry.key_fingerprint),
+            entry.hostname
+        ));
+    }
+    let fpr = entry.key_fingerprint;
+    let auth = sign(
+        c,
+        vaultd::adminsig::APPROVE_LABEL,
+        &vaultd::adminsig::approve_message(&id, &fpr),
+    )?;
+    let reply = client
+        .call(&VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
+            request_id: rid(),
+            id,
+            key_fingerprint: fpr,
+            auth,
+        }))
+        .map_err(|e| e.to_string())?;
+    show(reply)
 }
 
 /// Print every name under `prefix`, page by page.

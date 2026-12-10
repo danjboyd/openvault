@@ -679,8 +679,74 @@ pub struct AdminPolicyPush {
     pub request_id: RequestId,
     /// The policy file text, as bytes (validated by the policy process).
     pub policy: Vec<u8>,
-    /// The signature over `policy`, made with the admin's hardware key.
+    /// When the admin signed it (Unix seconds); must exceed the stored
+    /// policy's, so an old signed policy can't be replayed.
+    pub issued_at: u64,
+    /// The admin's signature over `issued_at` and the policy's hash.
+    pub auth: AdminAuth,
+}
+
+/// An admin's own signature on a request, checked by the keeper itself (the
+/// network-facing process can't forge it): the admin's certificate and an
+/// ECDSA P-256 signature by its key over the operation's signing input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminAuth {
+    /// DER admin certificate issued by the vault's CA.
+    pub cert_der: Vec<u8>,
+    /// DER ECDSA signature.
     pub signature: Vec<u8>,
+}
+
+/// Largest admin certificate accepted in [`AdminAuth`].
+pub const MAX_ADMIN_CERT: usize = 4096;
+/// Largest signature accepted in [`AdminAuth`].
+pub const MAX_ADMIN_SIG: usize = 256;
+
+impl AdminAuth {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        put_blob(out, &self.cert_der, MAX_ADMIN_CERT)?;
+        put_blob(out, &self.signature, MAX_ADMIN_SIG)
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            cert_der: r.blob(MAX_ADMIN_CERT)?.to_vec(),
+            signature: r.blob(MAX_ADMIN_SIG)?.to_vec(),
+        })
+    }
+}
+
+/// `enroll approve`: approves one specific host key, by fingerprint, with
+/// the admin's signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminEnrollApproval {
+    pub request_id: RequestId,
+    /// Enrollment ID.
+    pub id: [u8; 16],
+    /// Fingerprint of the host identity key being approved.
+    pub key_fingerprint: [u8; 32],
+    /// The admin's signature over `id` and `key_fingerprint`.
+    pub auth: AdminAuth,
+}
+
+impl Message for AdminEnrollApproval {
+    const TYPE: MsgType = MsgType::AdminEnrollApprove;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.key_fingerprint);
+        self.auth.write(out)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            id: r.array()?,
+            key_fingerprint: r.array()?,
+            auth: AdminAuth::read(r)?,
+        })
+    }
 }
 
 impl Message for AdminPolicyPush {
@@ -689,14 +755,16 @@ impl Message for AdminPolicyPush {
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
         put_blob(out, &self.policy, MAX_PAYLOAD)?;
-        put_blob(out, &self.signature, 4096)
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             request_id: read_rid(r)?,
             policy: r.blob_vec()?,
-            signature: r.blob(4096)?.to_vec(),
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
         })
     }
 }
@@ -1061,6 +1129,9 @@ impl Message for AdminEnrollCode {
 pub struct PendingEnrollment {
     pub enrollment_id: [u8; 16],
     pub hostname: String,
+    /// Fingerprint of the submitted host identity key; the admin checks it
+    /// against what the host printed before approving.
+    pub key_fingerprint: [u8; 32],
     pub max_tier: Tier,
     /// The tier the evidence supports; absent if it supports none.
     pub evidence_tier: Option<Tier>,
@@ -1084,6 +1155,7 @@ impl Message for AdminEnrollList {
         for e in &self.entries {
             out.extend_from_slice(&e.enrollment_id);
             put_string(out, &e.hostname)?;
+            out.extend_from_slice(&e.key_fingerprint);
             put_u8(out, e.max_tier.code());
             match e.evidence_tier {
                 Some(t) => {
@@ -1104,6 +1176,7 @@ impl Message for AdminEnrollList {
         for _ in 0..n {
             let enrollment_id = r.array()?;
             let hostname = r.string()?;
+            let key_fingerprint = r.array()?;
             let max_tier = Tier::read(r)?;
             let evidence_tier = if r.option_tag()? {
                 Some(Tier::read(r)?)
@@ -1113,6 +1186,7 @@ impl Message for AdminEnrollList {
             entries.push(PendingEnrollment {
                 enrollment_id,
                 hostname,
+                key_fingerprint,
                 max_tier,
                 evidence_tier,
                 summary: r.string()?,
@@ -1185,7 +1259,7 @@ pub enum VaultMsg {
     AdminPolicyPush(AdminPolicyPush),
     AdminEnrollBegin(AdminEnrollBegin),
     AdminEnrollPending(AdminSimple),
-    AdminEnrollApprove(AdminById),
+    AdminEnrollApprove(AdminEnrollApproval),
     AdminEnrollRevoke(AdminById),
     AdminEnrollMigrate(AdminEnrollMigrate),
     AdminApprove(AdminById),
@@ -1281,9 +1355,8 @@ impl VaultMsg {
             Self::AdminGet(m) => &m.request_id,
             Self::AdminPolicyPush(m) => &m.request_id,
             Self::AdminEnrollBegin(m) => &m.request_id,
-            Self::AdminEnrollApprove(m) | Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => {
-                &m.request_id
-            }
+            Self::AdminEnrollApprove(m) => &m.request_id,
+            Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => &m.request_id,
             Self::AdminEnrollMigrate(m) => &m.request_id,
             Self::AdminAuditTail(m) => &m.request_id,
             Self::AdminRestore(m) => &m.request_id,
@@ -1332,7 +1405,8 @@ impl VaultMsg {
             Self::AdminGet(m) => m.encode_body(out),
             Self::AdminPolicyPush(m) => m.encode_body(out),
             Self::AdminEnrollBegin(m) => m.encode_body(out),
-            Self::AdminEnrollApprove(m) | Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => {
+            Self::AdminEnrollApprove(m) => m.encode_body(out),
+            Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => {
                 m.encode_body(out);
                 Ok(())
             }
@@ -1390,7 +1464,9 @@ impl VaultMsg {
             MsgType::AdminPolicyPush => Self::AdminPolicyPush(AdminPolicyPush::decode(payload)?),
             MsgType::AdminEnrollBegin => Self::AdminEnrollBegin(AdminEnrollBegin::decode(payload)?),
             MsgType::AdminEnrollPending => Self::AdminEnrollPending(AdminSimple::decode(payload)?),
-            MsgType::AdminEnrollApprove => Self::AdminEnrollApprove(AdminById::decode(payload)?),
+            MsgType::AdminEnrollApprove => {
+                Self::AdminEnrollApprove(AdminEnrollApproval::decode(payload)?)
+            }
             MsgType::AdminEnrollRevoke => Self::AdminEnrollRevoke(AdminById::decode(payload)?),
             MsgType::AdminEnrollMigrate => {
                 Self::AdminEnrollMigrate(AdminEnrollMigrate::decode(payload)?)
@@ -1548,7 +1624,11 @@ mod tests {
             VaultMsg::AdminPolicyPush(AdminPolicyPush {
                 request_id: RID,
                 policy: b"secret \"x\" {}".to_vec(),
-                signature: vec![1; 64],
+                issued_at: 1_800_000_000,
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 64],
+                },
             }),
             VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
                 request_id: RID,
@@ -1556,7 +1636,15 @@ mod tests {
                 max_tier: Tier::T1,
             }),
             VaultMsg::AdminEnrollPending(simple.clone()),
-            VaultMsg::AdminEnrollApprove(by_id.clone()),
+            VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
+                request_id: RID,
+                id: [4; 16],
+                key_fingerprint: [5; 32],
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 70],
+                },
+            }),
             VaultMsg::AdminEnrollRevoke(by_id.clone()),
             VaultMsg::AdminEnrollMigrate(AdminEnrollMigrate {
                 request_id: RID,
@@ -1620,6 +1708,7 @@ mod tests {
                 entries: vec![PendingEnrollment {
                     enrollment_id: [4; 16],
                     hostname: "web01".into(),
+                    key_fingerprint: [6; 32],
                     max_tier: Tier::T1,
                     evidence_tier: Some(Tier::T2),
                     summary: "EK ok; PCR7 differs".into(),

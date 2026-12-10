@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
 pub mod admin;
+pub mod adminsig;
 pub mod agents;
 #[cfg(test)]
 mod crashtest;

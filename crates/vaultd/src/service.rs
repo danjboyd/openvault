@@ -57,6 +57,8 @@ pub enum ServiceError {
     Halted,
     /// A pushed policy failed to parse or validate.
     Policy,
+    /// An admin signature the keeper requires was missing or invalid.
+    AdminAuth,
 }
 
 impl fmt::Display for ServiceError {
@@ -70,6 +72,7 @@ impl fmt::Display for ServiceError {
             Self::Pki(e) => write!(f, "pki: {e}"),
             Self::Halted => f.write_str("vault halted after a failed write; restart it"),
             Self::Policy => f.write_str("policy rejected"),
+            Self::AdminAuth => f.write_str("admin signature rejected"),
         }
     }
 }
@@ -333,6 +336,28 @@ impl<S: Storage> Vault<S> {
             .ok_or(ServiceError::NotInitialised)?;
         let ca = Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?;
         Ok(ca.issue_admin(name, spki_der, now)?)
+    }
+
+    /// Verify an admin's own signature (see `adminsig`). The CA certificate
+    /// comes through the store, so it is first checked against the CA
+    /// private key the keeper holds. Returns the admin's name.
+    ///
+    /// # Errors
+    /// [`ServiceError::AdminAuth`]; store errors.
+    pub fn verify_admin(
+        &mut self,
+        auth: &proto::vault::AdminAuth,
+        label: &str,
+        msg: &[u8],
+        now: u64,
+    ) -> Result<String> {
+        self.live()?;
+        let ca_cert = self
+            .store
+            .read_file(KeyFile::CaCert)?
+            .ok_or(ServiceError::NotInitialised)?;
+        let ca = Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?;
+        crate::adminsig::verify(ca.cert_der(), auth, label, msg, now).ok_or(ServiceError::AdminAuth)
     }
 
     /// Fold the log into a new snapshot (spec § Storage format).

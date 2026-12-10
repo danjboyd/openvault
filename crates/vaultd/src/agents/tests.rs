@@ -2,6 +2,7 @@ use super::*;
 use crate::service;
 use crypto::e2e::AgentKemSecret;
 use crypto::ident::IdentityKey;
+use zeroize::Zeroizing;
 
 struct Host {
     ident: IdentityKey,
@@ -38,11 +39,57 @@ fn n(s: &str) -> SecretName {
 fn vault() -> (std::path::PathBuf, Vault) {
     let r: [u8; 8] = crypto::rng::array();
     let dir = std::env::temp_dir().join(format!("ov-agents-{}", u64::from_be_bytes(r)));
-    let (_s, v) = service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+    let (_s, v) = service::initialise(&dir, 2, 3, NOW - 10, &["vault.test".to_string()]).unwrap();
     (dir, v)
 }
 
 const NOW: u64 = 1_800_000_000;
+
+/// An admin key and certificate issued by this vault's CA.
+struct Admin {
+    key: Zeroizing<Vec<u8>>,
+    cert: Vec<u8>,
+}
+
+impl Admin {
+    fn new(v: &mut Vault) -> Self {
+        let (key, spki) = crate::pki::generate_admin_key().unwrap();
+        let cert = v.issue_admin("alice", &spki, NOW).unwrap();
+        Self { key, cert }
+    }
+
+    fn approve(&self, v: &mut Vault, id: &[u8; 16], fp: &[u8; 32]) -> Result<(), ServiceError> {
+        let auth = adminsig::sign(
+            &self.key,
+            &self.cert,
+            adminsig::APPROVE_LABEL,
+            &adminsig::approve_message(id, fp),
+        )
+        .unwrap();
+        Agents::approve(v, id, fp, &auth, NOW)
+    }
+
+    fn push(
+        &self,
+        a: &mut Agents,
+        v: &mut Vault,
+        text: &[u8],
+        at: u64,
+    ) -> Result<Vec<SecretName>, ServiceError> {
+        let auth = adminsig::sign(
+            &self.key,
+            &self.cert,
+            adminsig::POLICY_LABEL,
+            &adminsig::policy_message(at, text),
+        )
+        .unwrap();
+        a.push_policy(v, text, at, &auth, NOW)
+    }
+}
+
+fn fp(h: &Host) -> [u8; 32] {
+    adminsig::key_fingerprint(&h.ident.public_key())
+}
 
 /// Enroll and approve `host` as `hostname`; returns the enrollment ID.
 fn enroll(a: &mut Agents, v: &mut Vault, h: &Host, hostname: &str) -> [u8; 16] {
@@ -60,7 +107,7 @@ fn enroll(a: &mut Agents, v: &mut Vault, h: &Host, hostname: &str) -> [u8; 16] {
         pend.iter()
             .any(|p| p.enrollment_id == id && p.hostname == hostname)
     );
-    Agents::approve(v, &id, NOW).unwrap();
+    Admin::new(v).approve(v, &id, &fp(h)).unwrap();
     id
 }
 
@@ -72,6 +119,7 @@ fn renew(a: &mut Agents, v: &mut Vault, h: &Host, id: &[u8; 16]) -> Attest {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "one end-to-end scenario")]
 fn enroll_approve_renew_fetch_revoke() {
     let (dir, mut v) = vault();
     let mut a = Agents::new();
@@ -105,7 +153,12 @@ fn enroll_approve_renew_fetch_revoke() {
         Fetched::Denied
     ));
     let pol = br#"secret "db/password" { allow host web01 account "billing" tier T3 lease soft 10m hard 1h }"#;
-    a.push_policy(&mut v, pol, NOW).unwrap();
+    let admin = Admin::new(&mut v);
+    assert_eq!(
+        admin.push(&mut a, &mut v, pol, NOW).unwrap(),
+        vec![n("db/password")],
+        "agents are told to drop the newly granted name"
+    );
     match a
         .fetch(
             &mut v,
@@ -143,6 +196,53 @@ fn enroll_approve_renew_fetch_revoke() {
         }
         other => panic!("{other:?}"),
     }
+    // Only the latest live version is served: not a rotated-out one, and
+    // nothing once deleted.
+    v.put(&n("db/password"), b"hunter3", [0; 32], NOW).unwrap();
+    assert!(matches!(
+        a.fetch(
+            &mut v,
+            &id,
+            &rid,
+            &n("db/password"),
+            Some(1),
+            "billing",
+            "/usr/bin/api",
+            NOW
+        )
+        .unwrap(),
+        Fetched::Denied
+    ));
+    assert!(matches!(
+        a.fetch(
+            &mut v,
+            &id,
+            &rid,
+            &n("db/password"),
+            Some(2),
+            "billing",
+            "/usr/bin/api",
+            NOW
+        )
+        .unwrap(),
+        Fetched::Secret { version: 2, .. }
+    ));
+    v.delete(&n("db/password"), NOW).unwrap();
+    assert!(matches!(
+        a.fetch(
+            &mut v,
+            &id,
+            &rid,
+            &n("db/password"),
+            Some(2),
+            "billing",
+            "/usr/bin/api",
+            NOW
+        )
+        .unwrap(),
+        Fetched::Denied
+    ));
+    v.put(&n("db/password"), b"hunter4", [0; 32], NOW).unwrap();
     // Wrong account: denied by the vault.
     assert!(matches!(
         a.fetch(&mut v, &id, &rid, &n("db/password"), None, "root", "", NOW)
@@ -191,9 +291,20 @@ fn bad_enrollments_are_denied() {
             .unwrap(),
         Attest::Denied
     );
-    // Nonce is single use.
+    // A nonce for another enrollment, or a forged one, is refused.
+    let mut forged = a.challenge(id, NOW);
+    forged[31] ^= 1;
+    let sig = h.sign(&id, &forged, &ev);
     assert_eq!(
-        a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev, NOW)
+        a.attest(&mut v, &forged, EvidenceKind::Possession, &sig, &ev, NOW)
+            .unwrap(),
+        Attest::Denied
+    );
+    // A nonce from another keeper process (restart) is refused.
+    let other = Agents::new().challenge(id, NOW);
+    let sig = h.sign(&id, &other, &ev);
+    assert_eq!(
+        a.attest(&mut v, &other, EvidenceKind::Possession, &sig, &ev, NOW)
             .unwrap(),
         Attest::Denied
     );
@@ -237,9 +348,9 @@ fn bad_enrollments_are_denied() {
             .unwrap(),
         Attest::Denied
     );
-    // Pending hosts get no certificate; approve only works on pending.
+    // Approve only works on pending.
     assert_eq!(
-        Agents::approve(&mut v, &id, NOW),
+        Admin::new(&mut v).approve(&mut v, &id, &fp(&h)),
         Err(ServiceError::NotFound)
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -259,7 +370,8 @@ fn code_is_single_use() {
             .unwrap(),
         Attest::NeedsApproval
     );
-    // A second host with the same code can't replace the keys.
+    // A second host with the same code can't replace the keys, and isn't
+    // told "submitted" either.
     let h2 = Host::new();
     let ev2 = h2.evidence(code.as_slice());
     let nonce = a.challenge(id, NOW);
@@ -267,10 +379,31 @@ fn code_is_single_use() {
     assert_eq!(
         a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev2, NOW)
             .unwrap(),
-        Attest::NeedsApproval,
+        Attest::Denied,
         "state stays pending with the first host's keys"
     );
-    Agents::approve(&mut v, &id, NOW).unwrap();
+    let admin = Admin::new(&mut v);
+    // Approving the wrong key's fingerprint is refused.
+    assert_eq!(
+        admin.approve(&mut v, &id, &fp(&h2)),
+        Err(ServiceError::AdminAuth)
+    );
+    // A signature by a key whose certificate isn't from this CA is refused.
+    let foreign = crate::pki::Ca::generate(NOW).unwrap();
+    let (k2, s2) = crate::pki::generate_admin_key().unwrap();
+    let c2 = foreign.issue_admin("mallory", &s2, NOW).unwrap();
+    let forged = adminsig::sign(
+        &k2,
+        &c2,
+        adminsig::APPROVE_LABEL,
+        &adminsig::approve_message(&id, &fp(&h)),
+    )
+    .unwrap();
+    assert_eq!(
+        Agents::approve(&mut v, &id, &fp(&h), &forged, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    admin.approve(&mut v, &id, &fp(&h)).unwrap();
     assert!(matches!(renew(&mut a, &mut v, &h2, &id), Attest::Denied));
     assert!(matches!(renew(&mut a, &mut v, &h, &id), Attest::Cert(_)));
     std::fs::remove_dir_all(dir).unwrap();
@@ -280,8 +413,10 @@ fn code_is_single_use() {
 fn reserved_policy_and_bad_policy_refused() {
     let (dir, mut v) = vault();
     let mut a = Agents::new();
+    let admin = Admin::new(&mut v);
     assert_eq!(
-        a.push_policy(
+        admin.push(
+            &mut a,
             &mut v,
             b"secret \"sys/policy\" { allow host h1 tier T3 }",
             NOW
@@ -289,10 +424,49 @@ fn reserved_policy_and_bad_policy_refused() {
         Err(ServiceError::Policy)
     );
     assert_eq!(
-        a.push_policy(&mut v, b"nonsense", NOW),
+        admin.push(&mut a, &mut v, b"nonsense", NOW),
         Err(ServiceError::Policy)
     );
-    assert_eq!(a.push_policy(&mut v, b"secret \"a\" { }", NOW).unwrap(), 1);
+    let p1 = b"secret \"a\" { allow host h1 tier T3 }";
+    assert_eq!(admin.push(&mut a, &mut v, p1, NOW).unwrap(), vec![n("a")]);
+    // Replaying it (same or older issue time) is refused, as is a future time.
+    assert_eq!(
+        admin.push(&mut a, &mut v, p1, NOW),
+        Err(ServiceError::Policy)
+    );
+    assert_eq!(
+        admin.push(
+            &mut a,
+            &mut v,
+            b"secret \"b\" { }",
+            NOW + POLICY_CLOCK_SKEW + 1
+        ),
+        Err(ServiceError::Policy)
+    );
+    // A signature over different text is refused.
+    let auth = adminsig::sign(
+        &admin.key,
+        &admin.cert,
+        adminsig::POLICY_LABEL,
+        &adminsig::policy_message(NOW + 1, b"secret \"b\" { }"),
+    )
+    .unwrap();
+    assert_eq!(
+        a.push_policy(&mut v, b"secret \"c\" { }", NOW + 1, &auth, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    // Changing a's grant and adding b reports both.
+    assert_eq!(
+        admin
+            .push(
+                &mut a,
+                &mut v,
+                b"secret \"a\" { }\nsecret \"b\" { }",
+                NOW + 2
+            )
+            .unwrap(),
+        vec![n("a"), n("b")]
+    );
     // A fresh Agents reloads the stored policy.
     let mut b = Agents::new();
     assert!(b.current_policy(&mut v).unwrap().is_some());

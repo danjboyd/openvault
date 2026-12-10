@@ -9,7 +9,7 @@
 use crate::agents::{Agents, Attest, Fetched, is_reserved};
 use crate::keeper::{KeeperError, Progress};
 use crate::service::{SealedVault, ServiceError, Vault};
-use crate::session::{Principal, Push, Target};
+use crate::session::{MAX_PUSHES, Principal, Push, Target};
 use crate::storage::Storage;
 use crate::store::Store;
 use crate::store::StoreError;
@@ -49,7 +49,8 @@ fn err(request_id: [u8; 16], code: ErrorCode) -> VaultMsg {
 fn code_for(e: ServiceError) -> ErrorCode {
     match e {
         ServiceError::NotFound | ServiceError::Store(StoreError::NotFound) => ErrorCode::NOT_FOUND,
-        ServiceError::Keeper(KeeperError::BadShare | KeeperError::WrongKey) => ErrorCode::DENIED,
+        ServiceError::Keeper(KeeperError::BadShare | KeeperError::WrongKey)
+        | ServiceError::AdminAuth => ErrorCode::DENIED,
         ServiceError::Store(StoreError::Conflict | StoreError::Invalid) | ServiceError::Policy => {
             ErrorCode::BAD_REQUEST
         }
@@ -130,14 +131,14 @@ impl<S: Storage> State<S> {
                         .map(|_| ok())
                 });
                 if matches!(r, VaultMsg::AdminOk(_)) {
-                    pushes.extend(invalidate_push(&m.name));
+                    pushes.extend(invalidate_pushes(core::slice::from_ref(&m.name)));
                 }
                 r
             }
             VaultMsg::AdminDelete(m) => {
                 let r = self.with_vault(rid, |v, _| v.delete(&m.name, now).map(|_| ok()));
                 if matches!(r, VaultMsg::AdminOk(_)) {
-                    pushes.extend(invalidate_push(&m.name));
+                    pushes.extend(invalidate_pushes(core::slice::from_ref(&m.name)));
                 }
                 r
             }
@@ -167,11 +168,17 @@ impl<S: Storage> State<S> {
                 })
             }
             VaultMsg::AdminList(m) => self.list(&m),
-            VaultMsg::AdminPolicyPush(m) => self.with_vault(rid, |v, a| {
-                // The admin's YubiKey signature over the policy is checked
-                // once admin hardware keys exist (M3); see DECISIONS N11.
-                a.push_policy(v, &m.policy, now).map(|_| ok())
-            }),
+            VaultMsg::AdminPolicyPush(m) => {
+                let mut changed = Vec::new();
+                let r = self.with_vault(rid, |v, a| {
+                    // The keeper checks the admin's own signature (N13).
+                    changed = a.push_policy(v, &m.policy, m.issued_at, &m.auth, now)?;
+                    Ok(ok())
+                });
+                // Agents drop names whose grants changed at once.
+                pushes.extend(invalidate_pushes(&changed));
+                r
+            }
             VaultMsg::AdminEnrollBegin(m) => self.with_vault(rid, |v, a| {
                 a.begin(v, &m.hostname, m.max_tier, now).map(|e| {
                     VaultMsg::AdminEnrollCode(AdminEnrollCode {
@@ -190,9 +197,9 @@ impl<S: Storage> State<S> {
                     })
                 })
             }),
-            VaultMsg::AdminEnrollApprove(m) => {
-                self.with_vault(rid, |v, _| Agents::approve(v, &m.id, now).map(|()| ok()))
-            }
+            VaultMsg::AdminEnrollApprove(m) => self.with_vault(rid, |v, _| {
+                Agents::approve(v, &m.id, &m.key_fingerprint, &m.auth, now).map(|()| ok())
+            }),
             VaultMsg::AdminEnrollRevoke(m) => {
                 let r = self.with_vault(rid, |v, _| Agents::revoke(v, &m.id, now).map(|()| ok()));
                 if matches!(r, VaultMsg::AdminOk(_)) {
@@ -350,18 +357,34 @@ impl<S: Storage> State<S> {
     }
 }
 
-fn invalidate_push(name: &SecretName) -> Option<Push> {
-    let msg = VaultMsg::Invalidate(Invalidate {
-        request_id: crypto::rng::array(),
-        entries: vec![InvalidateEntry {
-            name: name.clone(),
-            version: None,
-        }],
-    });
-    Some(Push {
-        target: Target::AllAgents,
-        frame: msg.encode_frame().ok()?.to_vec(),
-    })
+/// Names per `INVALIDATE` frame: 300 × (2 + 255) bytes stays under the
+/// 128 KiB frame limit.
+const INVALIDATE_CHUNK: usize = 300;
+
+/// `INVALIDATE` frames for `names`, at most [`MAX_PUSHES`] of them. Names
+/// beyond that (a policy change touching thousands of secrets) are dropped
+/// by agents when their refresh is refused, at soft expiry at the latest.
+fn invalidate_pushes(names: &[SecretName]) -> Vec<Push> {
+    names
+        .chunks(INVALIDATE_CHUNK)
+        .take(MAX_PUSHES)
+        .filter_map(|chunk| {
+            let msg = VaultMsg::Invalidate(Invalidate {
+                request_id: crypto::rng::array(),
+                entries: chunk
+                    .iter()
+                    .map(|n| InvalidateEntry {
+                        name: n.clone(),
+                        version: None,
+                    })
+                    .collect(),
+            });
+            Some(Push {
+                target: Target::AllAgents,
+                frame: msg.encode_frame().ok()?.to_vec(),
+            })
+        })
+        .collect()
 }
 
 fn revoked_push(id: [u8; 16]) -> Option<Push> {
@@ -408,9 +431,8 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         | VaultMsg::AdminBackupVerify(x)
         | VaultMsg::AdminRotateMaster(x)
         | VaultMsg::AdminPromote(x) => x.request_id,
-        VaultMsg::AdminEnrollApprove(x)
-        | VaultMsg::AdminEnrollRevoke(x)
-        | VaultMsg::AdminApprove(x) => x.request_id,
+        VaultMsg::AdminEnrollApprove(x) => x.request_id,
+        VaultMsg::AdminEnrollRevoke(x) | VaultMsg::AdminApprove(x) => x.request_id,
         VaultMsg::AdminEnrollMigrate(x) => x.request_id,
         VaultMsg::AdminAuditTail(x) => x.request_id,
         VaultMsg::AdminRestore(x) => x.request_id,

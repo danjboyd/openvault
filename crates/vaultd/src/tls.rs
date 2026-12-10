@@ -695,8 +695,8 @@ mod tests {
         use crypto::e2e::{self, AgentKemSecret};
         use crypto::ident::IdentityKey;
         use proto::vault::{
-            AdminById, AdminEnrollBegin, AdminPolicyPush, AttestResponse, CallerClaims,
-            EvidenceKind, Fetch, Hello,
+            AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AttestResponse,
+            CallerClaims, EvidenceKind, Fetch, Hello,
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -751,7 +751,14 @@ mod tests {
                 .call(&VaultMsg::AdminPolicyPush(AdminPolicyPush {
                     request_id: [2; 16],
                     policy: policy.to_vec(),
-                    signature: Vec::new(),
+                    issued_at: now,
+                    auth: crate::adminsig::sign(
+                        &akey,
+                        &acert,
+                        crate::adminsig::POLICY_LABEL,
+                        &crate::adminsig::policy_message(now, policy),
+                    )
+                    .unwrap(),
                 }))
                 .unwrap(),
             VaultMsg::AdminOk(_)
@@ -822,12 +829,21 @@ mod tests {
             matches!(anon().call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::BAD_REQUEST)
         );
 
-        // Admin approves; the host renews and receives its certificate.
+        // Admin approves that key; the host renews and receives its certificate.
+        let fp = crate::adminsig::key_fingerprint(&ident.public_key());
         assert!(matches!(
             admin
-                .call(&VaultMsg::AdminEnrollApprove(AdminById {
+                .call(&VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
                     request_id: [7; 16],
                     id,
+                    key_fingerprint: fp,
+                    auth: crate::adminsig::sign(
+                        &akey,
+                        &acert,
+                        crate::adminsig::APPROVE_LABEL,
+                        &crate::adminsig::approve_message(&id, &fp),
+                    )
+                    .unwrap(),
                 }))
                 .unwrap(),
             VaultMsg::AdminOk(_)

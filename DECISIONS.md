@@ -185,8 +185,8 @@ behind its seam until the owner decides otherwise.
      identity key plus a one-time 15-minute code (stored only as a hash),
      then admin approval. Hosts are T3 only until TPM evidence (M3).
   4. Hosts default to location OnPrem until the location rule has an input.
-  5. The admin's signature on a pushed policy is not verified until admin
-     hardware keys exist (M3). Pushing a policy needs an admin certificate.
+  5. Superseded by N13: the keeper now verifies the admin's signature on
+     policy pushes and enrollment approvals.
   6. Client certificates are optional at the TLS layer; without one a
      connection can only enroll or renew. A certificate must carry exactly one
      URI SAN, so it can't be both an admin's and an agent's.
@@ -211,3 +211,36 @@ behind its seam until the owner decides otherwise.
      from the service manager's runtime directory, not from the agent.
   6. The agent and vaultctl use vaultd's TLS and PKI helpers through the
      vaultd crate until those move into a small shared crate.
+- **N13. The keeper verifies admin signatures on approval and policy push.**
+  Found by the M2 security review: the keeper trusted the principal the
+  frontend reported, so a compromised frontend (the network-facing process)
+  could begin an enrollment, attest with its own keys, approve it as "admin"
+  and fetch every secret sealed to a key it held. That broke the spec's rule
+  that no network-facing child ever holds a secret's plaintext.
+  1. `ENROLL_APPROVE` carries the fingerprint of the host key being approved
+     and the admin's ECDSA signature over `id | fingerprint`; `POLICY_PUSH`
+     carries an issue time and a signature over `issued_at | H(policy)`.
+     Each includes the admin's certificate. The keeper checks that the
+     certificate chains to the CA whose private key it holds (it does not
+     trust `ca.crt` from the store alone), is a valid admin certificate, and
+     made the signature.
+  2. A policy's issue time must exceed the stored policy's and be at most
+     5 minutes ahead, so an older signed policy can't be replayed.
+  3. `vault-agent enroll` prints the key fingerprint and reads the code from
+     stdin (not argv). `vaultctl approve ID FINGERPRINT` refuses unless the
+     vault's pending key matches what the host printed. A host racing the
+     same code with another key gets nothing back.
+  4. Interim key: the admin's software P-256 key (same key as the TLS client
+     certificate, distinct signing label). YubiKey PIV changes only where
+     the key lives.
+  5. Still trusted from the frontend's principal (unchanged from M1, the
+     frontend can't read plaintext through these): put, rotate, delete,
+     list, status, enroll begin, revoke. A compromised frontend can still
+     write or delete secrets and revoke hosts (integrity and availability,
+     not confidentiality). Signing those too is a candidate for M3.
+- **N14. Other M2 review fixes.** Agents get only the latest live version
+  of a secret (no rotated-out or deleted versions). Challenge nonces are
+  stateless (`id | expiry | HMAC-SHA-256 tag`, per-process key), so
+  anonymous HELLOs can't flush honest agents' challenges. A policy push
+  sends `INVALIDATE` for every name whose grant changed (up to 4800 names;
+  beyond that agents drop them when refresh is refused).

@@ -35,6 +35,23 @@ pub fn sha512_256(parts: &[&[u8]]) -> Hash {
     finish(ctx)
 }
 
+/// HMAC-SHA-256 (RFC 2104) of the concatenation of `parts` under `key`.
+#[must_use]
+pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use aws_lc_rs::hmac;
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut ctx = hmac::Context::with_key(&k);
+    for p in parts {
+        ctx.update(p);
+    }
+    let tag = ctx.sign();
+    let mut out = [0u8; 32];
+    for (o, i) in out.iter_mut().zip(tag.as_ref()) {
+        *o = *i;
+    }
+    out
+}
+
 /// RFC 6962 leaf hash: `H(0x00 || data)`.
 #[must_use]
 pub fn leaf_hash(data: &[u8]) -> Hash {
@@ -107,5 +124,17 @@ mod tests {
         concat.extend_from_slice(&a);
         concat.extend_from_slice(&b);
         assert_ne!(leaf_hash(&concat), node_hash(&a, &b));
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_case_2() {
+        // RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
+        let tag = hmac_sha256(b"Jefe", &[b"what do ya want ", b"for nothing?"]);
+        let want = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+            0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(tag, want);
     }
 }

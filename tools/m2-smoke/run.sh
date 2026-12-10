@@ -50,9 +50,12 @@ P
 printf 'hunter2' | "$B/vaultctl" put app/key
 "$B/vaultctl" enroll web01 > enroll.out
 ID=$(awk '$1=="id"{print $2}' enroll.out); CODE=$(awk '$1=="code"{print $2}' enroll.out)
-"$B/vault-agent" -d "$W/agent" enroll "$ID" "$CODE"
+echo "$CODE" | "$B/vault-agent" -d "$W/agent" enroll "$ID" | tee agent-enroll.out
+FP=$(awk '/^key fingerprint:/{print $3}' agent-enroll.out)
 "$B/vaultctl" pending
-"$B/vaultctl" approve "$ID"
+echo "--- approving the wrong fingerprint must fail"
+if "$B/vaultctl" approve "$ID" 00000000:00000000:00000000:00000000; then echo "FAIL: wrong fingerprint approved"; exit 1; fi
+"$B/vaultctl" approve "$ID" "$FP"
 
 echo "--- agent"
 mkdir -p "$W/run"

@@ -16,7 +16,8 @@ use openvault_agent::identity::Identity;
 use openvault_agent::link::{self, Server};
 use openvault_agent::{Agent, AgentError, local};
 use proto::vault::{
-    AdminById, AdminEnrollBegin, AdminPolicyPush, AdminPut, ErrorCode, Tier, VaultMsg,
+    AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AdminPut, ErrorCode, Tier,
+    VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::net::{TcpListener, TcpStream};
@@ -121,8 +122,15 @@ fn m2_acceptance() {
             &mut admin,
             &VaultMsg::AdminPolicyPush(AdminPolicyPush {
                 request_id: [1; 16],
+                issued_at: t,
+                auth: vaultd::adminsig::sign(
+                    &akey,
+                    &acert,
+                    vaultd::adminsig::POLICY_LABEL,
+                    &vaultd::adminsig::policy_message(t, policy.as_bytes()),
+                )
+                .unwrap(),
                 policy: policy.into_bytes(),
-                signature: Vec::new(),
             })
         ),
         VaultMsg::AdminOk(_)
@@ -164,12 +172,21 @@ fn m2_acceptance() {
         Err(AgentError::Refused(ErrorCode::NEEDS_APPROVAL)),
         "no certificate before approval"
     );
+    let fp = vaultd::adminsig::key_fingerprint(&ident.ident.public_key());
     assert!(matches!(
         admin_call(
             &mut admin,
-            &VaultMsg::AdminEnrollApprove(AdminById {
+            &VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
                 request_id: [5; 16],
                 id: code.enrollment_id,
+                key_fingerprint: fp,
+                auth: vaultd::adminsig::sign(
+                    &akey,
+                    &acert,
+                    vaultd::adminsig::APPROVE_LABEL,
+                    &vaultd::adminsig::approve_message(&code.enrollment_id, &fp),
+                )
+                .unwrap(),
             })
         ),
         VaultMsg::AdminOk(_)

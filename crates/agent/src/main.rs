@@ -1,7 +1,8 @@
 //! vault-agent (spec § vault-agent).
 //!
 //! ```text
-//! vault-agent [conn] enroll ID CODE     # first enrollment; then the admin approves
+//! vault-agent [conn] enroll ID         # reads the one-time code from stdin;
+//!                                       # prints the key fingerprint for the admin
 //! vault-agent [conn] run [-D]           # serve the local socket
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -d STATEDIR -s SOCKET
@@ -31,7 +32,7 @@ struct Opts {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] enroll ID CODE | run [-D]"
+        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] enroll ID < CODE | run [-D]"
     );
     ExitCode::from(2)
 }
@@ -58,17 +59,29 @@ fn server(o: &Opts) -> Result<Server, String> {
     })
 }
 
-fn enroll(o: &Opts, id: &str, code: &str) -> Result<(), String> {
+fn enroll(o: &Opts, id: &str) -> Result<(), String> {
+    use std::io::Read;
     let id = vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?;
-    let code = unhex(code).ok_or("bad code")?;
+    // From stdin, not argv: other local users can read process arguments.
+    let mut line = Zeroizing::new(String::new());
+    std::io::stdin()
+        .take(1024)
+        .read_to_string(&mut line)
+        .map_err(|e| e.to_string())?;
+    let code = unhex(&line).ok_or("bad code")?;
     let ident = Identity::generate(id).map_err(|e| e.to_string())?;
     // Save first: if the vault accepts the keys, they must not be lost.
     ident.save(&o.dir).map_err(|e| e.to_string())?;
     match link::enroll(&server(o)?, &ident, &code) {
         Err(AgentError::Refused(ErrorCode::NEEDS_APPROVAL)) => {
+            let fp = vaultd::adminsig::key_fingerprint(&ident.ident.public_key());
             println!(
                 "submitted; waiting for an admin to approve {}",
                 vaultd::pki::hex16(&id)
+            );
+            println!(
+                "key fingerprint: {}   (the admin must see the same value)",
+                vaultd::adminsig::short_fingerprint(&fp)
             );
             Ok(())
         }
@@ -150,7 +163,7 @@ fn main() -> ExitCode {
         rest = tail;
     }
     let res = match rest {
-        [cmd, id, code] if cmd == "enroll" => enroll(&o, id, code),
+        [cmd, id] if cmd == "enroll" => enroll(&o, id),
         [cmd] if cmd == "run" => run_agent(&o, false),
         [cmd, d] if cmd == "run" && d == "-D" => run_agent(&o, true),
         _ => return usage(),

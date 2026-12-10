@@ -26,7 +26,12 @@ pub const MAX_SIG_LEN: usize = 72;
 
 const DOMAIN: &[u8] = b"openvault/ident/v1";
 
-fn signed_bytes(label: &str, msg: &[u8]) -> Result<Vec<u8>> {
+/// The exact bytes signed for `label` and `msg` (domain-separated), so a
+/// verifier holding only a certificate can check a signature.
+///
+/// # Errors
+/// [`Error::InvalidInput`] for an empty or oversize label.
+pub fn signing_input(label: &str, msg: &[u8]) -> Result<Vec<u8>> {
     let lb = label.as_bytes();
     if lb.is_empty() {
         return Err(Error::InvalidInput);
@@ -58,7 +63,7 @@ pub fn verify(public: &[u8], label: &str, msg: &[u8], sig: &[u8]) -> Result<()> 
     if sig.is_empty() || sig.len() > MAX_SIG_LEN {
         return Err(Error::Verify);
     }
-    let bytes = signed_bytes(label, msg)?;
+    let bytes = signing_input(label, msg)?;
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
         .verify(&bytes, sig)
         .map_err(|_| Error::Verify)
@@ -119,7 +124,7 @@ impl IdentityKey {
     /// [`Error::InvalidInput`] for an empty label; [`Error::Library`];
     /// [`Error::IntegrityFault`].
     pub fn sign(&self, label: &str, msg: &[u8]) -> Result<Vec<u8>> {
-        let bytes = signed_bytes(label, msg)?;
+        let bytes = signing_input(label, msg)?;
         let sig = self
             .pair
             .sign(&SystemRandom::new(), &bytes)

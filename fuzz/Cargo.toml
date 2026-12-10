@@ -57,3 +57,17 @@ path = "fuzz_targets/store_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "enrollment"
+path = "fuzz_targets/enrollment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keeper_msg"
+path = "fuzz_targets/keeper_msg.rs"
+test = false
+doc = false
+bench = false
