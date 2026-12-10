@@ -1,6 +1,6 @@
 //! The agent as a Windows service (docs/m5-service.md, "Service"):
-//! registered under its virtual account `NT SERVICE\vault-agent`, with a
-//! restricted service SID, two privileges, no desktop, and restart on
+//! registered under its virtual account `NT SERVICE\vault-agent`, with an
+//! unrestricted service SID (N48), two privileges, no desktop, and restart on
 //! failure.
 #![allow(
     unsafe_code,
@@ -35,9 +35,11 @@ use windows_sys::Win32::System::Services::{
 
 /// The service's name; its virtual account is `NT SERVICE\` + this.
 pub const SERVICE_NAME: &str = "vault-agent";
-/// `SERVICE_SID_TYPE_RESTRICTED` (winsvc.h): the service SID is added to
-/// the token as a restricting SID too.
-const SID_TYPE_RESTRICTED: u32 = 3;
+/// `SERVICE_SID_TYPE_UNRESTRICTED` (winsvc.h): the token carries the
+/// service SID, not as a restricting SID. The restricted type makes the
+/// token write-restricted, and then the Platform Crypto Provider can't
+/// open the TPM (N48; a TPM-broker split is planned for M9).
+const SID_TYPE_UNRESTRICTED: u32 = 1;
 /// `ERROR_CALL_NOT_IMPLEMENTED`.
 const NOT_IMPLEMENTED: u32 = 120;
 
@@ -132,7 +134,7 @@ pub fn install(exe: &Path, args: &str) -> io::Result<()> {
 
 fn harden_config(svc: &Sc) -> io::Result<()> {
     let sid = SERVICE_SID_INFO {
-        dwServiceSidType: SID_TYPE_RESTRICTED,
+        dwServiceSidType: SID_TYPE_UNRESTRICTED,
     };
     config(
         svc,

@@ -253,7 +253,9 @@ crash-tested; (c) the processes, certificates and flags; (d) promote;
 
 - The logger's `inet` promise is broad (any connect, listen): narrow it
   with Landlock network rules for the collector's port (N50).
-- The Windows service SID type (ask #11759, if Dan picks the split).
+- Windows: split the agent into a small unrestricted TPM broker and a
+  write-restricted network/pipe process, to meet the spec's "restricted
+  service token" (N48).
 
 ## What M6 needs that I don't have yet
 

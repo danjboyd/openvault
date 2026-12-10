@@ -1034,6 +1034,16 @@ behind its seam until the owner decides otherwise.
   root and read as a witness at unseal. OpenBSD has no TPM stack; there
   the witnesses are the standby and the collector.
 
+- **N48. Windows agent: unrestricted service SID now, TPM broker in M9
+  (M5, 2026-12-10; Dan, ask #11759).** The spec asks for a "restricted
+  service token". With `SERVICE_SID_TYPE_RESTRICTED` the token is
+  write-restricted and the Platform Crypto Provider can't open the TPM
+  (tested on the vTPM VM). The agent installs with the unrestricted type;
+  everything else stays (virtual account, two privileges, process
+  mitigations, no desktop). M9 hardening splits a small unrestricted TPM
+  broker (sign, quote, activate, unseal) from a write-restricted network-
+  and pipe-facing process.
+
 - **N49. A vault with no rollback witness configured needs `-N` (M6
   piece 2, 2026-12-10).** The spec has the vault refuse to serve when its
   root is older than what the standby or the off-box log has seen, and

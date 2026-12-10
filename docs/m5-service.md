@@ -25,10 +25,14 @@ service with the Service Control Manager:
 
 - **Account:** the virtual account `NT SERVICE\vault-agent`: no password,
   no profile shared with anything else, and its own service SID.
-- **Service SID type: restricted.** The token then carries the service SID
-  as a restricting SID, so the process can write only to objects whose
-  ACLs name that SID. A compromised agent can't write to files the
-  account could otherwise reach.
+- **Service SID type: unrestricted (N48).** The token carries the service
+  SID, so ACLs can name the agent alone. The spec's "restricted service
+  token" (a write-restricted token, where the service SID is also a
+  restricting SID) was tried: the Platform Crypto Provider then can't
+  open the TPM, which the agent needs for as long as it runs. So a
+  compromised agent can write wherever an ordinary local account can.
+  M9 hardening splits out a small TPM broker so the network- and
+  pipe-facing process can run write-restricted.
 - **Required privileges:** only `SeChangeNotifyPrivilege` (and
   `SeIncreaseWorkingSetPrivilege`, for locking memory), so the SCM strips
   every other privilege from the token.
@@ -228,7 +232,8 @@ on hardware with a manufacturer certificate, check where it comes from.
   in NCrypt or TBS; if that misbehaves, signal the serving loop instead.
 
 - Whether a restricted service SID can use machine keys whose
-  security descriptor names that SID (expected yes; W2 checks it).
+  security descriptor names that SID: no, the TPM can't be opened at all
+  from a write-restricted token (W4; N48).
 - Whether `ImpersonateNamedPipeClient` gives a queryable token when the
   service's token lacks `SeImpersonatePrivilege` (expected yes, at
   identification level).

@@ -176,7 +176,7 @@ seed, the pipe).
   `install` command.
 
 **Progress:** `platform_win::service` (install with the virtual account,
-restricted service SID, two privileges and restart on failure;
+unrestricted service SID (N48), two privileges and restart on failure;
 uninstall; SCM dispatch), `platform_win::mitigate` (six process
 mitigations, fail closed), `platform_win::fs` (protected-DACL state
 directory and files, used by the agent's identity store), and
@@ -333,8 +333,9 @@ M5 passes when W3 (enrollment with the TPM through TBS) and W5 and W6
   member fetched `app/key`; a squatted pipe was refused (owner check);
   revoke failed the next fetch. Found and fixed: the service command
   line's argument order, the stop handler, backslashes in policy
-  accounts. Open: the restricted service SID type blocks the TPM (ask
-  #11759; tested with `unrestricted`), and the outside-the-group check
+  accounts. The restricted service SID type blocks the TPM: Dan chose
+  `unrestricted` now and a TPM-broker split in M9 (N48). Open: the
+  outside-the-group check
   wasn't run (a process started with other credentials from an ssh
   session dies at start; needs an interactive or batch logon).
 - W5: pass (Python, 12 ok, 4 skipped: no fork, no /proc scan).
