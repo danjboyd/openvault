@@ -17,7 +17,8 @@ use proto::vault::ErrorCode;
 use proto::{PROTOCOL_VERSION, SecretBytes};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 
 /// What a case expects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,23 +96,32 @@ pub fn parse(text: &str) -> Result<Vec<Case>, String> {
     Ok(out)
 }
 
-/// Serve `cases` on `listener` until it fails. One thread per connection.
-pub fn serve(listener: &UnixListener, cases: &[Case]) {
-    let table: HashMap<String, Expect> = cases
+/// The cases by name, ready for [`serve_conn`].
+pub type Table = HashMap<String, Expect>;
+
+/// Index `cases` by name.
+#[must_use]
+pub fn table(cases: &[Case]) -> Table {
+    cases
         .iter()
         .map(|c| (c.name.clone(), c.expect.clone()))
-        .collect();
-    let table = std::sync::Arc::new(table);
+        .collect()
+}
+
+/// Serve `cases` on `listener` until it fails. One thread per connection.
+#[cfg(unix)]
+pub fn serve(listener: &UnixListener, cases: &[Case]) {
+    let table = std::sync::Arc::new(table(cases));
     for conn in listener.incoming() {
         let Ok(s) = conn else { return };
         let table = table.clone();
         std::thread::spawn(move || {
-            let _ = handle(s, &table);
+            let _ = serve_conn(s, &table);
         });
     }
 }
 
-fn read_frame(s: &mut UnixStream) -> std::io::Result<Option<Vec<u8>>> {
+fn read_frame(s: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
     let mut h = [0u8; HEADER_LEN];
     match s.read_exact(&mut h) {
         Ok(()) => {}
@@ -139,7 +149,12 @@ fn header(ty: MsgType, len: u32) -> Vec<u8> {
     h
 }
 
-fn handle(mut s: UnixStream, table: &HashMap<String, Expect>) -> std::io::Result<()> {
+/// Answer requests on one connection until the client closes it. Any
+/// byte stream works: a Unix socket, or (M5) a named-pipe instance.
+///
+/// # Errors
+/// I/O errors on `s`.
+pub fn serve_conn<S: Read + Write>(mut s: S, table: &Table) -> std::io::Result<()> {
     while let Some(f) = read_frame(&mut s)? {
         let (rid, name) = match LocalMsg::decode_frame(&f) {
             Ok(LocalMsg::Fetch(m)) => (m.request_id, m.name.as_str().to_owned()),

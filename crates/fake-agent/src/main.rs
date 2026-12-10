@@ -2,9 +2,19 @@
 //! until killed. Test tool only (docs/m4-plan.md step 1).
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
 
+/// Windows: the named-pipe server arrives with the agent's own
+/// (docs/m5-plan.md step 3).
+#[cfg(not(unix))]
+fn main() -> ExitCode {
+    eprintln!("vault-fake-agent: no named-pipe server yet");
+    ExitCode::from(2)
+}
+
+#[cfg(unix)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let [_, sock, cases] = args.as_slice() else {

@@ -68,11 +68,21 @@ check is the first thing step 1 does on real hardware.
 - Add `windows-sys` with only the features used. Update cargo-deny and
   cargo-vet.
 
-**Progress (2026-12-10):** memlock, proto, the client core and the C ABI
-pass `cargo check` and clippy for `x86_64-pc-windows-gnu`. On Windows
-they fail closed: no locked memory, and no transport yet. The agent,
-crypto and vaultd crates need a MinGW C cross compiler for aws-lc, which
-the Linux build host doesn't have; they'll be checked on the Windows host.
+**Progress (2026-12-10): step 0 done.** `sh tools/win-check/run.sh`
+runs clippy for `x86_64-pc-windows-gnu` over the whole workspace except
+client-py (which needs a Windows Python to link against), with
+`-D warnings`. aws-lc's C code is compiled with the system clang against
+Debian's MinGW-w64 headers, unpacked without root. What's gated off on
+Windows, and fails closed or says so:
+- memlock (no locked memory until step 4);
+- the client's transport, the agent's local socket and caller identity
+  (step 3), and the fake agent's server;
+- the agent's private key files and directory (they need ACLs: step 5);
+- the vault-agent binary (the service entry point: step 5);
+- vaultd, which runs only on OpenBSD and Linux;
+- sandbox's descriptor passing (vaultd only).
+Only the Windows host can show that any of it runs: linking, the
+TPM/PCP calls, the pipe, the service.
 
 ### 1. Platform Crypto Provider back end (`crates/platform-win`)
 

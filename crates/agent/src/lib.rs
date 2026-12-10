@@ -7,9 +7,12 @@
 //! caller it was released to.
 
 pub mod cache;
+#[cfg(unix)]
 pub mod caller;
 pub mod identity;
 pub mod link;
+/// The Unix socket. Windows gets the named pipe (docs/m5-plan.md step 3).
+#[cfg(unix)]
 pub mod local;
 
 use cache::{Cache, Caller, Lookup};

@@ -14,7 +14,6 @@
 use crate::AgentError;
 use crypto::e2e::AgentKemSecret;
 use crypto::ident::IdentityKey;
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
@@ -191,7 +190,19 @@ impl core::fmt::Debug for Identity {
     }
 }
 
+/// Windows: owner-only files need an explicit ACL (docs/m5-plan.md step
+/// 5). Until then, refuse rather than write a key file others can read.
+#[cfg(not(unix))]
+fn write_private(dir: &Path, name: &str, _bytes: &[u8]) -> Result<(), AgentError> {
+    Err(AgentError::State(format!(
+        "{}: private files on Windows are not supported yet",
+        dir.join(name).display()
+    )))
+}
+
+#[cfg(unix)]
 fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), AgentError> {
+    use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = dir.join(format!("{name}.tmp"));
     let mut f = std::fs::OpenOptions::new()
@@ -204,6 +215,25 @@ fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), AgentError>
         .and_then(|()| f.sync_all())
         .map_err(|e| AgentError::State(e.to_string()))?;
     std::fs::rename(&tmp, dir.join(name)).map_err(|e| AgentError::State(e.to_string()))
+}
+
+#[cfg(unix)]
+fn private_dir(dir: &Path) -> Result<(), AgentError> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| AgentError::State(e.to_string()))
+}
+
+/// Windows: see [`write_private`].
+#[cfg(not(unix))]
+fn private_dir(dir: &Path) -> Result<(), AgentError> {
+    Err(AgentError::State(format!(
+        "{}: private directories on Windows are not supported yet",
+        dir.display()
+    )))
 }
 
 fn tpm_err(e: platform_tpm::Error) -> AgentError {
@@ -250,18 +280,13 @@ impl Identity {
     /// # Errors
     /// [`AgentError::State`].
     pub fn save(&self, dir: &Path) -> Result<(), AgentError> {
-        use std::os::unix::fs::DirBuilderExt;
         if dir.join(ID_FILE).exists() {
             return Err(AgentError::State(format!(
                 "{} already holds an enrollment",
                 dir.display()
             )));
         }
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| AgentError::State(e.to_string()))?;
+        private_dir(dir)?;
         match &self.ident {
             IdentKey::Software(k) => {
                 write_private(dir, IDENT_FILE, k.expose_pkcs8())?;

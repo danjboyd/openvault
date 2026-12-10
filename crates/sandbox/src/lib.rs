@@ -360,6 +360,7 @@ pub fn reserve_fds() -> Result<(), Error> {
 ///
 /// # Errors
 /// [`Error::NoFd`] for more than [`MAX_EXTRA_FDS`].
+#[cfg(unix)]
 pub fn pass_fds(
     cmd: &mut std::process::Command,
     fds: Vec<std::os::fd::OwnedFd>,
@@ -418,6 +419,7 @@ pub fn pass_fds(
 ///
 /// # Errors
 /// [`Error::NoFd`] if it is out of range, not open, or already taken.
+#[cfg(unix)]
 pub fn take_fd(fd: i32) -> Result<std::os::fd::OwnedFd, Error> {
     use core::sync::atomic::{AtomicU8, Ordering};
     use std::os::fd::FromRawFd as _;

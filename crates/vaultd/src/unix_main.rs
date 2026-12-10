@@ -1,0 +1,203 @@
+//! vaultd: the vault server.
+//!
+//! ```text
+//! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]
+//! vaultd serve -d DIR -l ADDR:PORT [-g] [-D]
+//! ```
+//!
+//! `init` runs the key ceremony, prints one share per line (hand each to its
+//! holder, then clear the terminal), and issues the first admin
+//! certificates into OUTDIR. Like `serve`, it refuses to run if it cannot
+//! lock memory, unless `-D` is given.
+//!
+//! `serve` runs the privilege-separated daemon (`vaultd::privsep`): a parent
+//! and store, keeper and frontend children, each hardened and sandboxed. It
+//! starts sealed and waits for `vaultctl unseal`. Every process refuses to
+//! run if it cannot lock memory or has no sandbox (`-D`, development only,
+//! continues with a warning). `-g` enables break-glass admin reads of
+//! secret values (`vaultctl get`), off by default.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use vaultd::privsep::{self, now};
+use vaultd::service::{self, CA_CERT};
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]\n       vaultd serve -d DIR -l ADDR:PORT [-g] [-D]"
+    );
+    ExitCode::from(2)
+}
+
+fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter().fold(
+        String::with_capacity(b.len().saturating_mul(2)),
+        |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        },
+    )
+}
+
+#[derive(Default)]
+struct Opts {
+    dir: Option<PathBuf>,
+    k: Option<u8>,
+    n: Option<u8>,
+    names: Vec<String>,
+    admins: Vec<(String, PathBuf)>,
+    out: Option<PathBuf>,
+    listen: Option<String>,
+    dev: bool,
+    admin_get: bool,
+}
+
+fn parse(args: &[String]) -> Option<Opts> {
+    let mut o = Opts::default();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "-D" {
+            o.dev = true;
+            continue;
+        }
+        if flag == "-g" {
+            o.admin_get = true;
+            continue;
+        }
+        let val = it.next()?;
+        match flag.as_str() {
+            "-d" => o.dir = Some(PathBuf::from(val)),
+            "-k" => o.k = Some(val.parse().ok()?),
+            "-n" => o.n = Some(val.parse().ok()?),
+            "-s" => o
+                .names
+                .extend(val.split(',').filter(|s| !s.is_empty()).map(str::to_owned)),
+            "-a" => {
+                let (name, path) = val.split_once('=')?;
+                o.admins.push((name.to_owned(), PathBuf::from(path)));
+            }
+            "-o" => o.out = Some(PathBuf::from(val)),
+            "-l" => o.listen = Some(val.clone()),
+            _ => return None,
+        }
+    }
+    Some(o)
+}
+
+fn init(o: &Opts) -> Result<(), String> {
+    let (Some(dir), Some(k), Some(n)) = (&o.dir, o.k, o.n) else {
+        return Err("init needs -d, -k and -n".into());
+    };
+    if o.names.is_empty() {
+        return Err("init needs -s with the server's DNS names or IP addresses".into());
+    }
+    if !o.admins.is_empty() && o.out.is_none() {
+        return Err("-a needs -o OUTDIR for the admin certificates".into());
+    }
+    // Two-person operations tell admins apart by name and key (N23, N24).
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some((dup, _)) = o.admins.iter().find(|(name, _)| !seen.insert(name)) {
+        return Err(format!("admin name {dup:?} given twice"));
+    }
+    if o.admins.len() == 1 {
+        eprintln!(
+            "vaultd: WARNING: one admin; delete and policy push need a second, different admin"
+        );
+    }
+    let spkis = o
+        .admins
+        .iter()
+        .map(|(name, p)| {
+            std::fs::read(p)
+                .map(|b| (name, b))
+                .map_err(|e| format!("{}: {e}", p.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // ... and by key: one key under two names would be one person.
+    let mut keys = std::collections::BTreeSet::new();
+    if let Some((dup, _)) = spkis.iter().find(|(_, b)| !keys.insert(b.clone())) {
+        return Err(format!("admin {dup:?} has the same key as another admin"));
+    }
+    // The ceremony holds RK, MK and the shares: no core dumps, no swap.
+    privsep::harden("init", o.dev)?;
+    let t = now();
+    let (shares, mut vault) =
+        service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string())?;
+    if let Some(out) = &o.out {
+        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+        std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;
+        let pinned = vaultd::adminseal::KEEPER_PUB;
+        std::fs::copy(dir.join(pinned), out.join(pinned)).map_err(|e| e.to_string())?;
+        let mut listed = Vec::new();
+        for (name, spki) in &spkis {
+            let cert = vault
+                .issue_admin(name, spki, t)
+                .map_err(|e| format!("admin {name}: {e}"))?;
+            std::fs::write(out.join(format!("{name}.crt")), &cert).map_err(|e| e.to_string())?;
+            listed.push(((*name).clone(), cert));
+        }
+        // The allowlist: only these certificates act as admins (N24).
+        if !listed.is_empty() {
+            vaultd::admins::create(&mut vault, &listed, t).map_err(|e| e.to_string())?;
+        }
+    }
+    println!(
+        "vault initialised in {}; {k} of {n} shares unseal it.",
+        dir.display()
+    );
+    println!("Give each line to a different holder, then clear this terminal:");
+    for (i, s) in shares.iter().enumerate() {
+        let line = zeroize::Zeroizing::new(hex(s.as_slice()));
+        println!("share {}: {}", i.saturating_add(1), line.as_str());
+    }
+    Ok(())
+}
+
+fn serve(o: &Opts) -> Result<(), String> {
+    let (Some(dir), Some(listen)) = (&o.dir, &o.listen) else {
+        return Err("serve needs -d and -l".into());
+    };
+    privsep::run_parent(dir, listen, o.dev, o.admin_get)
+}
+
+/// Internal: run one child role (started by the parent, not by operators).
+fn role(name: &str, o: &Opts) -> Result<(), String> {
+    match (name, &o.dir) {
+        ("store", Some(dir)) => privsep::run_store(dir, o.dev),
+        ("keeper", _) => privsep::run_keeper(o.dev, o.admin_get),
+        ("attest", _) => privsep::run_attest(o.dev),
+        ("policy", _) => privsep::run_policy(o.dev),
+        ("frontend", Some(dir)) => privsep::run_frontend(dir, o.dev),
+        _ => Err(format!("unknown role {name}")),
+    }
+}
+
+pub(crate) fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((cmd, rest)) = args.split_first() else {
+        return usage();
+    };
+    let (cmd, rest) = match (cmd.as_str(), rest.split_first()) {
+        ("role", Some((r, tail))) => (format!("role:{r}"), tail),
+        _ => (cmd.clone(), rest),
+    };
+    let Some(opts) = parse(rest) else {
+        return usage();
+    };
+    let r = match cmd.as_str() {
+        "init" => init(&opts),
+        "serve" => serve(&opts),
+        c => match c.strip_prefix("role:") {
+            Some(name) => role(name, &opts),
+            None => return usage(),
+        },
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("vaultd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
