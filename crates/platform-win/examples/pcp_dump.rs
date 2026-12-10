@@ -442,6 +442,18 @@ fn main() {
             hex(&crypto::tpm::object_name(&export_pub(subj))[..10]),
             hex(&crypto::tpm::object_name(&export_pub(ak))[..10])
         );
+        // Part 1's attest starts at 504: signer name at +8, certified at +103.
+        println!(
+            "claim signer {} certified {}",
+            hex(&out[504 + 8..504 + 18]),
+            hex(&out[504 + 103..504 + 113])
+        );
+        // Part 0's public area.
+        let p0 = u16::from_be_bytes([out[28], out[29]]) as usize;
+        println!(
+            "part 0 public name {}",
+            hex(&crypto::tpm::object_name(&out[30..30 + p0])[..10])
+        );
         let mut n = 0u32;
         let hr = unsafe {
             NCryptCreateClaim(
