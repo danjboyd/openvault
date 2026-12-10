@@ -233,11 +233,11 @@ behind its seam until the owner decides otherwise.
   4. Interim key: the admin's software P-256 key (same key as the TLS client
      certificate, distinct signing label). YubiKey PIV changes only where
      the key lives.
-  5. Still trusted from the frontend's principal (unchanged from M1, the
-     frontend can't read plaintext through these): put, rotate, delete,
-     list, status, enroll begin, revoke. A compromised frontend can still
-     write or delete secrets and revoke hosts (integrity and availability,
-     not confidentiality). Signing those too is a candidate for M3.
+  5. Still trusted from the frontend's principal: put, rotate, delete,
+     list, status, enroll begin, revoke. Correction (re-review): the
+     frontend terminates admin TLS, so it does see admin-written values,
+     unseal shares and `-g` reads in the clear, and can drop a revoke while
+     reporting success. See N16 and the open question to the owner.
 - **N14. Other M2 review fixes.** Agents get only the latest live version
   of a secret (no rotated-out or deleted versions). Challenge nonces are
   stateless (`id | expiry | HMAC-SHA-256 tag`, per-process key), so
@@ -258,3 +258,16 @@ behind its seam until the owner decides otherwise.
      unanswered requests, and caps its cache at 4096 entries.
   4. libvaultclient's handle is reference-counted: a `vault_with_bytes` in
      progress keeps the object alive while a concurrent free waits.
+- **N16. Approval covers the hostname and tier; policies must be fresh.**
+  From a re-review of N13: `ENROLL_BEGIN` is unsigned, so a frontend could
+  relabel an enrollment ("web-dev" → "db-prod") and the admin's approval
+  would make the host active under the granted name. The approval now signs
+  `id | fingerprint | tier | hostname`, where vaultctl uses the hostname
+  and tier the admin types (`approve ID FP HOST [TIER]`) and the keeper
+  checks them against the record. A policy push must also be issued
+  within 5 minutes of the keeper's clock, so a frontend can't hold one
+  back and apply it later.
+  Open (owner's decision): admin values, unseal shares and `-g` replies
+  are plaintext in the frontend; revoke and policy results aren't
+  confirmed by the keeper to vaultctl. Proposed fix: seal them end to end
+  to a keeper KEM key pinned at init, and keeper-signed receipts.

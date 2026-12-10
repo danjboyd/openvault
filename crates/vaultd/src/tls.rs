@@ -931,7 +931,12 @@ mod tests {
                         &akey,
                         &acert,
                         crate::adminsig::APPROVE_LABEL,
-                        &crate::adminsig::approve_message(&id, &fp),
+                        &crate::adminsig::approve_message(
+                            &id,
+                            &fp,
+                            "web01",
+                            proto::vault::Tier::T3,
+                        ),
                     )
                     .unwrap(),
                 }))

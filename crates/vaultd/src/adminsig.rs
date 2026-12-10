@@ -48,11 +48,26 @@ pub fn short_fingerprint(fp: &[u8; 32]) -> String {
     s
 }
 
-/// What an approval signs.
+/// What an approval signs: the enrollment, the host key, and the hostname
+/// and tier ceiling the admin meant, so a frontend that rewrote the
+/// unsigned `ENROLL_BEGIN` can't get a key approved under another name.
 #[must_use]
-pub fn approve_message(id: &[u8; 16], fingerprint: &[u8; 32]) -> Vec<u8> {
+pub fn approve_message(
+    id: &[u8; 16],
+    fingerprint: &[u8; 32],
+    hostname: &str,
+    max_tier: proto::vault::Tier,
+) -> Vec<u8> {
     let mut m = id.to_vec();
     m.extend_from_slice(fingerprint);
+    m.push(max_tier.code());
+    // Length-prefixed: hostnames are bounded far below 2^16 by the protocol.
+    m.extend_from_slice(
+        &u16::try_from(hostname.len())
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
+    m.extend_from_slice(hostname.as_bytes());
     m
 }
 
@@ -132,7 +147,7 @@ mod tests {
         let ca = Ca::generate(NOW).unwrap();
         let (key, spki) = generate_admin_key().unwrap();
         let cert = ca.issue_admin("alice", &spki, NOW).unwrap();
-        let msg = approve_message(&[1; 16], &[2; 32]);
+        let msg = approve_message(&[1; 16], &[2; 32], "h", proto::vault::Tier::T3);
         let auth = sign(&key, &cert, APPROVE_LABEL, &msg).unwrap();
         assert_eq!(
             verify(ca.cert_der(), &auth, APPROVE_LABEL, &msg, NOW).as_deref(),
@@ -145,7 +160,7 @@ mod tests {
                 ca.cert_der(),
                 &auth,
                 APPROVE_LABEL,
-                &approve_message(&[1; 16], &[3; 32]),
+                &approve_message(&[1; 16], &[3; 32], "h", proto::vault::Tier::T3),
                 NOW
             )
             .is_none()

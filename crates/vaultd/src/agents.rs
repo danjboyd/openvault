@@ -413,7 +413,7 @@ impl Agents {
         v.verify_admin(
             auth,
             adminsig::APPROVE_LABEL,
-            &adminsig::approve_message(id, fingerprint),
+            &adminsig::approve_message(id, fingerprint, &e.hostname, e.max_tier),
             now,
         )?;
         e.state = State::Active;
@@ -543,7 +543,13 @@ impl Agents {
         )?;
         let old = self.current_policy_full(v)?;
         let last = old.as_ref().map_or(0, |(t, _)| *t);
-        if issued_at <= last || issued_at > now.saturating_add(POLICY_CLOCK_SKEW) {
+        // Not older than the stored policy (rollback), not far in the future,
+        // and fresh: a frontend can't hold a signed policy back and apply it
+        // later.
+        if issued_at <= last
+            || issued_at > now.saturating_add(POLICY_CLOCK_SKEW)
+            || issued_at < now.saturating_sub(POLICY_CLOCK_SKEW)
+        {
             return Err(ServiceError::Policy);
         }
         let changed = changed_names(old.as_ref().map(|(_, p)| p), &parsed);

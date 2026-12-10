@@ -55,11 +55,13 @@ The operator reads the fingerprint to the admin, who approves that exact key:
 
 ```sh
 vaultctl pending                 # shows the same fingerprint
-vaultctl approve "$ID" 2a59f573:548d0c43:2bb533f4:e41363dc
+vaultctl approve "$ID" 2a59f573:548d0c43:2bb533f4:e41363dc web01
 ```
 
-`approve` refuses if the vault holds a different key for that enrollment
-(someone raced the code). Revoke a host with `vaultctl revoke ID`: its
+Give the hostname (and tier, if not T3) you enrolled: the signature covers
+them, so the vault refuses if the enrollment was altered on the way.
+`approve` also refuses if the vault holds a different key for that
+enrollment (someone raced the code). Revoke a host with `vaultctl revoke ID`: its
 connected agent purges its cache at once and every later request fails.
 
 ## 3. Run the agent

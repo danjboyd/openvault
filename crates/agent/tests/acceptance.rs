@@ -180,13 +180,19 @@ fn m2_acceptance() {
                 request_id: [5; 16],
                 id: code.enrollment_id,
                 key_fingerprint: fp,
-                auth: vaultd::adminsig::sign(
-                    &akey,
-                    &acert,
-                    vaultd::adminsig::APPROVE_LABEL,
-                    &vaultd::adminsig::approve_message(&code.enrollment_id, &fp),
-                )
-                .unwrap(),
+                auth:
+                    vaultd::adminsig::sign(
+                        &akey,
+                        &acert,
+                        vaultd::adminsig::APPROVE_LABEL,
+                        &vaultd::adminsig::approve_message(
+                            &code.enrollment_id,
+                            &fp,
+                            "web01",
+                            Tier::T3,
+                        ),
+                    )
+                    .unwrap(),
             })
         ),
         VaultMsg::AdminOk(_)

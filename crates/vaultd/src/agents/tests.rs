@@ -58,12 +58,25 @@ impl Admin {
         Self { key, cert }
     }
 
+    /// Approve, signing the hostname and tier the record holds.
     fn approve(&self, v: &mut Vault, id: &[u8; 16], fp: &[u8; 32]) -> Result<(), ServiceError> {
+        let e = load(v, id).unwrap().unwrap();
+        self.approve_as(v, id, fp, &e.hostname, e.max_tier)
+    }
+
+    fn approve_as(
+        &self,
+        v: &mut Vault,
+        id: &[u8; 16],
+        fp: &[u8; 32],
+        hostname: &str,
+        tier: Tier,
+    ) -> Result<(), ServiceError> {
         let auth = adminsig::sign(
             &self.key,
             &self.cert,
             adminsig::APPROVE_LABEL,
-            &adminsig::approve_message(id, fp),
+            &adminsig::approve_message(id, fp, hostname, tier),
         )
         .unwrap();
         Agents::approve(v, id, fp, &auth, NOW)
@@ -396,11 +409,21 @@ fn code_is_single_use() {
         &k2,
         &c2,
         adminsig::APPROVE_LABEL,
-        &adminsig::approve_message(&id, &fp(&h)),
+        &adminsig::approve_message(&id, &fp(&h), "web03", Tier::T3),
     )
     .unwrap();
     assert_eq!(
         Agents::approve(&mut v, &id, &fp(&h), &forged, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    // An approval for the name the admin meant fails if the record was
+    // relabelled (by a frontend rewriting the unsigned ENROLL_BEGIN).
+    assert_eq!(
+        admin.approve_as(&mut v, &id, &fp(&h), "db-prod", Tier::T3),
+        Err(ServiceError::AdminAuth)
+    );
+    assert_eq!(
+        admin.approve_as(&mut v, &id, &fp(&h), "web03", Tier::T1),
         Err(ServiceError::AdminAuth)
     );
     admin.approve(&mut v, &id, &fp(&h)).unwrap();
@@ -440,6 +463,24 @@ fn reserved_policy_and_bad_policy_refused() {
             &mut v,
             b"secret \"b\" { }",
             NOW + POLICY_CLOCK_SKEW + 1
+        ),
+        Err(ServiceError::Policy)
+    );
+    // So is a stale one held back and applied later.
+    let auth = adminsig::sign(
+        &admin.key,
+        &admin.cert,
+        adminsig::POLICY_LABEL,
+        &adminsig::policy_message(NOW + 1, b"secret \"b\" { }"),
+    )
+    .unwrap();
+    assert_eq!(
+        a.push_policy(
+            &mut v,
+            b"secret \"b\" { }",
+            NOW + 1,
+            &auth,
+            NOW + 1 + POLICY_CLOCK_SKEW + 1
         ),
         Err(ServiceError::Policy)
     );

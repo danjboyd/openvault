@@ -52,7 +52,9 @@ pub enum Tier {
 }
 
 impl Tier {
-    fn code(self) -> u8 {
+    /// Wire code (1, 2, 3).
+    #[must_use]
+    pub fn code(self) -> u8 {
         match self {
             Self::T1 => 1,
             Self::T2 => 2,

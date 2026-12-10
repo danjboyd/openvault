@@ -11,7 +11,9 @@
 //! vaultctl [conn] rotate NAME          # like put; agents drop cached copies
 //! vaultctl [conn] enroll HOST [T1|T2|T3]   # prints the enrollment ID and one-time code
 //! vaultctl [conn] pending              # hosts waiting for approval
-//! vaultctl [conn] approve ID FINGERPRINT   # the key fingerprint the host printed
+//! vaultctl [conn] approve ID FINGERPRINT HOST [T1|T2|T3]
+//!                                       # fingerprint as the host printed it;
+//!                                       # HOST and tier as you enrolled it
 //! vaultctl [conn] revoke ID
 //! vaultctl [conn] policy FILE          # push a policy file (signed with your key)
 //!
@@ -36,7 +38,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID FINGERPRINT|revoke ID|policy FILE"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE"
     );
     ExitCode::from(2)
 }
@@ -220,18 +222,16 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
                 request_id: rid(),
                 hostname: host.clone(),
-                max_tier: match rest.first().map(String::as_str) {
-                    None | Some("T3") => Tier::T3,
-                    Some("T2") => Tier::T2,
-                    Some("T1") => Tier::T1,
-                    Some(t) => return Err(format!("bad tier {t:?}")),
-                },
+                max_tier: parse_tier(rest.first())?,
             })
         }
         [cmd] if cmd == "pending" => {
             VaultMsg::AdminEnrollPending(AdminSimple { request_id: rid() })
         }
-        [cmd, id, fp] if cmd == "approve" => return approve(&c, id, fp).map(Some),
+        [cmd, id, fp, host, rest @ ..] if cmd == "approve" && rest.len() <= 1 => {
+            let tier = parse_tier(rest.first())?;
+            return approve(&c, id, fp, host, tier).map(Some);
+        }
         [cmd, id] if cmd == "revoke" => VaultMsg::AdminEnrollRevoke(AdminById {
             request_id: rid(),
             id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
@@ -279,9 +279,21 @@ fn sign(c: &Conn, label: &str, msg: &[u8]) -> Result<proto::vault::AdminAuth, St
     vaultd::adminsig::sign(&key, &read(&c.cert)?, label, msg).map_err(|e| e.to_string())
 }
 
+/// A tier argument; T3 when absent.
+fn parse_tier(t: Option<&String>) -> Result<Tier, String> {
+    match t.map(String::as_str) {
+        None | Some("T3") => Ok(Tier::T3),
+        Some("T2") => Ok(Tier::T2),
+        Some("T1") => Ok(Tier::T1),
+        Some(t) => Err(format!("bad tier {t:?}")),
+    }
+}
+
 /// Approve a pending host, but only if its key fingerprint is the one the
-/// host's operator read out from `vault-agent enroll`.
-fn approve(c: &Conn, id: &str, fp: &str) -> Result<(), String> {
+/// host's operator read out from `vault-agent enroll`. The signature also
+/// covers the hostname and tier typed here (not what the vault reports), so
+/// the keeper refuses if the enrollment was relabelled.
+fn approve(c: &Conn, id: &str, fp: &str, host: &str, tier: Tier) -> Result<(), String> {
     let id = vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?;
     let want: String = fp
         .chars()
@@ -317,7 +329,7 @@ fn approve(c: &Conn, id: &str, fp: &str) -> Result<(), String> {
     let auth = sign(
         c,
         vaultd::adminsig::APPROVE_LABEL,
-        &vaultd::adminsig::approve_message(&id, &fpr),
+        &vaultd::adminsig::approve_message(&id, &fpr, host, tier),
     )?;
     let reply = client
         .call(&VaultMsg::AdminEnrollApprove(AdminEnrollApproval {

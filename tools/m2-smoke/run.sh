@@ -54,8 +54,10 @@ echo "$CODE" | "$B/vault-agent" -d "$W/agent" enroll "$ID" | tee agent-enroll.ou
 FP=$(awk '/^key fingerprint:/{print $3}' agent-enroll.out)
 "$B/vaultctl" pending
 echo "--- approving the wrong fingerprint must fail"
-if "$B/vaultctl" approve "$ID" 00000000:00000000:00000000:00000000; then echo "FAIL: wrong fingerprint approved"; exit 1; fi
-"$B/vaultctl" approve "$ID" "$FP"
+if "$B/vaultctl" approve "$ID" 00000000:00000000:00000000:00000000 web01; then echo "FAIL: wrong fingerprint approved"; exit 1; fi
+echo "--- approving under another hostname must fail"
+if "$B/vaultctl" approve "$ID" "$FP" db-prod; then echo "FAIL: relabelled approval accepted"; exit 1; fi
+"$B/vaultctl" approve "$ID" "$FP" web01
 
 echo "--- agent"
 mkdir -p "$W/run"

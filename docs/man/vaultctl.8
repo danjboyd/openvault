@@ -73,14 +73,18 @@ and print its enrollment ID and one-time code
 .Pq valid for 15 minutes .
 .It Cm pending
 List hosts waiting for approval, with their key fingerprints.
-.It Cm approve Ar id fingerprint
+.It Cm approve Ar id fingerprint host Op Cm T1 | T2 | T3
 Approve the host key with
 .Ar fingerprint ,
 as printed by
 .Xr vault-agent 8
 .Cm enroll
-on the host.
-Refused if the vault holds a different key.
+on the host, as
+.Ar host
+at the tier given to
+.Cm enroll .
+The signature covers all of these: the vault refuses if it holds a
+different key, hostname or tier.
 .It Cm revoke Ar id
 Revoke a host; its agent purges its cache and is refused from then on.
 .El
