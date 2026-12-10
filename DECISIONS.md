@@ -1048,3 +1048,33 @@ behind its seam until the owner decides otherwise.
   without witnesses (N40) is next: while sealed the keeper can't yet
   check admin signatures (the CA key is sealed), so it needs its own
   design.
+
+- **N50. Independent review of M6 pieces 0-2 (2026-12-10).** Six
+  findings. Fixed:
+  1. (High) The witness check read the store's root on its own, unverified,
+     and the ledger rebuild read it again: a compromised store could show
+     the witnesses the newest root and the ledger an old one. Unseal now
+     rebuilds and verifies the ledger first (it needs only the public root
+     key) and checks the witnesses against that same root, still before
+     any key blob opens. A store answering two different roots is tested
+     and fails against the old order.
+  2. Dead connections could fill the collector's slots and block every
+     unseal: handshakes and authenticated loggers now have separate
+     limits, an authenticated connection idle for five minutes is
+     dropped, and the shipper sends a heartbeat (a head check) every
+     minute.
+  4. The shipper's backoff now resets after a good connection.
+  6. A panic in the shipping thread ends the logger, so the set restarts,
+     rather than stopping shipping silently.
+  Accepted, with reasons:
+  3. An empty collector takes whatever log the vault holds first, so a
+     vault rolled back at the same time as its collector is replaced
+     would seed it with the old history. The collector's integrity is
+     what a witness assumes; replacing a collector is an operator act,
+     and the runbook (piece 6) will have it seeded from a verified copy
+     (`vaultctl audit check`) rather than empty.
+  5. `inet` lets the logger connect anywhere and listen. Narrowing it
+     (Landlock network rules for one port, or connecting before
+     confinement) is listed for M9 hardening.
+  Also added: a round-trip test of every witness answer through the
+  logger channel.

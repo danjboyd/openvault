@@ -455,3 +455,44 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     std::fs::remove_dir_all(vdir).unwrap();
     std::fs::remove_dir_all(cdir).unwrap();
 }
+
+/// The keeper's witness question, through the logger: every kind of
+/// answer comes back as it was given.
+#[cfg(unix)]
+#[test]
+fn witness_answers_round_trip_through_the_logger() {
+    use chan::{LoggerClient, WitnessAnswer, serve_logger};
+    use std::os::unix::net::UnixStream;
+    let k = keys();
+    let root = sample(&k)[3].clone();
+    let dir = tmpdir("witness");
+    let answers: Vec<WitnessAnswer> = vec![
+        Ok(Some(root)),
+        Ok(None),
+        Err("collector: connection refused".into()),
+        Err("x".repeat(2000)),
+    ];
+    let (near, far) = UnixStream::pair().unwrap();
+    let d = dir.clone();
+    let given = answers.clone();
+    let server = std::thread::spawn(move || {
+        let log = ship::SharedLog::new(file::AuditFile::open(&d).unwrap());
+        let next = std::sync::Mutex::new(given.into_iter());
+        let witness = || next.lock().unwrap().next().unwrap();
+        serve_logger(&mut crate::ipc::Channel::new(far), &log, &witness).unwrap();
+    });
+    let mut c = LoggerClient::new(near);
+    assert_eq!(c.witness().unwrap(), answers[0]);
+    assert_eq!(c.witness().unwrap(), answers[1]);
+    assert_eq!(c.witness().unwrap(), answers[2]);
+    // A long reason is cut, not refused.
+    let long = c.witness().unwrap().unwrap_err();
+    assert!(
+        long.len() < 200 && long.starts_with("xxx"),
+        "{}",
+        long.len()
+    );
+    drop(c);
+    server.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

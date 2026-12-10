@@ -276,10 +276,9 @@ impl<S: Storage> SealedVault<S> {
         &mut self.witnesses
     }
 
-    fn check_witnesses(&mut self) -> Result<()> {
-        let local = self.storage.root()?.ok_or(ServiceError::NotInitialised)?;
+    fn check_witnesses(&mut self, local: &SignedRoot) -> Result<()> {
         self.witnesses
-            .check(&local, &self.root_pk, |line| {
+            .check(local, &self.root_pk, |line| {
                 eprintln!("vaultd[keeper]: {line}");
             })
             .map_err(|r| {
@@ -360,8 +359,19 @@ impl<S: Storage> SealedVault<S> {
     /// Keeper errors; [`KeeperError::WrongKey`] also if the blobs' signing key
     /// does not match the store's root key.
     pub fn unseal(mut self) -> core::result::Result<Vault<S>, Box<(Self, ServiceError)>> {
-        // Rollback witnesses first: a rolled-back database never unseals.
-        if let Err(e) = self.check_witnesses() {
+        // Rebuild and verify the history against the root key (public),
+        // then ask the witnesses about that same verified root: a
+        // rolled-back database never unseals, and the store is asked for
+        // its root once, so it can't show the witnesses one root and the
+        // ledger another.
+        let (ledger, root) = match Ledger::rebuild_with_root(&mut self.storage, &self.root_pk) {
+            Ok(x) => x,
+            Err(e) => {
+                self.shares.reset();
+                return Err(Box::new((self, e.into())));
+            }
+        };
+        if let Err(e) = self.check_witnesses(&root) {
             self.shares.reset();
             return Err(Box::new((self, e)));
         }
@@ -373,17 +383,11 @@ impl<S: Storage> SealedVault<S> {
             }
         };
         match self.shares.unseal(&mk, &keys) {
+            // The history above was verified with this same key.
             Ok(keeper) if keeper.root_public() == &self.root_pk => {
-                // Rebuild and verify the history with the keeper's own key
-                // before serving anything (see `ledger`).
-                match Ledger::rebuild(&mut self.storage, &self.root_pk) {
-                    Ok(ledger) => {
-                        let mut v = Vault::new(self.storage, keeper, ledger);
-                        v.admin_get = self.admin_get;
-                        Ok(v)
-                    }
-                    Err(e) => Err(Box::new((self, e.into()))),
-                }
+                let mut v = Vault::new(self.storage, keeper, ledger);
+                v.admin_get = self.admin_get;
+                Ok(v)
             }
             Ok(_) => Err(Box::new((
                 self,
@@ -878,6 +882,116 @@ mod tests {
             let _ = write!(s, "{x:02x}");
             s
         })
+    }
+
+    /// A store that shows its first `honest_after` root reads one root,
+    /// and its own after that (M6 review: the witness check and the
+    /// ledger must see the same root).
+    struct TwoFaced {
+        inner: Store,
+        shown: SignedRoot,
+        calls: usize,
+        honest_after: usize,
+    }
+
+    impl Storage for TwoFaced {
+        fn append(&mut self, rec: &Record) -> core::result::Result<u64, StoreError> {
+            self.inner.append(rec)
+        }
+        fn read_back(&mut self, i: u64) -> core::result::Result<Record, StoreError> {
+            self.inner.read_back(i)
+        }
+        fn tree_state(&mut self) -> core::result::Result<crate::storage::TreeState, StoreError> {
+            Storage::tree_state(&mut self.inner)
+        }
+        fn commit_root(&mut self, r: &SignedRoot) -> core::result::Result<(), StoreError> {
+            self.inner.commit_root(r)
+        }
+        fn root(&mut self) -> core::result::Result<Option<SignedRoot>, StoreError> {
+            self.calls += 1;
+            if self.calls <= self.honest_after {
+                return Ok(Some(self.shown.clone()));
+            }
+            Storage::root(&mut self.inner)
+        }
+        fn latest(&mut self, n: &SecretName) -> core::result::Result<Option<Record>, StoreError> {
+            Storage::latest(&mut self.inner, n)
+        }
+        fn get(
+            &mut self,
+            n: &SecretName,
+            v: u64,
+        ) -> core::result::Result<Option<Record>, StoreError> {
+            Storage::get(&mut self.inner, n, v)
+        }
+        fn next_version(&mut self, n: &SecretName) -> core::result::Result<u64, StoreError> {
+            Storage::next_version(&mut self.inner, n)
+        }
+        fn list(&mut self, p: &str) -> core::result::Result<Vec<(SecretName, u64)>, StoreError> {
+            Storage::list(&mut self.inner, p)
+        }
+        fn compact(&mut self) -> core::result::Result<(), StoreError> {
+            self.inner.compact()
+        }
+        fn read_file(&mut self, w: KeyFile) -> core::result::Result<Option<Vec<u8>>, StoreError> {
+            Storage::read_file(&mut self.inner, w)
+        }
+        fn record(&mut self, i: u64) -> core::result::Result<Record, StoreError> {
+            self.inner.record(i)
+        }
+    }
+
+    struct Saw(SignedRoot);
+
+    impl crate::witness::Witness for Saw {
+        fn name(&self) -> String {
+            "test".into()
+        }
+        fn latest(&mut self) -> crate::witness::Seen {
+            crate::witness::Seen::Root(self.0.clone())
+        }
+    }
+
+    /// A rolled-back store that shows the newest root to the witness
+    /// check and its own older root to the ledger must not unseal.
+    #[test]
+    fn a_store_cannot_show_witnesses_one_root_and_the_ledger_another() {
+        let dir = tmp();
+        let old = tmp();
+        let (shares, mut v) = initialise(&dir, 2, 3, 10, &names()).unwrap();
+        let n = name("app/x");
+        v.put(&n, b"one", [0; 32], 11).unwrap();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_file() {
+                std::fs::copy(e.path(), old.join(e.file_name())).unwrap();
+            }
+        }
+        v.put(&n, b"two", [0; 32], 12).unwrap();
+        let newest = v.root().unwrap().unwrap();
+        let pk = v.root_public().clone();
+        drop(v);
+
+        // The open call and one more see the newest root: the reads the
+        // old code made before rebuilding.
+        for honest_after in [1, 2] {
+            let fake = TwoFaced {
+                inner: Store::open(&old, &pk).unwrap(),
+                shown: newest.clone(),
+                calls: 0,
+                honest_after,
+            };
+            let w = crate::witness::Witnesses::new(vec![Box::new(Saw(newest.clone()))], false);
+            let mut sv = SealedVault::with_storage(fake).unwrap().with_witnesses(w);
+            sv.submit(shares[0].as_slice()).unwrap();
+            sv.submit(shares[1].as_slice()).unwrap();
+            assert!(
+                sv.unseal().is_err(),
+                "unsealed rolled back ({honest_after})"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(old).unwrap();
     }
 
     #[test]

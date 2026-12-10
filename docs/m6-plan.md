@@ -249,6 +249,12 @@ crash-tested; (c) the processes, certificates and flags; (d) promote;
 - vaultd(8), vaultctl(8) and vault-collect(8) updates; runbooks for
   takeover, restore, a failed scrub and a refused unseal.
 
+## For M9 hardening (found in M6)
+
+- The logger's `inet` promise is broad (any connect, listen): narrow it
+  with Landlock network rules for the collector's port (N50).
+- The Windows service SID type (ask #11759, if Dan picks the split).
+
 ## What M6 needs that I don't have yet
 
 - Your go before daily keeper restarts reseal the vault (piece 4).

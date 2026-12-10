@@ -23,8 +23,16 @@ use vaultd::privsep;
 use vaultd::service::{CA_CERT, COLLECT_CERT, COLLECT_KEY};
 use vaultd::tls;
 
-/// Connections served at once (one logger; a few spare for reconnects).
-const MAX_CONNECTIONS: usize = 8;
+/// Connections in the handshake at once. Anyone who can reach the port
+/// can fill these (firewall it to the vault host); they don't take the
+/// logger's slots.
+const MAX_HANDSHAKES: usize = 16;
+/// Authenticated connections at once (the shipper, a witness query, a
+/// few reconnects).
+const MAX_LOGGERS: usize = 8;
+/// An authenticated connection idle this long is dropped: the shipper
+/// sends a heartbeat every minute, so only a dead peer is this quiet.
+const IDLE: Duration = Duration::from_secs(300);
 /// Time a client gets to finish the TLS handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const THREAD_STACK: usize = 256 * 1024;
@@ -36,10 +44,31 @@ fn usage() -> ExitCode {
 
 /// Finish the handshake within [`HANDSHAKE`] and check the client is the
 /// logger; then serve it.
+/// Take a slot of `max`, or `None`; the guard gives it back.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(n: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        if n.fetch_add(1, Ordering::SeqCst) >= max {
+            n.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(n.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn serve(
     tcp: TcpStream,
     cfg: Arc<rustls::ServerConfig>,
     coll: &Mutex<Collector>,
+    handshake: Slot,
+    loggers: &Arc<AtomicUsize>,
 ) -> Result<(), String> {
     let peer = tcp
         .peer_addr()
@@ -68,8 +97,13 @@ fn serve(
             "{peer}: not the vault's logger certificate; refused"
         ));
     }
-    // The logger keeps its connection open and is often idle.
-    sock.set_read_timeout(None).map_err(|e| e.to_string())?;
+    drop(handshake);
+    let Some(_slot) = Slot::take(loggers, MAX_LOGGERS) else {
+        return Err(format!("{peer}: too many logger connections; refused"));
+    };
+    // The logger keeps its connection open; its heartbeat keeps it alive.
+    sock.set_read_timeout(Some(IDLE))
+        .map_err(|e| e.to_string())?;
     let mut chan = Channel::new(rustls::StreamOwned::new(conn, sock));
     collect::serve(coll, &mut chan).map_err(|e| format!("{peer}: {e}"))
 }
@@ -95,25 +129,22 @@ fn run(dir: &std::path::Path, listen: &str, dev: bool) -> Result<(), String> {
         h.next_seq
     );
     let coll = Arc::new(Mutex::new(coll));
-    let live = Arc::new(AtomicUsize::new(0));
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let loggers = Arc::new(AtomicUsize::new(0));
     for tcp in listener.incoming() {
         let Ok(tcp) = tcp else { continue };
-        if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            live.fetch_sub(1, Ordering::SeqCst);
+        let Some(slot) = Slot::take(&handshakes, MAX_HANDSHAKES) else {
             continue;
-        }
-        let (cfg, coll, live2) = (cfg.clone(), coll.clone(), live.clone());
-        let spawned = std::thread::Builder::new()
+        };
+        let (cfg, coll, loggers) = (cfg.clone(), coll.clone(), loggers.clone());
+        // A failed spawn drops the closure, and with it the slot.
+        let _ = std::thread::Builder::new()
             .stack_size(THREAD_STACK)
             .spawn(move || {
-                if let Err(e) = serve(tcp, cfg, &coll) {
+                if let Err(e) = serve(tcp, cfg, &coll, slot, &loggers) {
                     eprintln!("vault-collect: {e}");
                 }
-                live2.fetch_sub(1, Ordering::SeqCst);
             });
-        if spawned.is_err() {
-            live.fetch_sub(1, Ordering::SeqCst);
-        }
     }
     Ok(())
 }

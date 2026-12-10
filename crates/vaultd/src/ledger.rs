@@ -71,6 +71,19 @@ impl Ledger {
         store: &mut S,
         root_pk: &DualPublicKey,
     ) -> Result<Self, StoreError> {
+        Self::rebuild_with_root(store, root_pk).map(|(l, _)| l)
+    }
+
+    /// [`Ledger::rebuild`], also returning the verified root it was rebuilt
+    /// against: the one root the caller may compare with anything else
+    /// (the store is asked once; M6 review).
+    ///
+    /// # Errors
+    /// As [`Ledger::rebuild`].
+    pub fn rebuild_with_root<S: Storage + ?Sized>(
+        store: &mut S,
+        root_pk: &DualPublicKey,
+    ) -> Result<(Self, SignedRoot), StoreError> {
         let root: SignedRoot = store.root()?.ok_or(StoreError::Corrupt)?;
         root.verify(root_pk).map_err(|_| StoreError::Corrupt)?;
         let mut l = Self {
@@ -88,7 +101,7 @@ impl Ledger {
         {
             return Err(StoreError::Corrupt);
         }
-        Ok(l)
+        Ok((l, root))
     }
 
     /// The counter the next root must carry.

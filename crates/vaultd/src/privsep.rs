@@ -249,7 +249,15 @@ pub fn run_logger(dir: &Path, dev: bool, collector: Option<&str>) -> Res {
         let log = log.clone();
         std::thread::Builder::new()
             .stack_size(THREAD_STACK)
-            .spawn(move || t.run(&log))
+            .spawn(move || {
+                // A panic here must not stop shipping silently: end the
+                // logger, and the parent restarts the set (sealed).
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&log)));
+                if r.is_err() {
+                    eprintln!("vaultd[logger]: shipping thread panicked; stopping");
+                }
+                std::process::abort();
+            })
             .map_err(|e| format!("logger: shipping thread: {e}"))?;
     }
     let witness = || match &ship {

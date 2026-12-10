@@ -20,6 +20,10 @@ use std::time::Duration;
 
 /// Bytes of entries per batch (well inside a channel frame).
 const BATCH_BYTES: usize = 1 << 20;
+/// While idle, ask the collector's head this often: a heartbeat, so a
+/// dead connection is noticed on both sides (the collector drops a
+/// connection idle for five minutes).
+pub const HEARTBEAT: Duration = Duration::from_secs(60);
 
 /// The log, shared by the keeper's channel (writes) and the shipper
 /// (reads), with a signal when it grows.
@@ -178,17 +182,21 @@ fn check_head(log: &SharedLog, theirs: Head) -> Result<(), ShipError> {
 
 /// Ship over one connection until it fails or `stop` is set; never
 /// returns `Ok`. `idle` bounds each wait for new entries (and so how
-/// soon `stop` is seen).
+/// soon `stop` is seen). `connected` is set once the collector's head
+/// checked out.
 pub fn ship<T: Read + Write>(
     log: &SharedLog,
     c: &mut CollectClient<T>,
     idle: Duration,
     stop: &AtomicBool,
+    connected: &mut bool,
 ) -> ShipError {
     let mut run = || -> Result<(), ShipError> {
         let theirs = c.head()?;
         check_head(log, theirs)?;
+        *connected = true;
         let mut at = theirs.next_seq;
+        let mut quiet = Duration::ZERO;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Err(ShipError::Stopped);
@@ -196,8 +204,17 @@ pub fn ship<T: Read + Write>(
             let batch = log.read(at, MAX_BATCH as usize, BATCH_BYTES)?;
             if batch.is_empty() {
                 log.wait_past(at, idle)?;
+                quiet = quiet.saturating_add(idle);
+                if quiet >= HEARTBEAT {
+                    quiet = Duration::ZERO;
+                    // Only the logger writes there: its head is ours.
+                    if c.head()?.next_seq != at {
+                        return Err(ShipError::Diverged { at });
+                    }
+                }
                 continue;
             }
+            quiet = Duration::ZERO;
             c.append(&batch)?;
             at = at.saturating_add(batch.len() as u64);
         }
@@ -219,16 +236,22 @@ pub fn run<T: Read + Write>(
     stop: &AtomicBool,
 ) {
     let idle = Duration::from_millis(500).min(max_backoff);
-    let mut backoff = Duration::from_millis(100).min(max_backoff);
+    let first = Duration::from_millis(100).min(max_backoff);
+    let mut backoff = first;
     while !stop.load(Ordering::Relaxed) {
+        let mut connected = false;
         let e = match connect() {
-            Ok(io) => ship(log, &mut CollectClient::new(io), idle, stop),
+            Ok(io) => ship(log, &mut CollectClient::new(io), idle, stop, &mut connected),
             Err(_) => ShipError::Collect(CollectError::Channel(crate::ipc::IpcError::Io)),
         };
         if matches!(e, ShipError::Stopped) {
             return;
         }
         report(&e);
+        if connected {
+            // It worked until now: retry soon, not after an old backoff.
+            backoff = first;
+        }
         if e.is_divergence() {
             backoff = max_backoff;
         }
