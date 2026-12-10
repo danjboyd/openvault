@@ -10,6 +10,7 @@
     clippy::undocumented_unsafe_blocks,
     clippy::format_collect,
     clippy::too_many_lines,
+    clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
     clippy::cast_possible_truncation,
     reason = "diagnostic"
@@ -18,10 +19,13 @@
 #[cfg(windows)]
 fn main() {
     use windows_sys::Win32::Security::Cryptography::{
-        BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_OPAQUE_KEY_BLOB, MS_PLATFORM_CRYPTO_PROVIDER,
-        NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PCP_EKPUB_PROPERTY, NCRYPT_SILENT_FLAG,
-        NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey, NCryptFinalizeKey,
-        NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
+        BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_OPAQUE_KEY_BLOB, BCRYPT_RSA_ALGORITHM,
+        MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG,
+        NCRYPT_PCP_EKPUB_PROPERTY, NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
+        NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, NCRYPT_PCP_RSA_SCHEME_PROPERTY,
+        NCRYPT_SILENT_FLAG, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey,
+        NCryptFinalizeKey, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
+        NCryptSetProperty,
     };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut prov = 0usize;
@@ -122,6 +126,92 @@ fn main() {
     );
     let hr = unsafe { NCryptDeleteKey(key, 0) };
     println!("delete: {hr:#x}");
+
+    // An RSA identity key with RSASSA and SHA-256 requested: does the PCP
+    // make the AK's scheme SHA-256?
+    let name: Vec<u16> = "OpenVault-diag-rsa-ak\0".encode_utf16().collect();
+    let mut old = 0usize;
+    if unsafe {
+        NCryptOpenKey(
+            prov,
+            &raw mut old,
+            name.as_ptr(),
+            0,
+            NCRYPT_MACHINE_KEY_FLAG,
+        )
+    } == 0
+    {
+        println!("deleted an old RSA key: {:#x}", unsafe {
+            NCryptDeleteKey(old, 0)
+        });
+    }
+    let mut ak = 0usize;
+    let hr = unsafe {
+        NCryptCreatePersistedKey(
+            prov,
+            &raw mut ak,
+            BCRYPT_RSA_ALGORITHM,
+            name.as_ptr(),
+            0,
+            NCRYPT_MACHINE_KEY_FLAG,
+        )
+    };
+    println!("rsa create: {hr:#x}");
+    let set = |prop, v: u32| {
+        let b = v.to_le_bytes();
+        unsafe { NCryptSetProperty(ak, prop, b.as_ptr(), 4, 0) }
+    };
+    println!("length: {:#x}", set(NCRYPT_LENGTH_PROPERTY, 2048));
+    println!(
+        "identity: {:#x}",
+        set(
+            NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
+            NCRYPT_PCP_IDENTITY_KEY
+        )
+    );
+    // TPM_ALG_RSASSA = 0x0014, TPM_ALG_SHA256 = 0x000B.
+    println!("scheme: {:#x}", set(NCRYPT_PCP_RSA_SCHEME_PROPERTY, 0x0014));
+    println!(
+        "scheme hash: {:#x}",
+        set(NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, 0x000b)
+    );
+    println!("finalize: {:#x}", unsafe {
+        NCryptFinalizeKey(ak, NCRYPT_SILENT_FLAG)
+    });
+    let mut n = 0u32;
+    let hr = unsafe {
+        NCryptExportKey(
+            ak,
+            0,
+            BCRYPT_OPAQUE_KEY_BLOB,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            0,
+            &raw mut n,
+            0,
+        )
+    };
+    let mut blob = vec![0u8; n as usize];
+    let hr2 = unsafe {
+        NCryptExportKey(
+            ak,
+            0,
+            BCRYPT_OPAQUE_KEY_BLOB,
+            core::ptr::null(),
+            blob.as_mut_ptr(),
+            n,
+            &raw mut n,
+            0,
+        )
+    };
+    blob.truncate(n as usize);
+    let hdr = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+    let cb_pub = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
+    println!(
+        "rsa export {hr:#x}/{hr2:#x}; public area: {}",
+        hex(&blob[hdr..hdr + cb_pub.min(40)])
+    );
+    println!("rsa delete: {:#x}", unsafe { NCryptDeleteKey(ak, 0) });
 }
 
 #[cfg(not(windows))]
