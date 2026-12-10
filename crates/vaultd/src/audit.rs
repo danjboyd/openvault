@@ -11,7 +11,7 @@
 //! either shows up in the other.
 //!
 //! Entry layout (big-endian, `proto::codec` conventions):
-//! `format u8 | seq u64 | prev [32] | time u64 | request u64 | who str |
+//! `format u8 | seq u64 | prev [32] | time u64 | request [16] | who str |
 //!  op str | name opt-str | version opt-u64 | decision u8 | detail blob`
 //!
 //! Hash: `SHA-512/256("openvault audit entry v1\0" || entry)`.
@@ -21,6 +21,7 @@
 //! the entry only.
 
 pub mod chan;
+pub mod describe;
 pub mod file;
 
 use crate::root::{self, SignedRoot};
@@ -98,8 +99,8 @@ pub struct Entry {
     pub prev: Hash,
     /// Unix seconds.
     pub time: u64,
-    /// The request this answers (0 for events).
-    pub request: u64,
+    /// The request this answers (zeros for events).
+    pub request: [u8; 16],
     /// The admin or agent, as authenticated.
     pub who: String,
     /// The operation (`get`, `put`, `unseal`, [`OP_ROOT`], …).
@@ -165,7 +166,7 @@ impl Entry {
         put_u64(&mut out, self.seq);
         out.extend_from_slice(&self.prev);
         put_u64(&mut out, self.time);
-        put_u64(&mut out, self.request);
+        out.extend_from_slice(&self.request);
         put_string(&mut out, &self.who).map_err(|_| AuditError::Malformed)?;
         put_string(&mut out, &self.op).map_err(|_| AuditError::Malformed)?;
         put_opt_string(&mut out, self.name.as_deref())?;
@@ -194,7 +195,7 @@ impl Entry {
         let seq = r.u64().map_err(m)?;
         let prev = r.array::<HASH_LEN>().map_err(m)?;
         let time = r.u64().map_err(m)?;
-        let request = r.u64().map_err(m)?;
+        let request = r.array::<16>().map_err(m)?;
         let who = r.string().map_err(m)?;
         let op = r.string().map_err(m)?;
         let name = if r.option_tag().map_err(m)? {

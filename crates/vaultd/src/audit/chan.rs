@@ -229,7 +229,7 @@ mod tests {
                 seq: h.next_seq,
                 prev: h.prev,
                 time: 1,
-                request: 0,
+                request: [0; 16],
                 who: "vaultd".into(),
                 op: "unseal".into(),
                 name: None,

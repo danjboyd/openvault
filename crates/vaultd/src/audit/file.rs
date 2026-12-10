@@ -252,7 +252,7 @@ mod tests {
             seq: h.next_seq,
             prev: h.prev,
             time: 1,
-            request: h.next_seq,
+            request: [0; 16],
             who: "alice".into(),
             op: "get".into(),
             name: Some("a/b".into()),

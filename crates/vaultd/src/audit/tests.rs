@@ -19,7 +19,7 @@ fn entry(head: &Head, op: &str) -> Entry {
         seq: head.next_seq,
         prev: head.prev,
         time: 1_700_000_000 + head.next_seq,
-        request: 7,
+        request: [7; 16],
         who: "alice".to_owned(),
         op: op.to_owned(),
         name: Some("app/db".to_owned()),
