@@ -1033,3 +1033,18 @@ behind its seam until the owner decides otherwise.
   says: an NV counter index through `platform-tpm`, incremented with every
   root and read as a witness at unseal. OpenBSD has no TPM stack; there
   the witnesses are the standby and the collector.
+
+- **N49. A vault with no rollback witness configured needs `-N` (M6
+  piece 2, 2026-12-10).** The spec has the vault refuse to serve when its
+  root is older than what the standby or the off-box log has seen, and
+  N40 refuses when every witness is unreachable. Neither says what to do
+  when none is configured. I made it an explicit choice: `vaultd serve`
+  without `-L` (or, later, a standby or TPM counter) refuses to unseal
+  unless `-N` is given, so a production vault can't lose its rollback
+  protection by a forgotten flag. Tests and single-node development pass
+  `-N`. Witnesses are checked before any key blob is opened: a
+  rolled-back database never unseals. A witness's root must verify under
+  the root key, or it isn't counted. The two-admin one-time unseal
+  without witnesses (N40) is next: while sealed the keeper can't yet
+  check admin signatures (the CA key is sealed), so it needs its own
+  design.

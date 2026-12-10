@@ -139,6 +139,14 @@ Recorded as N44-N47.
   then a new, higher root), logs both counters.
 - Drill: copy the data directory, write more, restore the copy, start:
   refused.
+- Status (2026-12-10): the collector witness is built (`witness`
+  module; the keeper asks through the logger, `L_WITNESS`). Checked
+  before any key blob opens; error codes 10 (rolled back) and 11 (no
+  witness). `-N` for no witness at all (N49). The drill is
+  `tools/m6-rollback/run.sh`: restored copy refused (10), collector down
+  refused (11), collector back unseals. Still to do: the two-admin
+  `unseal --without-witnesses` (N40), the TPM NV counter (N47), and
+  `restore --allow-rollback`; the standby witness comes with piece 3.
 
 ### 3. Replication and the standby
 

@@ -244,15 +244,21 @@ pub fn run_logger(dir: &Path, dev: bool, collector: Option<&str>) -> Res {
     let log = Arc::new(crate::audit::ship::SharedLog::new(
         crate::audit::file::AuditFile::open(dir).map_err(|e| e.to_string())?,
     ));
-    if let Some(t) = ship {
+    let ship = ship.map(Arc::new);
+    if let Some(t) = ship.clone() {
         let log = log.clone();
         std::thread::Builder::new()
             .stack_size(THREAD_STACK)
             .spawn(move || t.run(&log))
             .map_err(|e| format!("logger: shipping thread: {e}"))?;
     }
+    let witness = || match &ship {
+        Some(t) => t.latest_root(),
+        None => Err("no collector configured".into()),
+    };
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
-    crate::audit::chan::serve_logger(&mut chan, &log).map_err(|e| format!("logger channel: {e}"))
+    crate::audit::chan::serve_logger(&mut chan, &log, &witness)
+        .map_err(|e| format!("logger channel: {e}"))
 }
 
 /// Where and how the logger ships (N45).
@@ -289,20 +295,47 @@ fn ship_target(dir: &Path, collector: &str) -> Result<ShipTarget, String> {
     })
 }
 
+/// How long the keeper waits for the collector's newest root at unseal.
+const WITNESS_WAIT: Duration = Duration::from_secs(15);
+
 impl ShipTarget {
+    fn connect(&self) -> std::io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+        // A blocking connect: connect_timeout needs ioctl(FIONBIO), which
+        // the Linux filter doesn't allow. An unreachable collector costs
+        // the kernel's SYN retries, in the calling thread only.
+        let tcp = TcpStream::connect(self.addr)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
+        let conn = rustls::ClientConnection::new(self.tls.clone(), self.name.clone())
+            .map_err(std::io::Error::other)?;
+        Ok(rustls::StreamOwned::new(conn, tcp))
+    }
+
+    /// Ask the collector for its newest root, on a connection of its own,
+    /// waiting at most [`WITNESS_WAIT`] (a thread does the asking, so a
+    /// hung connect doesn't hold the keeper).
+    fn latest_root(self: &Arc<Self>) -> crate::audit::chan::WitnessAnswer {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(move || {
+                let r = me.connect().map_err(|e| e.to_string()).and_then(|io| {
+                    crate::audit::collect::CollectClient::new(io)
+                        .latest_root()
+                        .map_err(|e| e.to_string())
+                });
+                let _ = tx.send(r);
+            })
+            .map_err(|e| format!("thread: {e}"))?;
+        rx.recv_timeout(WITNESS_WAIT)
+            .unwrap_or_else(|_| Err(format!("{}: no answer in {WITNESS_WAIT:?}", self.shown)))
+            .map_err(|e| format!("{}: {e}", self.shown))
+    }
+
     /// The shipping thread: runs for the life of the logger.
-    fn run(self, log: &crate::audit::ship::SharedLog) {
-        let connect = || {
-            // A blocking connect: connect_timeout needs ioctl(FIONBIO),
-            // which the Linux filter doesn't allow. An unreachable
-            // collector costs the kernel's SYN retries, in this thread only.
-            let tcp = TcpStream::connect(self.addr)?;
-            tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
-            tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
-            let conn = rustls::ClientConnection::new(self.tls.clone(), self.name.clone())
-                .map_err(std::io::Error::other)?;
-            Ok(rustls::StreamOwned::new(conn, tcp))
-        };
+    fn run(&self, log: &crate::audit::ship::SharedLog) {
+        let connect = || self.connect();
         let mut last = String::new();
         let report = |e: &crate::audit::ship::ShipError| {
             // Once per change, not once per retry.
@@ -323,24 +356,37 @@ impl ShipTarget {
 ///
 /// # Errors
 /// Startup, sandbox or channel failures.
-pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
+pub fn run_keeper(o: &ServeOpts) -> Res {
+    let dev = o.dev;
     harden("keeper", dev)?;
     let attest = sandbox::take_fd(3).map_err(|e| format!("keeper: attest channel: {e}"))?;
     let policy = sandbox::take_fd(4).map_err(|e| format!("keeper: policy channel: {e}"))?;
-    let logger = sandbox::take_fd(5).map_err(|e| format!("keeper: logger channel: {e}"))?;
+    let logger =
+        UnixStream::from(sandbox::take_fd(5).map_err(|e| format!("keeper: logger channel: {e}"))?);
+    // Rollback witnesses (M6 piece 2): the collector, asked through a
+    // second handle on the logger channel (one thread uses both in turn).
+    let mut witnesses: Vec<Box<dyn crate::witness::Witness>> = Vec::new();
+    if o.collector.is_some() {
+        let dup = logger
+            .try_clone()
+            .map_err(|e| format!("keeper: logger channel: {e}"))?;
+        witnesses.push(Box::new(crate::witness::Collector::new(
+            crate::audit::chan::LoggerClient::new(dup),
+        )));
+    }
     restrict("keeper", dev, confine("keeper", ""))?;
     die_with_parent("keeper")?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
     let sealed = SealedVault::with_storage(store)
         .map_err(|e| format!("keeper: {e}"))?
-        .allow_admin_get(admin_get);
+        .allow_admin_get(o.admin_get)
+        .with_witnesses(crate::witness::Witnesses::new(witnesses, o.no_witness));
     let checker = crate::tpm_attest::AttestClient::new(UnixStream::from(attest));
     let authz = crate::authz::AuthzClient::new(UnixStream::from(policy));
     let mut state = State::Sealed(sealed, Agents::with(Box::new(checker), Box::new(authz)));
-    let mut audit = crate::audit::recorder::Recorder::open(crate::audit::chan::LoggerClient::new(
-        UnixStream::from(logger),
-    ))
-    .map_err(|e| format!("keeper: {e}"))?;
+    let mut audit =
+        crate::audit::recorder::Recorder::open(crate::audit::chan::LoggerClient::new(logger))
+            .map_err(|e| format!("keeper: {e}"))?;
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     serve_keeper(&mut chan, &mut state, &mut audit, now)
         .map_err(|e| format!("keeper channel: {e}"))?;
@@ -447,15 +493,27 @@ fn spawn(
     cmd.spawn().map_err(|e| format!("spawn {args:?}: {e}"))
 }
 
+/// How `vaultd serve` runs, passed on to the children that need it.
+#[derive(Debug, Clone, Default)]
+pub struct ServeOpts {
+    /// `-D`: development, no sandbox or memory lock where unavailable.
+    pub dev: bool,
+    /// `-g`: admins may read secret values.
+    pub admin_get: bool,
+    /// `-L HOST:PORT`: the audit collector, also a rollback witness.
+    pub collector: Option<String>,
+    /// `-N`: serve with no rollback witness configured (N49).
+    pub no_witness: bool,
+}
+
 fn start_set(
     exe: &Path,
     dir: &str,
     listener: &TcpListener,
     devnull: &std::fs::File,
-    dev: bool,
-    admin_get: bool,
-    collector: Option<&str>,
+    o: &ServeOpts,
 ) -> Result<Vec<Child>, String> {
+    let dev = o.dev;
     let io = |e: std::io::Error| e.to_string();
     let (front_k, keeper_f) = UnixStream::pair().map_err(io)?;
     let (keeper_s, store_k) = UnixStream::pair().map_err(io)?;
@@ -471,15 +529,21 @@ fn start_set(
     };
     let store_args = with(&["role", "store", "-d", dir]);
     let mut keeper_args = with(&["role", "keeper"]);
-    if admin_get {
+    if o.admin_get {
         keeper_args.push("-g".to_owned());
+    }
+    if o.no_witness {
+        keeper_args.push("-N".to_owned());
+    }
+    if let Some(c) = &o.collector {
+        keeper_args.extend(["-L".to_owned(), c.clone()]);
     }
     let front_args = with(&["role", "frontend", "-d", dir]);
     let attest_args = with(&["role", "attest"]);
     let policy_args = with(&["role", "policy"]);
     let mut logger_args = with(&["role", "logger", "-d", dir]);
-    if let Some(c) = collector {
-        logger_args.extend(["-L".to_owned(), c.to_owned()]);
+    if let Some(c) = &o.collector {
+        logger_args.extend(["-L".to_owned(), c.clone()]);
     }
     let mut kids = Vec::new();
     let null = Stdio::from(devnull.try_clone().map_err(io)?);
@@ -550,13 +614,8 @@ fn stop_set(kids: &mut [Child]) {
 ///
 /// # Errors
 /// Startup failures (bind, spawn).
-pub fn run_parent(
-    dir: &Path,
-    listen: &str,
-    dev: bool,
-    admin_get: bool,
-    collector: Option<&str>,
-) -> Res {
+pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
+    let dev = o.dev;
     harden("parent", dev)?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     let dir_s = dir.to_str().ok_or("data directory path is not UTF-8")?;
@@ -576,7 +635,7 @@ pub fn run_parent(
         ROLES.join(", ")
     );
     loop {
-        let mut kids = start_set(&exe, dir_s, &listener, &devnull, dev, admin_get, collector)?;
+        let mut kids = start_set(&exe, dir_s, &listener, &devnull, o)?;
         loop {
             if kids
                 .iter_mut()

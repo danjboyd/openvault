@@ -29,6 +29,7 @@ pub mod storage;
 pub mod store;
 pub mod tls;
 pub mod tpm_attest;
+pub mod witness;
 
 /// Entry points for the fuzz targets (`fuzz/`): decoders and IPC handlers
 /// that are otherwise private. Not an API.

@@ -38,6 +38,11 @@ impl ErrorCode {
     pub const NEEDS_APPROVAL: Self = Self(8);
     /// The caller's clock skew or attestation evidence is unacceptable.
     pub const ATTESTATION_FAILED: Self = Self(9);
+    /// Unseal refused: a rollback witness has seen a newer database root
+    /// than this vault holds (spec § Integrity, "Rollback").
+    pub const ROLLED_BACK: Self = Self(10);
+    /// Unseal refused: no rollback witness could be reached (DECISIONS N40).
+    pub const NO_WITNESS: Self = Self(11);
 }
 
 /// Trust tiers (spec § Trust tiers).

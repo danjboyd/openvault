@@ -740,7 +740,8 @@ mod tests {
                 let log = crate::audit::ship::SharedLog::new(
                     crate::audit::file::AuditFile::open(&d).unwrap(),
                 );
-                crate::audit::chan::serve_logger(&mut Channel::new(io), &log).unwrap();
+                crate::audit::chan::serve_logger(&mut Channel::new(io), &log, &|| Ok(None))
+                    .unwrap();
             });
             assert!(got.is_ok(), "{crash:?}: {got:?}");
             assert_eq!(kept, Ok(()));

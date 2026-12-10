@@ -18,7 +18,7 @@
 .Cm serve
 .Fl d Ar dir
 .Fl l Ar address : Ns Ar port
-.Op Fl L Ar host : Ns Ar port
+.Op Fl L Ar host : Ns Ar port | Fl N
 .Op Fl Dg
 .Sh DESCRIPTION
 .Nm
@@ -108,6 +108,20 @@ once, at start.
 It resumes where the collector's copy ends, so an outage loses nothing;
 if the collector holds entries this log does not, the logger stops
 shipping and says so: this log was rolled back or replaced.
+The collector is also a rollback witness: before unsealing, the keeper
+asks it for the newest database root it has seen, checks that root's
+signature, and refuses to unseal if it is newer than the local database
+.Pq Dq rolled back ,
+if it differs at the same counter, or if no witness answers.
+.It Fl N
+Serve with no rollback witness.
+Without
+.Fl L
+or
+.Fl N ,
+the vault refuses to unseal, so a production vault can't lose its
+rollback protection by a forgotten flag.
+For a single test node.
 .El
 .Pp
 Hosts enroll and fetch secrets through

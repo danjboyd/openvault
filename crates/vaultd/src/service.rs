@@ -69,6 +69,10 @@ pub enum ServiceError {
     Policy,
     /// An admin signature the keeper requires was missing or invalid.
     AdminAuth,
+    /// Unseal refused: a witness has seen a newer root (see `witness`).
+    RolledBack,
+    /// Unseal refused: no rollback witness reachable or configured.
+    NoWitness,
 }
 
 impl fmt::Display for ServiceError {
@@ -83,6 +87,8 @@ impl fmt::Display for ServiceError {
             Self::Halted => f.write_str("vault halted after a failed write; restart it"),
             Self::Policy => f.write_str("policy rejected"),
             Self::AdminAuth => f.write_str("admin signature rejected"),
+            Self::RolledBack => f.write_str("a rollback witness has seen a newer root"),
+            Self::NoWitness => f.write_str("no rollback witness reachable"),
         }
     }
 }
@@ -204,6 +210,8 @@ pub struct SealedVault<S: Storage = Store> {
     /// Request IDs of shares already opened this start: a share is used
     /// once, so a frontend can't record shares and replay them later.
     used_rids: Vec<[u8; 16]>,
+    /// Asked before unseal (piece 2 of M6).
+    witnesses: crate::witness::Witnesses,
 }
 
 /// Shares accepted per keeper start before it refuses more (a restart
@@ -251,7 +259,36 @@ impl<S: Storage> SealedVault<S> {
             unseal_key,
             unseal_nonce: crypto::rng::array(),
             used_rids: Vec::new(),
+            witnesses: crate::witness::Witnesses::none_needed(),
         })
+    }
+
+    /// Consult these rollback witnesses before unsealing (default: none,
+    /// and none needed: tests).
+    #[must_use]
+    pub fn with_witnesses(mut self, w: crate::witness::Witnesses) -> Self {
+        self.witnesses = w;
+        self
+    }
+
+    /// The witnesses, to allow one unseal without them (N40).
+    pub fn witnesses_mut(&mut self) -> &mut crate::witness::Witnesses {
+        &mut self.witnesses
+    }
+
+    fn check_witnesses(&mut self) -> Result<()> {
+        let local = self.storage.root()?.ok_or(ServiceError::NotInitialised)?;
+        self.witnesses
+            .check(&local, &self.root_pk, |line| {
+                eprintln!("vaultd[keeper]: {line}");
+            })
+            .map_err(|r| {
+                eprintln!("vaultd[keeper]: unseal refused: {r}");
+                match r {
+                    crate::witness::Refusal::RolledBack(_) => ServiceError::RolledBack,
+                    crate::witness::Refusal::NoWitness(_) => ServiceError::NoWitness,
+                }
+            })
     }
 
     /// After a bad share or a failed unseal: a new nonce, so shares sealed
@@ -323,6 +360,11 @@ impl<S: Storage> SealedVault<S> {
     /// Keeper errors; [`KeeperError::WrongKey`] also if the blobs' signing key
     /// does not match the store's root key.
     pub fn unseal(mut self) -> core::result::Result<Vault<S>, Box<(Self, ServiceError)>> {
+        // Rollback witnesses first: a rolled-back database never unseals.
+        if let Err(e) = self.check_witnesses() {
+            self.shares.reset();
+            return Err(Box::new((self, e)));
+        }
         let (mk, keys) = match self.blobs() {
             Ok(b) => b,
             Err(e) => {

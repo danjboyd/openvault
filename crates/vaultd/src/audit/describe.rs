@@ -113,6 +113,8 @@ pub fn decision(reply: &VaultMsg) -> Decision {
             | ErrorCode::SEALED
             | ErrorCode::REVOKED
             | ErrorCode::ATTESTATION_FAILED
+            | ErrorCode::ROLLED_BACK
+            | ErrorCode::NO_WITNESS
             | ErrorCode::NEEDS_APPROVAL => Decision::Deny,
             _ => Decision::Error,
         },

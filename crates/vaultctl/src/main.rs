@@ -226,6 +226,31 @@ fn connect(c: &Conn) -> Result<Client, String> {
     signer.connect(&ca, tcp, &c.name)
 }
 
+/// What a vault error code means, for people.
+fn error_text(code: proto::vault::ErrorCode) -> String {
+    use proto::vault::ErrorCode as C;
+    let what = match code {
+        C::BAD_REQUEST => "bad request",
+        C::DENIED => "denied",
+        C::NOT_FOUND => "not found",
+        C::SEALED => "the vault is sealed",
+        C::REVOKED => "revoked",
+        C::UNAVAILABLE => "not available",
+        C::INTERNAL => "internal error (see the vault's log)",
+        C::NEEDS_APPROVAL => "needs a second admin's approval",
+        C::ATTESTATION_FAILED => "attestation failed",
+        C::ROLLED_BACK => {
+            "unseal refused: a rollback witness has seen a newer database than this \
+             vault holds (it was rolled back or replaced; see the vault's log)"
+        }
+        C::NO_WITNESS => {
+            "unseal refused: no rollback witness could be reached (see the vault's log)"
+        }
+        _ => return format!("vault error {}", code.0),
+    };
+    format!("vault error {}: {what}", code.0)
+}
+
 fn show(reply: VaultMsg) -> Result<(), String> {
     match reply {
         VaultMsg::AdminOk(_) => println!("ok"),
@@ -281,7 +306,7 @@ fn show(reply: VaultMsg) -> Result<(), String> {
                 show_audit(e)?;
             }
         }
-        VaultMsg::Error(e) => return Err(format!("vault error {}", e.code.0)),
+        VaultMsg::Error(e) => return Err(error_text(e.code)),
         other => return Err(format!("unexpected reply {:?}", other.msg_type())),
     }
     Ok(())

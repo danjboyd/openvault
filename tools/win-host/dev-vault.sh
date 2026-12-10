@@ -11,7 +11,7 @@ W=${DEV_VAULT_DIR:-$HOME/.cache/openvault-build/dev-vault}
 PORT=${DEV_VAULT_PORT:-7443}
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 serve() { # BIN; in $W with the env sourced
-    $SUDO sh -c "echo \$\$ > $W/serve.pid; exec $1/vaultd serve -d $W/data -l 127.0.0.1:$PORT -g" \
+    $SUDO sh -c "echo \$\$ > $W/serve.pid; exec $1/vaultd serve -d $W/data -l 127.0.0.1:$PORT -g -N" \
         >> "$W/serve.log" 2>&1 < /dev/null &
     sleep 2
     for i in 1 2; do

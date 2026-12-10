@@ -66,6 +66,8 @@ fn code_for(e: ServiceError) -> ErrorCode {
             ErrorCode::BAD_REQUEST
         }
         ServiceError::NotInitialised => ErrorCode::SEALED,
+        ServiceError::RolledBack => ErrorCode::ROLLED_BACK,
+        ServiceError::NoWitness => ErrorCode::NO_WITNESS,
         _ => ErrorCode::INTERNAL,
     }
 }

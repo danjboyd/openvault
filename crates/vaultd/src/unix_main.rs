@@ -24,7 +24,7 @@ use vaultd::service::{self, CA_CERT};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT] [-g] [-D]"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-g] [-D]"
     );
     ExitCode::from(2)
 }
@@ -53,6 +53,18 @@ struct Opts {
     collector_names: Vec<String>,
     dev: bool,
     admin_get: bool,
+    no_witness: bool,
+}
+
+impl Opts {
+    fn serve(&self) -> privsep::ServeOpts {
+        privsep::ServeOpts {
+            dev: self.dev,
+            admin_get: self.admin_get,
+            collector: self.collector.clone(),
+            no_witness: self.no_witness,
+        }
+    }
 }
 
 fn parse(args: &[String]) -> Option<Opts> {
@@ -65,6 +77,10 @@ fn parse(args: &[String]) -> Option<Opts> {
         }
         if flag == "-g" {
             o.admin_get = true;
+            continue;
+        }
+        if flag == "-N" {
+            o.no_witness = true;
             continue;
         }
         let val = it.next()?;
@@ -196,14 +212,14 @@ fn serve(o: &Opts) -> Result<(), String> {
     let (Some(dir), Some(listen)) = (&o.dir, &o.listen) else {
         return Err("serve needs -d and -l".into());
     };
-    privsep::run_parent(dir, listen, o.dev, o.admin_get, o.collector.as_deref())
+    privsep::run_parent(dir, listen, &o.serve())
 }
 
 /// Internal: run one child role (started by the parent, not by operators).
 fn role(name: &str, o: &Opts) -> Result<(), String> {
     match (name, &o.dir) {
         ("store", Some(dir)) => privsep::run_store(dir, o.dev),
-        ("keeper", _) => privsep::run_keeper(o.dev, o.admin_get),
+        ("keeper", _) => privsep::run_keeper(&o.serve()),
         ("attest", _) => privsep::run_attest(o.dev),
         ("policy", _) => privsep::run_policy(o.dev),
         ("logger", Some(dir)) => privsep::run_logger(dir, o.dev, o.collector.as_deref()),

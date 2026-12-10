@@ -18,12 +18,14 @@ use super::{Head, MAX_ENTRY, Stored};
 use crate::ipc::{Channel, IpcError, MAX_FRAME};
 use crypto::hash::HASH_LEN;
 use proto::Reader;
-use proto::codec::{put_u32, put_u64};
+use proto::codec::{put_string, put_u32, put_u64};
 use std::io::{Read, Write};
 
 pub(crate) const L_APPEND: u8 = 1;
 pub(crate) const L_HEAD: u8 = 2;
 const L_READ: u8 = 3;
+/// Ask the collector, through the logger, for its newest root (M6 piece 2).
+const L_WITNESS: u8 = 4;
 pub(crate) const R_OK: u8 = 0x80;
 pub(crate) const R_ERR: u8 = 0x81;
 
@@ -79,7 +81,15 @@ pub(crate) fn decode_stored_all(b: &[u8], count: usize) -> Result<Vec<Stored>, I
     Ok(out)
 }
 
+/// What the logger reports when asked for the collector's newest root:
+/// the root entry, none yet, or why it couldn't ask.
+pub type WitnessAnswer = Result<Option<Stored>, String>;
+
+/// Longest reason in a [`WitnessAnswer`] on the channel.
+const MAX_REASON: usize = 512;
+
 /// The logger's side: serve the keeper until the channel closes.
+/// `witness` asks the collector for its newest root.
 ///
 /// # Errors
 /// [`IpcError`] on a broken or malformed channel. A failed write is
@@ -87,9 +97,29 @@ pub(crate) fn decode_stored_all(b: &[u8], count: usize) -> Result<Vec<Stored>, I
 pub fn serve_logger<T: Read + Write>(
     chan: &mut Channel<T>,
     log: &super::ship::SharedLog,
+    witness: &dyn Fn() -> WitnessAnswer,
 ) -> Result<(), IpcError> {
     while let Some((op, body)) = chan.recv()? {
         match op {
+            L_WITNESS => {
+                if !body.is_empty() {
+                    return Err(IpcError::Protocol);
+                }
+                let mut out = Vec::new();
+                match witness() {
+                    Err(why) => {
+                        out.push(0);
+                        let cut: String = why.chars().take(MAX_REASON / 4).collect();
+                        put_string(&mut out, &cut)?;
+                    }
+                    Ok(None) => out.push(1),
+                    Ok(Some(s)) => {
+                        out.push(2);
+                        out.extend(s.encode().map_err(|_| IpcError::Protocol)?);
+                    }
+                }
+                chan.send(R_OK, &out)?;
+            }
             L_APPEND => {
                 let (s, used) = Stored::decode_prefix(&body)
                     .map_err(|_| IpcError::Protocol)?
@@ -198,6 +228,33 @@ impl<T: Read + Write> LoggerClient<T> {
         Ok(Head { next_seq, prev })
     }
 
+    /// Ask the collector, through the logger, for its newest root.
+    ///
+    /// # Errors
+    /// [`LogError`] if the logger can't be asked; the collector being
+    /// unreachable is an `Ok(Err(reason))`.
+    pub fn witness(&mut self) -> Result<WitnessAnswer, LogError> {
+        let reply = self.call(L_WITNESS, &[])?;
+        let mut r = Reader::new(&reply);
+        let answer = match r.u8().map_err(IpcError::from)? {
+            0 => Err(r.string().map_err(IpcError::from)?),
+            1 => Ok(None),
+            2 => {
+                let rest = reply.get(1..).ok_or(IpcError::Protocol)?;
+                let (s, used) = Stored::decode_prefix(rest)
+                    .map_err(|_| IpcError::Protocol)?
+                    .ok_or(IpcError::Protocol)?;
+                if used != rest.len() {
+                    return Err(IpcError::Protocol.into());
+                }
+                return Ok(Ok(Some(s)));
+            }
+            _ => return Err(IpcError::Protocol.into()),
+        };
+        r.finish().map_err(IpcError::from)?;
+        Ok(answer)
+    }
+
     /// Up to `max` entries from `from`.
     ///
     /// # Errors
@@ -259,7 +316,7 @@ mod tests {
             let log = super::super::ship::SharedLog::new(
                 super::super::file::AuditFile::open(&dir).unwrap(),
             );
-            serve_logger(&mut Channel::new(logger_end), &log)
+            serve_logger(&mut Channel::new(logger_end), &log, &|| Ok(None))
         });
         let mut client = LoggerClient::new(keeper_end);
         assert_eq!(client.head().unwrap(), Head::EMPTY);

@@ -54,8 +54,14 @@ or point `OPENVAULT_KEEPER` at it.
 ## 3. Run the vault
 
 ```sh
-vaultd serve -d /var/vaultd -l 0.0.0.0:8443
+vaultd serve -d /var/vaultd -l 0.0.0.0:8443 -L loghost.example:7444
 ```
+
+`-L` ships the audit log to `vault-collect` on a log host
+(vault-collect(8)), which is also a rollback witness: at unseal the vault
+refuses if the collector has seen a newer database than it holds, or if
+no witness can be reached. A single test node with no collector runs
+with `-N` instead.
 
 `serve` starts a parent and three children: store, keeper and frontend.
 Every process disables core dumps and locks its memory, and refuses to run
