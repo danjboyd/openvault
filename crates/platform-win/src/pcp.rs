@@ -540,6 +540,16 @@ impl Pcp {
         get_property(ak, NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY).map(Zeroizing::new)
     }
 
+    /// Delete the loaded keys from the PCP's store (re-enrollment, tests).
+    /// Without loaded keys, nothing happens.
+    pub fn delete_keys(&mut self) {
+        if let Some(k) = self.keys.take() {
+            k.ident.delete();
+            k.ak.delete();
+            k.seed.delete();
+        }
+    }
+
     /// The current boot's TCG event log (`Tbsi_Get_TCG_Log_Ex`).
     ///
     /// # Errors
