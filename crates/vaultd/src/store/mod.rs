@@ -49,6 +49,10 @@ use std::path::{Path, PathBuf};
 
 /// Root file name in the data directory.
 pub const ROOT_FILE: &str = "root";
+/// Present while a standby's catch-up batch is being written (M6 piece
+/// 3): holds the batch's signed root, and lets `open` discard more than
+/// one uncommitted record if the batch was cut short.
+pub const CATCHUP_FILE: &str = "catchup";
 
 /// Store failures. Messages carry no data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +151,32 @@ impl Store {
         };
         let scan = log::scan(&log_bytes)?;
         let (snap_records, snap_frontier) = snap.unwrap_or_default();
-        Self::assemble(dir, root_pk, root, snap_records, &snap_frontier, scan)
+        // A catch-up cut short: its marker must hold a root signed by our
+        // key, or the store refuses as before.
+        let catchup = match fsutil::read_opt(&dir.join(CATCHUP_FILE))? {
+            Some(b) => {
+                SignedRoot::decode(&b)
+                    .map_err(|_| StoreError::Corrupt)?
+                    .verify(root_pk)
+                    .map_err(|_| StoreError::Corrupt)?;
+                true
+            }
+            None => false,
+        };
+        let store = Self::assemble(
+            dir,
+            root_pk,
+            root,
+            snap_records,
+            &snap_frontier,
+            scan,
+            catchup,
+        )?;
+        if catchup {
+            std::fs::remove_file(dir.join(CATCHUP_FILE))?;
+            fsutil::sync_dir(dir)?;
+        }
+        Ok(store)
     }
 
     fn empty(dir: &Path, root_pk: &DualPublicKey) -> Self {
@@ -172,6 +201,7 @@ impl Store {
         mut records: Vec<Record>,
         snap_frontier: &Frontier,
         scan: log::Scan,
+        catchup: bool,
     ) -> Result<Self, StoreError> {
         let snap_len = records.len();
         let snap_len64 = to_u64(snap_len)?;
@@ -203,8 +233,9 @@ impl Store {
         }
         let keep = tree_size.saturating_sub(snap_len);
         // At most one write is ever pending, so at most one valid entry may
-        // follow the signed root. More means tampering or a bug: refuse.
-        if tail.len() > keep.saturating_add(1) {
+        // follow the signed root. More means tampering or a bug: refuse;
+        // unless a standby's catch-up batch was cut short (all discarded).
+        if !catchup && tail.len() > keep.saturating_add(1) {
             return Err(StoreError::Corrupt);
         }
         let cut_at = tail.get(keep).map_or(scan.valid_end, |e| e.offset);
@@ -312,6 +343,77 @@ impl Store {
         self.records.push(rec.clone());
         self.log_offsets.push(offset);
         self.tree_size().checked_sub(1).ok_or(StoreError::Corrupt)
+    }
+
+    /// A standby's catch-up (M6 piece 3): append `recs` and commit `root`,
+    /// which must cover exactly them on top of what is committed, with a
+    /// counter at least the next one (it may jump: the primary keeps no
+    /// roots between). All of it is checked before anything is written; a
+    /// crash part way leaves the old root, and the records are discarded
+    /// at the next open.
+    ///
+    /// # Errors
+    /// [`StoreError::Conflict`] if a write is pending or the batch doesn't
+    /// match the root; [`StoreError::Corrupt`] for a bad signature;
+    /// version errors as [`Store::append`]; [`StoreError::Io`].
+    pub fn catch_up(&mut self, recs: &[Record], root: &SignedRoot) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(StoreError::Io);
+        }
+        if self.has_pending() {
+            return Err(StoreError::Conflict);
+        }
+        // Versions, in order, against the committed index and the batch.
+        let mut latest: BTreeMap<&SecretName, (u64, bool)> = BTreeMap::new();
+        for rec in recs {
+            let (v, deleted) = latest.get(rec.name()).copied().unwrap_or_else(|| {
+                self.index
+                    .get(rec.name())
+                    .map_or((0, true), |s| (s.latest, s.deleted))
+            });
+            if rec.version() != v.checked_add(1).ok_or(StoreError::Invalid)? {
+                return Err(StoreError::Conflict);
+            }
+            let tomb = rec.kind() == Kind::Tombstone;
+            if tomb && deleted {
+                return Err(StoreError::NotFound);
+            }
+            latest.insert(rec.name(), (rec.version(), tomb));
+        }
+        let mut frontier = self.frontier.clone();
+        for rec in recs {
+            frontier.push_record(&rec.encode())?;
+        }
+        let b = &root.body;
+        let size = self
+            .tree_size()
+            .checked_add(to_u64(recs.len())?)
+            .ok_or(StoreError::Invalid)?;
+        if b.tree_size != size
+            || !crypto::ct_eq(&b.merkle_root, &frontier.root())
+            || b.counter < self.next_counter()
+        {
+            return Err(StoreError::Conflict);
+        }
+        root.verify(&self.root_pk)
+            .map_err(|_| StoreError::Corrupt)?;
+
+        fsutil::replace(&self.dir, CATCHUP_FILE, &root.encode())?;
+        for rec in recs {
+            let offset = log::append(&self.dir.join(log::LOG_FILE), rec).inspect_err(|_| {
+                self.failed = true;
+            })?;
+            self.records.push(rec.clone());
+            self.log_offsets.push(offset);
+        }
+        self.frontier = frontier;
+        fsutil::replace(&self.dir, ROOT_FILE, &root.encode()).inspect_err(|_| {
+            self.failed = true;
+        })?;
+        self.root = Some(root.clone());
+        self.index_through(self.records.len())?;
+        std::fs::remove_file(self.dir.join(CATCHUP_FILE))?;
+        fsutil::sync_dir(&self.dir)
     }
 
     fn check_version(&self, rec: &Record) -> Result<(), StoreError> {

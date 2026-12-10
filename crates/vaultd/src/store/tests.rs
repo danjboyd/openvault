@@ -438,3 +438,112 @@ fn failed_append_refuses_further_appends() {
     let mut s = Store::open(&d.0, k.public()).unwrap();
     put(&mut s, &k, &value("c", 1, b"x"));
 }
+
+// ---- standby catch-up (M6 piece 3) ----
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        fs::copy(e.path(), to.join(e.file_name())).unwrap();
+    }
+}
+
+/// A primary three records ahead of a standby copied from it: (primary,
+/// standby dir, the three records).
+fn ahead(p: &Path, sb: &Path, k: &DualSigningKey) -> (Store, Vec<Record>) {
+    let mut pri = populated(p, k);
+    copy_dir(p, sb);
+    let recs = vec![
+        value("c", 1, b"sea"),
+        value("a", 3, b"three"),
+        Record::tombstone(&name("b"), 2, [1u8; 32], 1_800_000_000),
+    ];
+    for r in &recs {
+        put(&mut pri, k, r);
+    }
+    (pri, recs)
+}
+
+#[test]
+fn standby_catches_up_to_the_primary() {
+    let (p, sb) = (TempDir::new(), TempDir::new());
+    let k = DualSigningKey::generate().unwrap();
+    let (pri, recs) = ahead(&p.0, &sb.0, &k);
+    let root = pri.root().unwrap().clone();
+    let mut s = Store::open(&sb.0, k.public()).unwrap();
+    assert_committed_state(&s);
+    s.catch_up(&recs, &root).unwrap();
+    assert_eq!(s.root(), pri.root());
+    assert_eq!(s.list(""), pri.list(""));
+    assert!(s.latest(&name("b")).is_none());
+    assert!(!sb.0.join(CATCHUP_FILE).exists());
+    drop(s);
+    // Durable: reopened, the same.
+    let s = Store::open(&sb.0, k.public()).unwrap();
+    assert_eq!(s.root(), pri.root());
+    assert_eq!(s.list(""), pri.list(""));
+}
+
+#[test]
+fn bad_catch_up_batches_are_refused_and_write_nothing() {
+    let (p, sb) = (TempDir::new(), TempDir::new());
+    let k = DualSigningKey::generate().unwrap();
+    let other = DualSigningKey::generate().unwrap();
+    let (pri, recs) = ahead(&p.0, &sb.0, &k);
+    let root = pri.root().unwrap().clone();
+    let mut s = Store::open(&sb.0, k.public()).unwrap();
+    let log_before = fs::read(sb.0.join(log::LOG_FILE)).unwrap();
+    // A record short, out of order, or a root that doesn't cover them.
+    assert_eq!(s.catch_up(&recs[..2], &root), Err(StoreError::Conflict));
+    let swapped = [recs[1].clone(), recs[0].clone(), recs[2].clone()];
+    assert_eq!(s.catch_up(&swapped, &root), Err(StoreError::Conflict));
+    // The right records under a root signed by another key.
+    let forged = RootBody { ..root.body }.sign(&other).unwrap();
+    assert_eq!(s.catch_up(&recs, &forged), Err(StoreError::Corrupt));
+    // A counter going back.
+    let back = RootBody {
+        counter: 2,
+        ..root.body
+    }
+    .sign(&k)
+    .unwrap();
+    assert_eq!(s.catch_up(&recs, &back), Err(StoreError::Conflict));
+    assert_eq!(fs::read(sb.0.join(log::LOG_FILE)).unwrap(), log_before);
+    assert_committed_state(&s);
+    // Not while a write is pending.
+    s.append(&recs[0]).unwrap();
+    assert_eq!(s.catch_up(&recs, &root), Err(StoreError::Conflict));
+}
+
+#[test]
+fn a_catch_up_cut_short_is_discarded_only_with_its_marker() {
+    let (p, sb) = (TempDir::new(), TempDir::new());
+    let k = DualSigningKey::generate().unwrap();
+    let (pri, recs) = ahead(&p.0, &sb.0, &k);
+    let root = pri.root().unwrap().clone();
+    // Crash after two of three records: marker written, no root.
+    let log_path = sb.0.join(log::LOG_FILE);
+    fs::write(sb.0.join(CATCHUP_FILE), root.encode()).unwrap();
+    log::append(&log_path, &recs[0]).unwrap();
+    log::append(&log_path, &recs[1]).unwrap();
+    let crashed = fs::read(&log_path).unwrap();
+    let s = Store::open(&sb.0, k.public()).unwrap();
+    assert_committed_state(&s);
+    assert!(!sb.0.join(CATCHUP_FILE).exists());
+    drop(s);
+    // The same log without the marker: refused, as before.
+    fs::write(&log_path, &crashed).unwrap();
+    assert_eq!(
+        Store::open(&sb.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+    // A marker whose root isn't ours: refused.
+    let other = DualSigningKey::generate().unwrap();
+    let forged = RootBody { ..root.body }.sign(&other).unwrap();
+    fs::write(sb.0.join(CATCHUP_FILE), forged.encode()).unwrap();
+    assert_eq!(
+        Store::open(&sb.0, k.public()).unwrap_err(),
+        StoreError::Corrupt
+    );
+}
