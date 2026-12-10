@@ -286,3 +286,171 @@ fn verify_file_checks_a_copied_log_offline() {
     bad[sig_at] ^= 1;
     assert!(verify_file(&bad, apk, rpk).is_err());
 }
+
+// ---- collector and shipper (piece 1) ----
+
+fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let r: [u8; 8] = crypto::rng::array();
+    let d = std::env::temp_dir().join(format!("ov-{tag}-{}", u64::from_be_bytes(r)));
+    std::fs::create_dir(&d).unwrap();
+    d
+}
+
+#[cfg(unix)]
+#[test]
+fn collector_chains_and_witnesses_the_latest_root() {
+    use collect::{CollectClient, CollectError, Collector};
+    use std::os::unix::net::UnixStream;
+    let k = keys();
+    let log = sample(&k);
+    let dir = tmpdir("collect");
+    let mut c = Collector::open(&dir).unwrap();
+    assert!(c.latest_root().is_none());
+    c.append(log[..3].to_vec()).unwrap();
+    assert_eq!(c.latest_root(), Some(&log[1]));
+    c.append(log[3..].to_vec()).unwrap();
+    assert_eq!(c.latest_root(), Some(&log[3]));
+    drop(c);
+
+    // Reopened: the same head and root, found by reading the file.
+    let c = Collector::open(&dir).unwrap();
+    assert_eq!(c.head().next_seq, 5);
+    assert_eq!(c.latest_root(), Some(&log[3]));
+
+    // Over a channel: head, latest root, and an entry out of chain refused
+    // (nothing written).
+    let (near, far) = UnixStream::pair().unwrap();
+    let server = std::thread::spawn(move || {
+        let m = std::sync::Mutex::new(c);
+        collect::serve(&m, &mut crate::ipc::Channel::new(far)).unwrap();
+        m.into_inner().unwrap()
+    });
+    let mut cl = CollectClient::new(near);
+    assert_eq!(cl.head().unwrap().next_seq, 5);
+    assert_eq!(cl.latest_root().unwrap(), Some(log[3].clone()));
+    assert_eq!(cl.append(&log[..1]), Err(CollectError::Refused));
+    drop(cl);
+    let c = server.join().unwrap();
+    assert_eq!(c.head().next_seq, 5);
+    let (rep, torn) = verify_file(
+        &std::fs::read(dir.join("audit").join("log")).unwrap(),
+        k.audit.public(),
+        k.root.public(),
+    )
+    .unwrap();
+    assert!(!torn);
+    assert_eq!((rep.entries, rep.roots), (5, 2));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
+    use collect::Collector;
+    use ship::{SharedLog, ShipError};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let k = keys();
+    let entries = sample(&k);
+    let (vdir, cdir) = (tmpdir("ship-v"), tmpdir("ship-c"));
+    let vault = Arc::new(SharedLog::new(file::AuditFile::open(&vdir).unwrap()));
+    let coll = Arc::new(Mutex::new(Collector::open(&cdir).unwrap()));
+
+    // One shipper run against the shared collector until `until` holds
+    // (given the collector's entry count and the number of reports);
+    // returns what it reported.
+    let ship_until = |log: Arc<SharedLog>, until: &dyn Fn(u64, usize) -> bool| -> Vec<String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let (c2, s2, r2) = (coll.clone(), stop.clone(), reports.clone());
+        let t = std::thread::spawn(move || {
+            let connect = || {
+                let (a, b) = UnixStream::pair()?;
+                let c3 = c2.clone();
+                std::thread::spawn(move || {
+                    let _ = collect::serve(&c3, &mut crate::ipc::Channel::new(b));
+                });
+                Ok(a)
+            };
+            let report = |e: &ShipError| r2.lock().unwrap().push(e.to_string());
+            ship::run(&log, connect, report, Duration::from_millis(50), &s2);
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !until(
+            coll.lock().unwrap().head().next_seq,
+            reports.lock().unwrap().len(),
+        ) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        reports.lock().unwrap().clone()
+    };
+
+    // Catch up with what was written before the collector was reachable,
+    // then follow new entries as they are written.
+    for s in &entries[..2] {
+        vault.append(s).unwrap();
+    }
+    let v2 = vault.clone();
+    let late = entries[2..4].to_vec();
+    let writer = std::thread::spawn(move || {
+        for s in &late {
+            std::thread::sleep(Duration::from_millis(30));
+            v2.append(s).unwrap();
+        }
+    });
+    let r = ship_until(vault.clone(), &|n, _| n == 4);
+    writer.join().unwrap();
+    assert!(r.is_empty(), "{r:?}");
+    assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
+
+    // Shipper down while an entry is written; restarted, it resumes from
+    // the collector's head: nothing resent, nothing missed.
+    vault.append(&entries[4]).unwrap();
+    let r = ship_until(vault.clone(), &|n, _| n == 5);
+    assert!(r.is_empty(), "{r:?}");
+    assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
+    assert_eq!(coll.lock().unwrap().latest_root(), Some(&entries[3]));
+
+    // A vault whose log is shorter (rolled back) or different: reported,
+    // and the collector is left as it was.
+    let short = Arc::new(SharedLog::new(
+        file::AuditFile::open(&tmpdir("ship-s")).unwrap(),
+    ));
+    for s in &entries[..3] {
+        short.append(s).unwrap();
+    }
+    let r = ship_until(short, &|_, r| r > 0);
+    assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
+    let other = Arc::new(SharedLog::new(
+        file::AuditFile::open(&tmpdir("ship-o")).unwrap(),
+    ));
+    for s in &sample(&keys()) {
+        other.append(s).unwrap();
+    }
+    other
+        .append(&{
+            let mut h = other.head().unwrap();
+            let mut l = Vec::new();
+            push(
+                &mut l,
+                &mut h,
+                &k,
+                &entry(&other.head().unwrap(), "get"),
+                false,
+            );
+            l.remove(0)
+        })
+        .unwrap();
+    let r = ship_until(other, &|_, r| r > 0);
+    assert!(r.iter().any(|m| m.contains("differs")), "{r:?}");
+    assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
+    std::fs::remove_dir_all(vdir).unwrap();
+    std::fs::remove_dir_all(cdir).unwrap();
+}

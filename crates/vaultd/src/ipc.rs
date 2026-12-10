@@ -737,8 +737,10 @@ mod tests {
             // Restart with a real logger: the chain carries on and verifies.
             let d = dir.clone();
             let (got, kept) = status_through(&dir, move |io| {
-                let mut log = crate::audit::file::AuditFile::open(&d).unwrap();
-                crate::audit::chan::serve_logger(&mut Channel::new(io), &mut log).unwrap();
+                let log = crate::audit::ship::SharedLog::new(
+                    crate::audit::file::AuditFile::open(&d).unwrap(),
+                );
+                crate::audit::chan::serve_logger(&mut Channel::new(io), &log).unwrap();
             });
             assert!(got.is_ok(), "{crash:?}: {got:?}");
             assert_eq!(kept, Ok(()));

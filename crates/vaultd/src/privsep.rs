@@ -226,10 +226,11 @@ pub fn run_logger(dir: &Path, dev: bool) -> Res {
     let path = adir.to_str().ok_or("audit directory path is not UTF-8")?;
     restrict("logger", dev, confine("logger", path))?;
     die_with_parent("logger")?;
-    let mut log = crate::audit::file::AuditFile::open(dir).map_err(|e| e.to_string())?;
+    let log = crate::audit::ship::SharedLog::new(
+        crate::audit::file::AuditFile::open(dir).map_err(|e| e.to_string())?,
+    );
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
-    crate::audit::chan::serve_logger(&mut chan, &mut log)
-        .map_err(|e| format!("logger channel: {e}"))
+    crate::audit::chan::serve_logger(&mut chan, &log).map_err(|e| format!("logger channel: {e}"))
 }
 
 /// The keeper child: no filesystem, no network, ever. Standard input is

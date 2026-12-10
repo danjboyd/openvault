@@ -21,9 +21,11 @@
 //! the entry only.
 
 pub mod chan;
+pub mod collect;
 pub mod describe;
 pub mod file;
 pub mod recorder;
+pub mod ship;
 
 use crate::root::{self, SignedRoot};
 use crypto::hash::{HASH_LEN, Hash, sha512_256};

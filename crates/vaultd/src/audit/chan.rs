@@ -13,7 +13,7 @@
 //!
 //! `R_ERR` carries one code byte. Anything malformed ends the channel.
 
-use super::file::{AuditFile, FileError};
+use super::file::FileError;
 use super::{Head, MAX_ENTRY, Stored};
 use crate::ipc::{Channel, IpcError, MAX_FRAME};
 use crypto::hash::HASH_LEN;
@@ -27,7 +27,7 @@ const L_READ: u8 = 3;
 pub(crate) const R_OK: u8 = 0x80;
 pub(crate) const R_ERR: u8 = 0x81;
 
-const E_REFUSED: u8 = 1;
+pub(crate) const E_REFUSED: u8 = 1;
 pub(crate) const E_IO: u8 = 2;
 
 /// Most entries one `READ` returns.
@@ -62,7 +62,7 @@ impl From<IpcError> for LogError {
     }
 }
 
-fn decode_stored_all(b: &[u8], count: usize) -> Result<Vec<Stored>, IpcError> {
+pub(crate) fn decode_stored_all(b: &[u8], count: usize) -> Result<Vec<Stored>, IpcError> {
     let mut out = Vec::with_capacity(count.min(MAX_READ as usize));
     let mut at = 0usize;
     for _ in 0..count {
@@ -86,7 +86,7 @@ fn decode_stored_all(b: &[u8], count: usize) -> Result<Vec<Stored>, IpcError> {
 /// answered, not returned: the keeper decides (it halts).
 pub fn serve_logger<T: Read + Write>(
     chan: &mut Channel<T>,
-    log: &mut AuditFile,
+    log: &super::ship::SharedLog,
 ) -> Result<(), IpcError> {
     while let Some((op, body)) = chan.recv()? {
         match op {
@@ -107,7 +107,10 @@ pub fn serve_logger<T: Read + Write>(
                 if !body.is_empty() {
                     return Err(IpcError::Protocol);
                 }
-                let h = log.head();
+                let Ok(h) = log.head() else {
+                    chan.send(R_ERR, &[E_IO])?;
+                    continue;
+                };
                 let mut out = Vec::with_capacity(8 + HASH_LEN);
                 put_u64(&mut out, h.next_seq);
                 out.extend_from_slice(&h.prev);
@@ -253,8 +256,10 @@ mod tests {
         let (keeper_end, logger_end) = UnixStream::pair().unwrap();
         let dir = d.clone();
         let server = std::thread::spawn(move || {
-            let mut log = AuditFile::open(&dir).unwrap();
-            serve_logger(&mut Channel::new(logger_end), &mut log)
+            let log = super::super::ship::SharedLog::new(
+                super::super::file::AuditFile::open(&dir).unwrap(),
+            );
+            serve_logger(&mut Channel::new(logger_end), &log)
         });
         let mut client = LoggerClient::new(keeper_end);
         assert_eq!(client.head().unwrap(), Head::EMPTY);
