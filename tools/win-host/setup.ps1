@@ -8,7 +8,9 @@
 # silently. Git's and CMake's hashes match what those projects publish;
 # Python, Strawberry Perl and NASM publish no SHA-256, so theirs were taken
 # from an HTTPS download (2026-12-10) and the signature check carries the
-# rest. rustup-init and the VS Build Tools bootstrapper change with every
+# rest. Strawberry Perl's MSI and NASM's installer are not code-signed: for them the pinned
+# hash is the only check (both matched again on the VM's own download, from
+# a different network). rustup-init and the VS Build Tools bootstrapper change with every
 # release: signature check only.
 #
 # Safe to rerun: an installed tool is skipped. Takes about 20 minutes, most
@@ -31,7 +33,7 @@ if (-not ($tpm.TpmPresent -and $tpm.TpmReady -and $spec -like '2.0*')) {
 $dl = Join-Path $env:TEMP 'ov-setup'
 New-Item -ItemType Directory -Force -Path $dl | Out-Null
 
-function Get-Installer([string]$url, [string]$sha256) {
+function Get-Installer([string]$url, [string]$sha256, [switch]$Unsigned) {
     $file = Join-Path $dl ($url.Split('/')[-1])
     if ($file -notmatch '\.(exe|msi)$') { $file += '.exe' }
     if (-not (Test-Path $file)) {
@@ -46,6 +48,11 @@ function Get-Installer([string]$url, [string]$sha256) {
         }
     }
     $sig = Get-AuthenticodeSignature $file
+    if ($Unsigned -and $sha256 -and $sig.Status -eq 'NotSigned') {
+        # Allowed only with a pinned hash: the hash is the whole check.
+        Write-Host "ok $([IO.Path]::GetFileName($file)) unsigned, SHA-256 pinned"
+        return $file
+    }
     if ($sig.Status -ne 'Valid') {
         throw "$file : signature $($sig.Status)"
     }
@@ -84,7 +91,7 @@ if (-not (Have python)) {
 }
 if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
     $f = Get-Installer 'https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54001_64bit_UCRT/strawberry-perl-5.40.0.1-64bit.msi' `
-                       '29f72c3403d316b5ec48204546a7aad6b5567ff9a346cacd94af81fe0ffdc83e'
+                       '29f72c3403d316b5ec48204546a7aad6b5567ff9a346cacd94af81fe0ffdc83e' -Unsigned
     Invoke-Installer $f @()
 }
 if (-not (Have cmake)) {
@@ -95,7 +102,7 @@ if (-not (Have cmake)) {
 $nasmDir = 'C:\Program Files\NASM'
 if (-not (Test-Path "$nasmDir\nasm.exe")) {
     $f = Get-Installer 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-installer-x64.exe' `
-                       '657e1252676cfb26a008835c20a760f731c8e0414469a4ed0f83f0fb059cdd35'
+                       '657e1252676cfb26a008835c20a760f731c8e0414469a4ed0f83f0fb059cdd35' -Unsigned
     Invoke-Installer $f @('/S')
 }
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')

@@ -1,0 +1,242 @@
+use super::*;
+use crate::root::RootBody;
+use crypto::sign::DualSigningKey;
+
+struct Keys {
+    audit: DualSigningKey,
+    root: DualSigningKey,
+}
+
+fn keys() -> Keys {
+    Keys {
+        audit: DualSigningKey::generate().unwrap(),
+        root: DualSigningKey::generate().unwrap(),
+    }
+}
+
+fn entry(head: &Head, op: &str) -> Entry {
+    Entry {
+        seq: head.next_seq,
+        prev: head.prev,
+        time: 1_700_000_000 + head.next_seq,
+        request: 7,
+        who: "alice".to_owned(),
+        op: op.to_owned(),
+        name: Some("app/db".to_owned()),
+        version: Some(3),
+        decision: Decision::Allow,
+        detail: Vec::new(),
+    }
+}
+
+/// Append `e` to `log`, signed if `signed`, advancing `head`.
+fn push(log: &mut Vec<Stored>, head: &mut Head, k: &Keys, e: &Entry, signed: bool) {
+    let bytes = e.encode().unwrap();
+    let sig = signed.then(|| k.audit.sign(LABEL, &entry_hash(&bytes)).unwrap());
+    head.append(&bytes).unwrap();
+    log.push(Stored { entry: bytes, sig });
+}
+
+fn root_entry(head: &Head, k: &Keys, counter: u64) -> Entry {
+    let r = RootBody {
+        tree_size: counter,
+        merkle_root: [u8::try_from(counter).unwrap(); 32],
+        counter,
+        timestamp: 1,
+    }
+    .sign(&k.root)
+    .unwrap();
+    let (detail, version) = root_detail(&r);
+    Entry {
+        op: OP_ROOT.to_owned(),
+        name: None,
+        version: Some(version),
+        decision: Decision::Info,
+        detail,
+        who: "vaultd".to_owned(),
+        ..entry(head, OP_ROOT)
+    }
+}
+
+/// unseal (unsigned) → root 1 → get → root 2 → get (unsigned tail).
+fn sample(k: &Keys) -> Vec<Stored> {
+    let (mut log, mut h) = (Vec::new(), Head::EMPTY);
+    let e = Entry {
+        op: "unseal".into(),
+        name: None,
+        version: None,
+        ..entry(&h, "")
+    };
+    push(&mut log, &mut h, k, &e, false);
+    let e = root_entry(&h, k, 1);
+    push(&mut log, &mut h, k, &e, true);
+    let e = entry(&h, "get");
+    push(&mut log, &mut h, k, &e, true);
+    let e = root_entry(&h, k, 2);
+    push(&mut log, &mut h, k, &e, true);
+    let e = entry(&h, "get");
+    push(&mut log, &mut h, k, &e, false);
+    log
+}
+
+#[test]
+fn entry_round_trips() {
+    let e = entry(&Head::EMPTY, "put");
+    let b = e.encode().unwrap();
+    assert_eq!(Entry::decode(&b).unwrap(), e);
+    let none = Entry {
+        name: None,
+        version: None,
+        ..e
+    };
+    assert_eq!(Entry::decode(&none.encode().unwrap()).unwrap(), none);
+}
+
+#[test]
+fn decode_refuses_trailing_bytes_and_bad_codes() {
+    let mut b = entry(&Head::EMPTY, "put").encode().unwrap();
+    b.push(0);
+    assert_eq!(Entry::decode(&b), Err(AuditError::Malformed));
+    let mut b = entry(&Head::EMPTY, "put").encode().unwrap();
+    b[0] = 9; // format
+    assert_eq!(Entry::decode(&b), Err(AuditError::Malformed));
+}
+
+#[test]
+fn stored_round_trips_and_detects_torn_tail() {
+    let k = keys();
+    let log = sample(&k);
+    let mut bytes = Vec::new();
+    for s in &log {
+        bytes.extend(s.encode().unwrap());
+    }
+    let mut at = 0;
+    let mut back = Vec::new();
+    while let Some((s, used)) = Stored::decode_prefix(&bytes[at..]).unwrap() {
+        back.push(s);
+        at += used;
+    }
+    assert_eq!(back, log);
+    assert_eq!(at, bytes.len());
+    // Every strict prefix of the last entry is a torn tail, not an error.
+    let last = log.last().unwrap().encode().unwrap();
+    for cut in 0..last.len() {
+        assert_eq!(
+            Stored::decode_prefix(&last[..cut]).unwrap(),
+            None,
+            "cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn sound_log_verifies() {
+    let k = keys();
+    let rep = verify(&sample(&k), k.audit.public(), k.root.public()).unwrap();
+    assert_eq!(
+        rep,
+        Report {
+            entries: 5,
+            signed: 3,
+            unanchored: 1,
+            roots: 2,
+            last_root: Some(2)
+        }
+    );
+}
+
+#[test]
+fn dropped_reordered_or_edited_entries_are_refused() {
+    let k = keys();
+    let (a, r) = (k.audit.public(), k.root.public());
+    let log = sample(&k);
+
+    let mut dropped = log.clone();
+    dropped.remove(2);
+    assert_eq!(verify(&dropped, a, r), Err(AuditError::Sequence(3)));
+
+    let mut swapped = log.clone();
+    swapped.swap(1, 2);
+    assert_eq!(verify(&swapped, a, r), Err(AuditError::Sequence(2)));
+
+    // Edit an entry and re-sign it: the chain still breaks at the next.
+    let mut edited = log.clone();
+    let mut e = Entry::decode(&edited[2].entry).unwrap();
+    e.name = Some("app/other".into());
+    edited[2].entry = e.encode().unwrap();
+    edited[2].sig = Some(k.audit.sign(LABEL, &entry_hash(&edited[2].entry)).unwrap());
+    assert_eq!(verify(&edited, a, r), Err(AuditError::Chain(3)));
+
+    // Truncating the head is not detectable by the chain alone (that's
+    // what shipping and the roots are for), but a gap is.
+    let mut gap = log;
+    gap.remove(0);
+    assert_eq!(verify(&gap, a, r), Err(AuditError::Sequence(1)));
+}
+
+#[test]
+fn forged_or_misplaced_signatures_are_refused() {
+    let k = keys();
+    let (a, r) = (k.audit.public(), k.root.public());
+    let mut log = sample(&k);
+    let other = DualSigningKey::generate().unwrap();
+    log[2].sig = Some(other.sign(LABEL, &entry_hash(&log[2].entry)).unwrap());
+    assert_eq!(verify(&log, a, r), Err(AuditError::Signature(2)));
+
+    let mut log = sample(&k);
+    // The right key, but the signature of a different entry.
+    let s1 = log[1].sig.clone();
+    log[2].sig = s1;
+    assert_eq!(verify(&log, a, r), Err(AuditError::Signature(2)));
+
+    let mut log = sample(&k);
+    // Signed under another label.
+    log[2].sig = Some(k.audit.sign("db-root", &entry_hash(&log[2].entry)).unwrap());
+    assert_eq!(verify(&log, a, r), Err(AuditError::Signature(2)));
+}
+
+#[test]
+fn roots_must_verify_and_count_up_by_one() {
+    let k = keys();
+    let (apk, rpk) = (k.audit.public(), k.root.public());
+    // Roots 1 then 3.
+    let (mut log, mut h) = (Vec::new(), Head::EMPTY);
+    let e = root_entry(&h, &k, 1);
+    push(&mut log, &mut h, &k, &e, true);
+    let e = root_entry(&h, &k, 3);
+    push(&mut log, &mut h, &k, &e, true);
+    assert_eq!(verify(&log, apk, rpk), Err(AuditError::Root(1)));
+
+    // A root signed by another key.
+    let (mut log, mut h) = (Vec::new(), Head::EMPTY);
+    let wrong = keys();
+    let e = root_entry(&h, &wrong, 1);
+    push(&mut log, &mut h, &k, &e, true);
+    assert_eq!(verify(&log, apk, rpk), Err(AuditError::Root(0)));
+
+    // A version that disagrees with the root's counter.
+    let (mut log, mut h) = (Vec::new(), Head::EMPTY);
+    let e = Entry {
+        version: Some(9),
+        ..root_entry(&h, &k, 1)
+    };
+    push(&mut log, &mut h, &k, &e, true);
+    assert_eq!(verify(&log, apk, rpk), Err(AuditError::Root(0)));
+}
+
+#[test]
+fn head_refuses_wrong_seq_or_prev() {
+    let mut h = Head::EMPTY;
+    let e = entry(&h, "get");
+    h.append(&e.encode().unwrap()).unwrap();
+    assert_eq!(h.append(&e.encode().unwrap()), Err(AuditError::Sequence(0)));
+    let wrong_prev = Entry {
+        seq: 1,
+        prev: GENESIS,
+        ..e
+    };
+    assert_eq!(
+        h.append(&wrong_prev.encode().unwrap()),
+        Err(AuditError::Chain(1))
+    );
+}

@@ -10,6 +10,7 @@ pub mod admins;
 pub mod adminseal;
 pub mod adminsig;
 pub mod agents;
+pub mod audit;
 pub mod authz;
 #[cfg(test)]
 mod crashtest;

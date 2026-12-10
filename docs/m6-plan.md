@@ -71,6 +71,13 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
   in order).
 - Tests: chain breaks, a dropped, reordered or edited entry, a forged
   signature; crash at every logger step.
+- **Progress (2026-12-10):** the entry format, hash chain and `verify`
+  (`crates/vaultd/src/audit.rs`), and the logger's file with torn-tail
+  recovery (`audit/file.rs`), 11 tests. While sealed the keeper has no
+  audit key, so entries then (unseal attempts) are written unsigned; the
+  next signed entry covers them through the chain, and `verify` reports
+  unsigned entries after the last signature as "unanchored". Next: the
+  logger child and its channel, keeper wiring, `vaultctl audit`.
 
 ### 1. Shipping and the collector
 
