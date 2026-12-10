@@ -21,6 +21,7 @@ pub mod codec;
 pub mod frame;
 pub mod local;
 pub mod name;
+pub mod tcglog;
 pub mod tpm;
 pub mod vault;
 

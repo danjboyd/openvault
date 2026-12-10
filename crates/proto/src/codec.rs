@@ -186,6 +186,11 @@ impl<'a> Reader<'a> {
             Err(ProtoError::TrailingBytes)
         }
     }
+    /// True when no input remains.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
 }
 
 /// Appends a byte.

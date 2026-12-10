@@ -95,3 +95,10 @@ name = "attest_ipc"
 path = "fuzz_targets/attest_ipc.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "tcglog"
+path = "fuzz_targets/tcglog.rs"
+test = false
+doc = false
+bench = false

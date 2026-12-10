@@ -300,8 +300,72 @@ fn ecc_seed(x: &[u8; 32], y: &[u8; 32]) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)
     Ok((seed, point))
 }
 
+/// PCRs in a bank.
+pub const PCR_COUNT: usize = 24;
+
+/// The SHA-256 PCR bank a measured boot log describes: every PCR starts
+/// at zero (PCR 0's last byte at `startup_locality`) and each event
+/// `(pcr, digest)` extends `PCR = SHA-256(PCR || digest)` (Part 1 § 17.2).
+/// Events naming a PCR of 24 or more are ignored (the log parser already
+/// refuses them).
+pub fn replay<'a>(
+    startup_locality: u8,
+    events: impl IntoIterator<Item = (u8, &'a [u8; 32])>,
+) -> [[u8; 32]; PCR_COUNT] {
+    let mut pcrs = [[0u8; 32]; PCR_COUNT];
+    pcrs[0][31] = startup_locality;
+    for (i, d) in events {
+        let Some(pcr) = pcrs.get_mut(usize::from(i)) else {
+            continue;
+        };
+        let mut ctx = digest::Context::new(&SHA256);
+        ctx.update(pcr.as_slice());
+        ctx.update(d);
+        pcr.copy_from_slice(ctx.finish().as_ref());
+    }
+    pcrs
+}
+
+/// The quote's `pcrDigest` for the PCRs in `mask` (bit `i` = PCR `i`):
+/// SHA-256 over their values in index order.
+#[must_use]
+pub fn pcr_digest(pcrs: &[[u8; 32]; PCR_COUNT], mask: u32) -> [u8; 32] {
+    let mut ctx = digest::Context::new(&SHA256);
+    for (i, v) in pcrs.iter().enumerate() {
+        if u32::try_from(i).is_ok_and(|i| mask.checked_shr(i).is_some_and(|m| m & 1 == 1)) {
+            ctx.update(v);
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_and_digest() {
+        let pcrs = replay(3, [(0, &[1; 32]), (7, &[2; 32]), (30, &[9; 32])]);
+        let mut start0 = [0u8; 32];
+        start0[31] = 3;
+        let ext = |pcr: &[u8; 32], d: &[u8; 32]| {
+            let mut c = digest::Context::new(&SHA256);
+            c.update(pcr);
+            c.update(d);
+            <[u8; 32]>::try_from(c.finish().as_ref()).unwrap()
+        };
+        assert_eq!(pcrs[0], ext(&start0, &[1; 32]));
+        assert_eq!(pcrs[7], ext(&[0; 32], &[2; 32]));
+        assert_eq!(pcrs[4], [0; 32]);
+        // PCRs 0 and 7, in index order.
+        let mut c = digest::Context::new(&SHA256);
+        c.update(&pcrs[0]);
+        c.update(&pcrs[7]);
+        let want = <[u8; 32]>::try_from(c.finish().as_ref()).unwrap();
+        assert_eq!(pcr_digest(&pcrs, 1 | 1 << 7), want);
+        assert_ne!(pcr_digest(&pcrs, 1 | 1 << 4 | 1 << 7), want);
+    }
+
     use super::*;
 
     const NAME: [u8; 34] = {
