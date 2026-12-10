@@ -132,7 +132,7 @@ pub unsafe extern "C" fn vault_with_bytes(
         let Some(secret) = guard.as_ref() else {
             return -1;
         };
-        secret.with_bytes(|b| {
+        secret.expose(|b| {
             // SAFETY: the bytes stay valid and locked for the call; the
             // lock keeps vault_secret_free from releasing them meanwhile.
             unsafe { f(b.as_ptr(), b.len(), ctx) };

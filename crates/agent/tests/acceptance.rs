@@ -281,10 +281,10 @@ fn m2_acceptance() {
     std::thread::spawn(move || local::serve(&l, &ag));
 
     // Cache miss, then the timed cache hits.
-    let mut c = vault_client::Client::connect(&sock).unwrap();
+    let c = vault_client::Client::connect(&sock).unwrap();
     c.ping().unwrap();
     let s = c.fetch("app/key").unwrap();
-    assert!(s.with_bytes(|b| b == b"v1"));
+    assert!(s.expose(|b| b == b"v1"));
     assert_eq!(s.version(), 1);
     assert_eq!(agent.cached(), 1);
     let mut times = Vec::with_capacity(2000);
@@ -323,7 +323,7 @@ fn m2_acceptance() {
     ));
     wait_for("cache purge", || agent.cached() == 0);
     let s = c.fetch("app/key").unwrap();
-    assert!(s.with_bytes(|b| b == b"v2"));
+    assert!(s.expose(|b| b == b"v2"));
     assert_eq!(s.version(), 2);
 
     // Revoke: pushed to the connected agent, which purges and refuses.

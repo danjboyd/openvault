@@ -37,6 +37,11 @@ to check:
   Recorded as a decision.
 - Error text must never contain the secret (rule 6, and rule 3 for logs).
 
+**Result (DECISIONS N28):** every rule has a test. Gaps fixed: OpenBSD
+wipe-on-fork (`minherit(MAP_INHERIT_ZERO)`), and the spec's Rust names
+(`expose`; `fetch(&self)`). The header stays hand-written, with a
+drift test.
+
 ### 1. Shared test suite (the acceptance gate)
 
 - **Fake agent:** a small Rust test binary, `vault-fake-agent`, built from

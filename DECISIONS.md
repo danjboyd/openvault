@@ -672,3 +672,30 @@ behind its seam until the owner decides otherwise.
   available to test it. That will be a hands-on ask to the owner at that
   point, not before. vaultd needs no change: it verifies the same P-256
   certificates and signatures.
+- **N28. M4 step 0: client core audited against the seven rules
+  (2026-12-10).** Each rule now has a test, not just a reading:
+  - Rule 1: on Linux a test reads `/proc/self/smaps` and checks that the
+    kernel reports the buffer as locked (`lo`), dump-excluded (`dd`) and
+    wipe-on-fork (`wf`). A fork test checks that the child sees zeros.
+    **Gap fixed:** OpenBSD had no wipe-on-fork; memlock now calls
+    `minherit(MAP_INHERIT_ZERO)` after `MAP_CONCEAL`, and the same fork
+    test runs there.
+  - Rules 2 and 3: compile-fail doctests prove `Secret` has no `Clone`,
+    `Copy` or `Display`, and that the slice can't leave the closure. It has
+    no `serde` impl because the crate doesn't depend on serde.
+  - Rules 3 and 6: a test sends a malformed reply that carries a secret,
+    and checks that neither the error's text nor its `Debug` contains it.
+  - **Spec names adopted:** `Secret::with_bytes` is renamed `expose`, and
+    `Client::fetch` takes `&self` (the connection is behind a mutex, so
+    threads take turns), as the spec's Rust section says.
+  - **Header stays hand-written, not cbindgen** (the spec says cbindgen).
+    It's three functions and seven constants, and cbindgen would add a
+    build-time dependency tree for that. Drift is caught instead: a test
+    compiles the spec's three declarations against the header with
+    `cc -Werror` (C99 and C11), and another pins the Rust exports to the
+    same signatures through the type checker. Set
+    `OPENVAULT_REQUIRE_CC=1` to make a missing compiler a failure.
+  - **Still open in M4:** the spec's `fetch_async` (behind a `tokio`
+    feature) isn't written yet. Python's runs in an executor and needs
+    nothing from the core. A Rust one is added only if a runner needs it,
+    and then without a tokio dependency if possible.

@@ -8,7 +8,8 @@
 //! - is locked into RAM (`mlock`), so it is never written to swap;
 //! - is excluded from core dumps (`MADV_DONTDUMP` on Linux, `MAP_CONCEAL` on
 //!   OpenBSD);
-//! - reads as zeros in a forked child on Linux (`MADV_WIPEONFORK`);
+//! - reads as zeros in a forked child (`MADV_WIPEONFORK` on Linux,
+//!   `minherit(MAP_INHERIT_ZERO)` on OpenBSD);
 //! - is wiped with a non-elidable zeroize before it is unlocked and unmapped.
 //!
 //! Fail closed: if any of those steps fails, construction returns an error
@@ -51,7 +52,7 @@ pub enum Error {
     Map,
     /// `mlock` failed (often `RLIMIT_MEMLOCK` is too low).
     Lock,
-    /// `madvise` for core-dump or fork exclusion failed.
+    /// `madvise` or `minherit` for core-dump or fork exclusion failed.
     Advise,
     /// This platform has no implementation yet (fail closed).
     Unsupported,
@@ -64,7 +65,7 @@ impl fmt::Display for Error {
             Self::TooLarge => "locked buffer size overflow",
             Self::Map => "mmap failed",
             Self::Lock => "mlock failed",
-            Self::Advise => "madvise failed",
+            Self::Advise => "madvise/minherit failed",
             Self::Unsupported => "memory locking not supported on this platform",
         };
         f.write_str(msg)
@@ -230,11 +231,21 @@ mod sys {
         }
 
         #[cfg(target_os = "openbsd")]
-        #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
         fn advise(&self) -> Result<(), Error> {
             // MAP_CONCEAL at mmap time already excludes the pages from core
-            // dumps. OpenBSD has no wipe-on-fork; children that need secrets
-            // are exec'd, which discards the mapping.
+            // dumps. MAP_INHERIT_ZERO is OpenBSD's wipe-on-fork: a forked
+            // child gets fresh zero pages here (spec rule 1).
+            // SAFETY: the range is exactly our own mapping.
+            let rc = unsafe {
+                libc::minherit(
+                    self.ptr.as_ptr().cast(),
+                    self.map_len,
+                    libc::MAP_INHERIT_ZERO,
+                )
+            };
+            if rc != 0 {
+                return Err(Error::Advise);
+            }
             Ok(())
         }
 
@@ -345,5 +356,85 @@ mod tests {
     fn large_multi_page_buffer() {
         let b = LockedBuf::new(3 * 4096 + 1).unwrap();
         assert_eq!(b.as_slice().len(), 3 * 4096 + 1);
+    }
+
+    /// Rule 1: the mapping is locked, dump-excluded and wipe-on-fork, as
+    /// the kernel reports it in smaps (`dd` = dontdump, `wf` = wipeonfork).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_reports_lock_dontdump_wipeonfork() {
+        let b = LockedBuf::from_slice(&[0x5a; 100]).unwrap();
+        let addr = b.as_slice().as_ptr() as usize;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut lines = smaps.lines();
+        let mut found = false;
+        while let Some(l) = lines.next() {
+            let Some((range, _)) = l.split_once(' ') else {
+                continue;
+            };
+            let Some((lo, hi)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            else {
+                continue;
+            };
+            if !(lo..hi).contains(&addr) {
+                continue;
+            }
+            found = true;
+            let mut locked = None;
+            for l in lines.by_ref() {
+                if let Some(v) = l.strip_prefix("Locked:") {
+                    locked = v
+                        .split_whitespace()
+                        .next()
+                        .and_then(|k| k.parse::<u64>().ok());
+                }
+                if let Some(flags) = l.strip_prefix("VmFlags:") {
+                    let flags: Vec<&str> = flags.split_whitespace().collect();
+                    assert!(flags.contains(&"dd"), "not dontdump: {flags:?}");
+                    assert!(flags.contains(&"wf"), "not wipeonfork: {flags:?}");
+                    if per_buffer_lock() {
+                        assert!(flags.contains(&"lo"), "not locked: {flags:?}");
+                        assert!(locked.unwrap_or(0) >= 4, "Locked: {locked:?} kB");
+                    }
+                    break;
+                }
+            }
+            break;
+        }
+        assert!(found, "mapping not in smaps");
+    }
+
+    /// Rule 1: a forked child sees zeros where the parent's secret is.
+    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn forked_child_sees_zeros() {
+        let b = LockedBuf::from_slice(&[0xa5; 64]).unwrap();
+        let p = b.as_slice().as_ptr();
+        // SAFETY: the child only reads memory and calls _exit: no
+        // allocation, locks or unwinding after fork.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let mut all_zero = true;
+            for i in 0..64 {
+                // SAFETY: the mapping exists in the child (zero-filled).
+                if unsafe { core::ptr::read_volatile(p.add(i)) } != 0 {
+                    all_zero = false;
+                }
+            }
+            // SAFETY: _exit is async-signal-safe.
+            unsafe { libc::_exit(i32::from(!all_zero)) };
+        }
+        let mut status = 0;
+        // SAFETY: waiting for our own child.
+        let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(rc, pid);
+        assert!(libc::WIFEXITED(status), "child status {status}");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "child saw the secret");
+        assert_eq!(b.as_slice(), &[0xa5; 64], "parent keeps its copy");
     }
 }

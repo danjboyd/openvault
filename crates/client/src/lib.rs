@@ -3,7 +3,7 @@
 //!
 //! ```no_run
 //! let secret = vault_client::fetch("db/prod/password")?;
-//! secret.with_bytes(|pw| {
+//! secret.expose(|pw| {
 //!     // use pw; it is valid only inside this closure
 //!     # let _ = pw;
 //! });
@@ -13,8 +13,9 @@
 //! - The plaintext lives only in a page-aligned, locked, wipe-on-drop buffer
 //!   ([`memlock::LockedBuf`]); the bytes are read from the socket straight
 //!   into it.
-//! - [`Secret`] exposes bytes only inside [`Secret::with_bytes`]. It has no
-//!   `Clone`, `Display` or serialization, and its `Debug` is redacted.
+//! - [`Secret`] exposes bytes only inside [`Secret::expose`]. It has no
+//!   `Clone`, `Copy`, `Display` or serialization, and its `Debug` is
+//!   redacted (spec § Client libraries, rules 1–3).
 //! - Every failure is an error; there is no empty or default secret.
 //! - Synchronous: `fetch` blocks for one local round trip (plus one network
 //!   round trip in the agent on a cache miss).
@@ -26,6 +27,7 @@ use proto::{MAX_SECRET, SecretName};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -81,7 +83,27 @@ pub fn describe(code: u16) -> &'static str {
 }
 
 /// A fetched secret. The bytes are reachable only through
-/// [`Secret::with_bytes`] and are wiped when it is dropped.
+/// [`Secret::expose`] and are wiped when it is dropped.
+///
+/// It can't be cloned, copied or printed (rule 3):
+///
+/// ```compile_fail
+/// fn f(s: &vault_client::Secret) -> vault_client::Secret { s.clone() }
+/// ```
+///
+/// ```compile_fail
+/// fn f(s: &vault_client::Secret) -> String { format!("{s}") }
+/// ```
+///
+/// ```compile_fail
+/// fn f(s: vault_client::Secret) -> (vault_client::Secret, vault_client::Secret) { (s, s) }
+/// ```
+///
+/// and the slice can't escape the closure (rule 2):
+///
+/// ```compile_fail
+/// fn f(s: &vault_client::Secret) -> &[u8] { s.expose(|b| b) }
+/// ```
 pub struct Secret {
     version: u64,
     buf: LockedBuf,
@@ -112,8 +134,9 @@ impl Secret {
         self.buf.is_empty()
     }
 
-    /// Run `f` with the plaintext. The slice is valid only for the call.
-    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+    /// Run `f` with the plaintext. The slice is valid only for the call;
+    /// this is the only way to reach the bytes.
+    pub fn expose<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         f(self.buf.as_slice())
     }
 
@@ -121,7 +144,7 @@ impl Secret {
     /// one.
     ///
     /// **This leaves an unwipeable copy** in ordinary memory, which may be
-    /// swapped, dumped or kept after free. Prefer [`Secret::with_bytes`].
+    /// swapped, dumped or kept after free. Prefer [`Secret::expose`].
     ///
     /// # Errors
     /// [`Error::Protocol`] if the secret is not UTF-8.
@@ -151,10 +174,11 @@ pub fn fetch(name: &str) -> Result<Secret, Error> {
     Client::connect(&socket_path())?.fetch(name)
 }
 
-/// A connection to the agent, reusable for many fetches.
+/// A connection to the agent, reusable for many fetches. Fetches from
+/// several threads take turns on the one connection.
 #[derive(Debug)]
 pub struct Client {
-    stream: UnixStream,
+    stream: Mutex<UnixStream>,
 }
 
 impl Client {
@@ -169,7 +193,17 @@ impl Client {
             .set_read_timeout(Some(TIMEOUT))
             .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
             .map_err(|e| Error::Agent(e.to_string()))?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream: Mutex::new(stream),
+        })
+    }
+
+    fn stream(&self) -> std::sync::MutexGuard<'_, UnixStream> {
+        // A poisoned lock means a fetch panicked mid-frame; the next read
+        // then fails its request-ID check and errors (fail closed).
+        self.stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Fetch `name`.
@@ -177,7 +211,7 @@ impl Client {
     /// # Errors
     /// [`Error`]. After an I/O or protocol error, drop this client and
     /// connect again.
-    pub fn fetch(&mut self, name: &str) -> Result<Secret, Error> {
+    pub fn fetch(&self, name: &str) -> Result<Secret, Error> {
         let name = SecretName::new(name).map_err(|_| Error::BadName)?;
         let mut rid = [0u8; 16];
         getrandom::fill(&mut rid).map_err(|_| Error::Memory)?;
@@ -188,67 +222,69 @@ impl Client {
         .encode_frame()
         .map_err(|_| Error::BadName)?;
         let io = |e: std::io::Error| Error::Agent(e.to_string());
-        self.stream.write_all(&req).map_err(io)?;
-        self.read_reply(&rid)
-    }
-
-    fn read_reply(&mut self, rid: &[u8; 16]) -> Result<Secret, Error> {
-        let io = |e: std::io::Error| Error::Agent(e.to_string());
-        let mut header = [0u8; HEADER_LEN];
-        self.stream.read_exact(&mut header).map_err(io)?;
-        let (ty, flags, len) = frame::decode_header(&header).map_err(|_| Error::Protocol)?;
-        if ty == MsgType::LocalOk && flags == 0 {
-            // OK = request ID (16) | version (8) | length (4) | bytes.
-            let mut fixed = [0u8; 28];
-            self.stream.read_exact(&mut fixed).map_err(io)?;
-            let (got_rid, rest) = fixed.split_at(16);
-            let (ver, n) = rest.split_at(8);
-            let version = u64::from_be_bytes(ver.try_into().map_err(|_| Error::Protocol)?);
-            let n = usize::try_from(u32::from_be_bytes(
-                n.try_into().map_err(|_| Error::Protocol)?,
-            ))
-            .map_err(|_| Error::Protocol)?;
-            if got_rid != rid || n == 0 || n > MAX_SECRET || len != n.saturating_add(28) {
-                return Err(Error::Protocol);
-            }
-            // Straight from the socket into locked memory.
-            let mut buf = LockedBuf::new(n).map_err(|_| Error::Memory)?;
-            self.stream.read_exact(buf.as_mut_slice()).map_err(io)?;
-            return Ok(Secret { version, buf });
-        }
-        let mut whole = Zeroizing::new(vec![0u8; HEADER_LEN.saturating_add(len)]);
-        let (h, body) = whole.split_at_mut(HEADER_LEN);
-        h.copy_from_slice(&header);
-        self.stream.read_exact(body).map_err(io)?;
-        match LocalMsg::decode_frame(&whole).map_err(|_| Error::Protocol)? {
-            LocalMsg::Err(e) if e.request_id == *rid => Err(Error::Refused(e.code.0)),
-            _ => Err(Error::Protocol),
-        }
+        let mut stream = self.stream();
+        stream.write_all(&req).map_err(io)?;
+        read_reply(&mut stream, &rid)
     }
 
     /// Check that the agent answers.
     ///
     /// # Errors
     /// [`Error`].
-    pub fn ping(&mut self) -> Result<(), Error> {
+    pub fn ping(&self) -> Result<(), Error> {
         let mut rid = [0u8; 16];
         getrandom::fill(&mut rid).map_err(|_| Error::Memory)?;
         let req = LocalMsg::Ping(proto::local::LocalPing { request_id: rid })
             .encode_frame()
             .map_err(|_| Error::Protocol)?;
         let io = |e: std::io::Error| Error::Agent(e.to_string());
-        self.stream.write_all(&req).map_err(io)?;
+        let mut stream = self.stream();
+        stream.write_all(&req).map_err(io)?;
         let mut header = [0u8; HEADER_LEN];
-        self.stream.read_exact(&mut header).map_err(io)?;
+        stream.read_exact(&mut header).map_err(io)?;
         let (_, _, len) = frame::decode_header(&header).map_err(|_| Error::Protocol)?;
         let mut whole = vec![0u8; HEADER_LEN.saturating_add(len)];
         let (h, body) = whole.split_at_mut(HEADER_LEN);
         h.copy_from_slice(&header);
-        self.stream.read_exact(body).map_err(io)?;
+        stream.read_exact(body).map_err(io)?;
         match LocalMsg::decode_frame(&whole).map_err(|_| Error::Protocol)? {
             LocalMsg::Ping(p) if p.request_id == rid => Ok(()),
             _ => Err(Error::Protocol),
         }
+    }
+}
+
+fn read_reply(stream: &mut UnixStream, rid: &[u8; 16]) -> Result<Secret, Error> {
+    let io = |e: std::io::Error| Error::Agent(e.to_string());
+    let mut header = [0u8; HEADER_LEN];
+    stream.read_exact(&mut header).map_err(io)?;
+    let (ty, flags, len) = frame::decode_header(&header).map_err(|_| Error::Protocol)?;
+    if ty == MsgType::LocalOk && flags == 0 {
+        // OK = request ID (16) | version (8) | length (4) | bytes.
+        let mut fixed = [0u8; 28];
+        stream.read_exact(&mut fixed).map_err(io)?;
+        let (got_rid, rest) = fixed.split_at(16);
+        let (ver, n) = rest.split_at(8);
+        let version = u64::from_be_bytes(ver.try_into().map_err(|_| Error::Protocol)?);
+        let n = usize::try_from(u32::from_be_bytes(
+            n.try_into().map_err(|_| Error::Protocol)?,
+        ))
+        .map_err(|_| Error::Protocol)?;
+        if got_rid != rid || n == 0 || n > MAX_SECRET || len != n.saturating_add(28) {
+            return Err(Error::Protocol);
+        }
+        // Straight from the socket into locked memory.
+        let mut buf = LockedBuf::new(n).map_err(|_| Error::Memory)?;
+        stream.read_exact(buf.as_mut_slice()).map_err(io)?;
+        return Ok(Secret { version, buf });
+    }
+    let mut whole = Zeroizing::new(vec![0u8; HEADER_LEN.saturating_add(len)]);
+    let (h, body) = whole.split_at_mut(HEADER_LEN);
+    h.copy_from_slice(&header);
+    stream.read_exact(body).map_err(io)?;
+    match LocalMsg::decode_frame(&whole).map_err(|_| Error::Protocol)? {
+        LocalMsg::Err(e) if e.request_id == *rid => Err(Error::Refused(e.code.0)),
+        _ => Err(Error::Protocol),
     }
 }
 
@@ -297,7 +333,7 @@ mod tests {
         let s = Client::connect(&p).unwrap().fetch("db/pw").unwrap();
         t.join().unwrap();
         assert_eq!(s.version(), 7);
-        assert!(s.with_bytes(|b| b == b"hunter2"));
+        assert!(s.expose(|b| b == b"hunter2"));
         assert_eq!(format!("{s:?}"), "Secret(version 7, redacted)");
         std::fs::remove_file(p).unwrap();
     }
@@ -318,5 +354,47 @@ mod tests {
                 "/nonexistent/sock: No such file or directory (os error 2)".into()
             ))
         );
+    }
+
+    /// Rules 3 and 6: no error's text carries the secret.
+    #[test]
+    fn errors_never_carry_the_secret() {
+        // A reply whose length field lies: the bytes that arrive are a
+        // secret, but the client must error without echoing them.
+        let mut tag = [0u8; 8];
+        getrandom::fill(&mut tag).unwrap();
+        let path = std::env::temp_dir().join(format!("ovc-{}.sock", u64::from_be_bytes(tag)));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut h = [0u8; HEADER_LEN];
+            s.read_exact(&mut h).unwrap();
+            let (_, _, len) = frame::decode_header(&h).unwrap();
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).unwrap();
+            let mut ok = LocalMsg::Ok(LocalOk {
+                request_id: body[..16].try_into().unwrap(),
+                version: 1,
+                value: SecretBytes::from_slice(b"SEKRIT-hunter2"),
+            })
+            .encode_frame()
+            .unwrap();
+            ok[HEADER_LEN + 27] ^= 1; // the 4-byte length's last byte
+            s.write_all(&ok).unwrap();
+        });
+        let e = Client::connect(&path).unwrap().fetch("db/pw").unwrap_err();
+        t.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(e, Error::Protocol);
+        for text in [e.to_string(), format!("{e:?}")] {
+            assert!(!text.contains("SEKRIT"), "{text}");
+        }
+        // Non-UTF-8 through the escape hatch: an error, no bytes in it.
+        let s = Secret {
+            version: 1,
+            buf: LockedBuf::from_slice(&[0xff, 0x53, 0x45, 0x4b]).unwrap(),
+        };
+        let e = s.expose_as_str_unsafe().unwrap_err();
+        assert!(!format!("{e} {e:?}").contains("SEK"));
     }
 }

@@ -92,7 +92,7 @@ Rust (`crates/client`):
 
 ```rust
 let secret = vault_client::fetch("db/prod/password")?;
-secret.with_bytes(|pw| connect_db(pw));
+secret.expose(|pw| connect_db(pw));
 ```
 
 C (`crates/client-ffi`, `include/vaultclient.h`, link `libvaultclient.a`):
