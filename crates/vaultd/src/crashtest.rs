@@ -5,6 +5,10 @@
 //!
 //! The parent test re-runs this test binary as a child (the ignored `child`
 //! test) with `OPENVAULT_FAILPOINT` set; the child crashes mid-write.
+//!
+//! Every run has a standby (M6 piece 3), its store in the same process:
+//! after the crash both are reopened, the next write must succeed, and
+//! the standby must then hold exactly the primary's root.
 
 use crate::service::{self, SealedVault, Vault};
 use proto::SecretName;
@@ -17,13 +21,33 @@ fn name() -> SecretName {
     SecretName::new("crash/test").unwrap()
 }
 
+/// The standby's store, linked in-process.
+#[derive(Debug)]
+struct StoreLink(crate::store::Store);
+
+impl crate::replica::Link for StoreLink {
+    fn call(
+        &mut self,
+        req: &proto::vault::VaultMsg,
+    ) -> Result<proto::vault::VaultMsg, crate::replica::LinkDown> {
+        Ok(crate::replica::apply(&mut self.0, req).0)
+    }
+}
+
+fn standby(dir: &Path, v: &Vault) -> crate::store::Store {
+    crate::store::Store::open(&dir.join("standby"), v.root_public()).unwrap()
+}
+
 fn unseal(dir: &Path) -> Vault {
     let shares = std::fs::read(dir.join("shares")).unwrap();
     let mut s = SealedVault::open(&dir.join("data")).unwrap();
     for share in shares.chunks(crypto::shamir::SHARE_LEN).take(2) {
         s.submit(share).unwrap();
     }
-    s.unseal().map_err(|b| b.1).unwrap()
+    let mut v = s.unseal().map_err(|b| b.1).unwrap();
+    let sb = standby(dir, &v);
+    v.set_link(Box::new(StoreLink(sb)));
+    v
 }
 
 /// Runs only as the crashing child.
@@ -46,6 +70,16 @@ fn setup() -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let (shares, mut v) =
         service::initialise(&dir.join("data"), 2, 3, 1, &["vault.test".to_string()]).unwrap();
+    // The standby is a copy of the initialised directory.
+    std::fs::create_dir_all(dir.join("standby")).unwrap();
+    for e in std::fs::read_dir(dir.join("data")).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), dir.join("standby").join(e.file_name())).unwrap();
+        }
+    }
+    let sb = standby(&dir, &v);
+    v.set_link(Box::new(StoreLink(sb)));
     v.put(&name(), b"one", [0; 32], 2).unwrap();
     let all: Vec<u8> = shares.iter().flat_map(|s| s.as_slice().to_vec()).collect();
     std::fs::write(dir.join("shares"), all).unwrap();
@@ -60,6 +94,7 @@ fn crash_at_every_write_step() {
         ("log.before_sync", false),
         ("write.after_append", false),
         ("write.after_readback", false),
+        ("write.after_standby", false),
         ("write.after_sign", false),
         ("replace.root.before_rename", false),
         ("write.after_commit", true),
@@ -107,6 +142,16 @@ fn crash_at_every_write_step() {
         assert_eq!(
             v.get(&name(), None).unwrap().value.as_slice(),
             b"after",
+            "{point}"
+        );
+        // The standby holds exactly what the primary does.
+        let ours = v.root().unwrap();
+        let theirs = standby(&dir, &v);
+        drop(v);
+        assert_eq!(theirs.root().cloned(), ours, "{point}: standby root");
+        assert_eq!(
+            theirs.tree_size(),
+            ours.map_or(0, |r| r.body.tree_size),
             "{point}"
         );
         std::fs::remove_dir_all(&dir).unwrap();

@@ -210,3 +210,223 @@ fn a_standby_on_the_wrong_keeper_key_is_refused_at_the_first_root() {
     let (reply, _) = apply(&mut sb, &root(ReplPhase::Commit, &sr));
     assert!(is_err(&reply, ErrorCode::DENIED), "{reply:?}");
 }
+
+// ---- the primary's side, through Vault::commit ----
+
+mod primary {
+    use super::super::*;
+    use crate::admin::NO_POLICY;
+    use crate::service::{self, ServiceError, Vault};
+    use crate::store::Store;
+    use proto::SecretName;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Up,
+        Down,
+        /// Records arrive; roots are lost.
+        LoseRoots,
+        /// Hellos answered; the write's record is lost.
+        LoseAppends,
+    }
+
+    #[derive(Debug)]
+    struct Shared {
+        store: Store,
+        mode: Mode,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Fake(Arc<Mutex<Shared>>);
+
+    impl Link for Fake {
+        fn call(&mut self, req: &VaultMsg) -> Result<VaultMsg, LinkDown> {
+            let mut g = self.0.lock().unwrap();
+            let lost = match (g.mode, req) {
+                (Mode::Down, _) | (Mode::LoseAppends, VaultMsg::ReplAppend(_)) => true,
+                (Mode::LoseRoots, VaultMsg::ReplRoot(r)) => r.phase == ReplPhase::Commit,
+                _ => false,
+            };
+            if lost {
+                return Err(LinkDown);
+            }
+            Ok(apply(&mut g.store, req).0)
+        }
+    }
+
+    impl Fake {
+        fn set(&self, m: Mode) {
+            self.0.lock().unwrap().mode = m;
+        }
+        fn root(&self) -> Option<SignedRoot> {
+            self.0.lock().unwrap().store.root().cloned()
+        }
+        fn list(&self) -> Vec<(SecretName, u64)> {
+            self.0.lock().unwrap().store.list("")
+        }
+    }
+
+    struct Dirs(PathBuf, PathBuf);
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_file() {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ov-repl-{tag}-{}",
+            u64::from_be_bytes(crypto::rng::array())
+        ))
+    }
+
+    /// An initialised primary and a standby copied from it.
+    fn setup(tag: &str) -> (Dirs, Vault, Fake) {
+        let (d, v, fake, _) = setup_shares(tag);
+        (d, v, fake)
+    }
+
+    fn setup_shares(tag: &str) -> (Dirs, Vault, Fake, Vec<memlock::LockedBuf>) {
+        let d = Dirs(tmp(&format!("{tag}-p")), tmp(&format!("{tag}-s")));
+        let (shares, v) = service::initialise(&d.0, 2, 3, 1, &["vault.test".into()]).unwrap();
+        copy(&d.0, &d.1);
+        let store = Store::open(&d.1, v.root_public()).unwrap();
+        let fake = Fake(Arc::new(Mutex::new(Shared {
+            store,
+            mode: Mode::Up,
+        })));
+        (d, v, fake, shares)
+    }
+
+    fn n(s: &str) -> SecretName {
+        SecretName::new(s).unwrap()
+    }
+
+    fn root_of(v: &mut Vault) -> Option<SignedRoot> {
+        v.storage_mut().root().unwrap()
+    }
+
+    fn list_of(v: &mut Vault) -> Vec<(SecretName, u64)> {
+        v.storage_mut().list("").unwrap()
+    }
+
+    #[test]
+    fn every_write_reaches_the_standby_before_it_is_confirmed() {
+        let (_d, mut v, fake) = setup("write");
+        v.set_link(Box::new(fake.clone()));
+        for (i, s) in ["a", "b", "a"].iter().enumerate() {
+            v.put(&n(s), format!("v{i}").as_bytes(), NO_POLICY, 2)
+                .unwrap();
+            assert_eq!(fake.root(), root_of(&mut v));
+        }
+        assert_eq!(fake.list(), list_of(&mut v));
+    }
+
+    #[test]
+    fn no_standby_no_write_and_nothing_halts() {
+        let (_d, mut v, fake) = setup("down");
+        v.set_link(Box::new(fake.clone()));
+        v.put(&n("a"), b"one", NO_POLICY, 2).unwrap();
+        let before = root_of(&mut v);
+        fake.set(Mode::Down);
+        assert_eq!(
+            v.put(&n("b"), b"two", NO_POLICY, 3),
+            Err(ServiceError::StandbyUnavailable)
+        );
+        assert!(!v.is_halted());
+        assert_eq!(root_of(&mut v), before);
+        // Lost at the record itself, after the primary appended it: the
+        // primary undoes its append; nothing halts.
+        fake.set(Mode::LoseAppends);
+        assert_eq!(
+            v.put(&n("b"), b"two", NO_POLICY, 3),
+            Err(ServiceError::StandbyUnavailable)
+        );
+        assert!(!v.is_halted());
+        assert_eq!(root_of(&mut v), before);
+        let t = v.storage_mut().tree_state().unwrap();
+        assert_eq!(Some(t.tree_size), before.as_ref().map(|r| r.body.tree_size));
+        fake.set(Mode::Up);
+        v.put(&n("b"), b"two", NO_POLICY, 3).unwrap();
+        assert_eq!(fake.root(), root_of(&mut v));
+        assert!(v.get(&n("b"), None).is_ok());
+    }
+
+    #[test]
+    fn a_lost_root_is_caught_up_by_the_next_write() {
+        let (_d, mut v, fake) = setup("lostroot");
+        v.set_link(Box::new(fake.clone()));
+        fake.set(Mode::LoseRoots);
+        // Confirmed: both hold the record; the standby lacks the root.
+        v.put(&n("a"), b"one", NO_POLICY, 2).unwrap();
+        assert_ne!(fake.root(), root_of(&mut v));
+        fake.set(Mode::Up);
+        v.put(&n("b"), b"two", NO_POLICY, 3).unwrap();
+        assert_eq!(fake.root(), root_of(&mut v));
+        assert_eq!(fake.list(), list_of(&mut v));
+    }
+
+    #[test]
+    fn a_standby_behind_is_caught_up_and_one_ahead_refuses_writes() {
+        let (d, mut v, fake, shares) = setup_shares("behind");
+        // Writes before the standby was linked.
+        for s in ["a", "b", "c"] {
+            v.put(&n(s), b"x", NO_POLICY, 2).unwrap();
+        }
+        v.set_link(Box::new(fake.clone()));
+        v.put(&n("d"), b"y", NO_POLICY, 3).unwrap();
+        assert_eq!(fake.root(), root_of(&mut v));
+        assert_eq!(fake.list(), list_of(&mut v));
+        // The primary restored from an older copy: the standby is ahead.
+        let old = tmp("old");
+        copy(&d.0, &old);
+        v.put(&n("e"), b"z", NO_POLICY, 4).unwrap();
+        drop(v);
+        let mut sv = service::SealedVault::open(&old).unwrap();
+        sv.submit(shares[0].as_slice()).unwrap();
+        sv.submit(shares[1].as_slice()).unwrap();
+        let mut rolled = sv.unseal().map_err(|e| e.1).unwrap();
+        rolled.set_link(Box::new(fake.clone()));
+        let ahead = fake.root();
+        assert_eq!(
+            rolled.put(&n("f"), b"over", NO_POLICY, 5),
+            Err(ServiceError::RolledBack)
+        );
+        assert_eq!(fake.root(), ahead, "the standby is never written over");
+        drop(rolled);
+        std::fs::remove_dir_all(&old).unwrap();
+    }
+
+    #[test]
+    fn standing_compares_counters_and_roots() {
+        let (_d, mut v, _fake) = setup("standing");
+        let r1 = root_of(&mut v);
+        v.put(&n("a"), b"x", NO_POLICY, 2).unwrap();
+        let r2 = root_of(&mut v);
+        assert_eq!(standing(r2.as_ref(), r2.as_ref()), Standing::Current);
+        assert_eq!(standing(r1.as_ref(), r2.as_ref()), Standing::Ahead);
+        assert!(matches!(
+            standing(r2.as_ref(), r1.as_ref()),
+            Standing::Behind { .. }
+        ));
+        assert_eq!(standing(r2.as_ref(), None), Standing::Behind { from: 0 });
+        // Same counter, another root: two histories.
+        let (_d2, mut w, _f2) = setup("standing2");
+        w.put(&n("b"), b"x", NO_POLICY, 2).unwrap();
+        let other = root_of(&mut w);
+        assert_eq!(standing(r2.as_ref(), other.as_ref()), Standing::Diverged);
+    }
+}

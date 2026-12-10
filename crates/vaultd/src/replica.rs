@@ -123,3 +123,134 @@ pub fn is_repl_msg(req: &VaultMsg) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+// ---- the primary's side ----
+
+/// The primary's link to its standby: one replication request, its
+/// reply. `Err` when the standby can't be reached (the write then fails:
+/// no standby, no write).
+pub trait Link: core::fmt::Debug {
+    /// Send `req`, return the standby's reply.
+    ///
+    /// # Errors
+    /// The standby can't be reached.
+    fn call(&mut self, req: &VaultMsg) -> Result<VaultMsg, LinkDown>;
+}
+
+/// A primary's link and whether the standby is known to hold our
+/// committed root.
+#[derive(Debug)]
+pub struct Linked {
+    pub link: Box<dyn Link + Send>,
+    pub current: bool,
+}
+
+/// The standby can't be reached, or answered nonsense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkDown;
+
+/// What the standby said about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub tree_size: u64,
+    pub merkle_root: [u8; 32],
+    /// Its committed root, verified against the root key (`None` before
+    /// the first).
+    pub root: Option<SignedRoot>,
+}
+
+/// A request id for replication (the standby doesn't keep them).
+fn rid() -> [u8; 16] {
+    crypto::rng::array()
+}
+
+/// Send `req` and read a `REPL_STATE` back; an error reply or any other
+/// message is [`LinkDown`].
+///
+/// # Errors
+/// [`LinkDown`].
+pub fn call_state(
+    link: &mut dyn Link,
+    req: &VaultMsg,
+    root_pk: &crypto::sign::DualPublicKey,
+) -> Result<Seen, LinkDown> {
+    match link.call(req)? {
+        VaultMsg::ReplState(s) => {
+            let root = if s.root.is_empty() {
+                None
+            } else {
+                let r = SignedRoot::decode(&s.root).map_err(|_| LinkDown)?;
+                r.verify(root_pk).map_err(|_| LinkDown)?;
+                Some(r)
+            };
+            Ok(Seen {
+                tree_size: s.tree_size,
+                merkle_root: s.merkle_root,
+                root,
+            })
+        }
+        _ => Err(LinkDown),
+    }
+}
+
+/// `REPL_HELLO`.
+#[must_use]
+pub fn hello() -> VaultMsg {
+    VaultMsg::ReplHello(proto::vault::ReplHello { request_id: rid() })
+}
+
+/// `REPL_APPEND`.
+#[must_use]
+pub fn append_msg(index: u64, rec: &Record, catchup: bool) -> VaultMsg {
+    VaultMsg::ReplAppend(proto::vault::ReplAppend {
+        request_id: rid(),
+        index,
+        catchup,
+        record: rec.encode(),
+    })
+}
+
+/// `REPL_ROOT`.
+#[must_use]
+pub fn root_msg(phase: ReplPhase, root: &SignedRoot) -> VaultMsg {
+    VaultMsg::ReplRoot(proto::vault::ReplRoot {
+        request_id: rid(),
+        phase,
+        root: root.encode(),
+    })
+}
+
+/// Where the standby stands against the primary's committed root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Same root (a pending record there is dropped by the next write).
+    Current,
+    /// Behind: catch it up from its committed size.
+    Behind { from: u64 },
+    /// It holds a newer root than ours: we were rolled back.
+    Ahead,
+    /// Same counter, different root: two histories. Never written over.
+    Diverged,
+}
+
+/// Compare the standby's root with ours.
+#[must_use]
+pub fn standing(ours: Option<&SignedRoot>, theirs: Option<&SignedRoot>) -> Standing {
+    let (oc, tc) = (
+        ours.map_or(0, |r| r.body.counter),
+        theirs.map_or(0, |r| r.body.counter),
+    );
+    if tc > oc {
+        return Standing::Ahead;
+    }
+    if tc == oc {
+        return if ours == theirs {
+            Standing::Current
+        } else {
+            Standing::Diverged
+        };
+    }
+    Standing::Behind {
+        from: theirs.map_or(0, |r| r.body.tree_size),
+    }
+}

@@ -73,6 +73,12 @@ pub enum ServiceError {
     RolledBack,
     /// Unseal refused: no rollback witness reachable or configured.
     NoWitness,
+    /// The standby can't be reached or didn't confirm: no standby, no
+    /// write (the write was undone; nothing halted).
+    StandbyUnavailable,
+    /// The standby holds a different history at our counter: it is never
+    /// written over; the operator decides (runbook).
+    StandbyDiverged,
 }
 
 impl fmt::Display for ServiceError {
@@ -89,6 +95,8 @@ impl fmt::Display for ServiceError {
             Self::AdminAuth => f.write_str("admin signature rejected"),
             Self::RolledBack => f.write_str("a rollback witness has seen a newer root"),
             Self::NoWitness => f.write_str("no rollback witness reachable"),
+            Self::StandbyUnavailable => f.write_str("the standby did not confirm the write"),
+            Self::StandbyDiverged => f.write_str("the standby holds a different history"),
         }
     }
 }
@@ -458,6 +466,9 @@ pub struct Vault<S: Storage = Store> {
     new_roots: Vec<SignedRoot>,
     /// A standby: applies replication, serves no secrets (M6 piece 3).
     standby: bool,
+    /// A primary's link to its standby (`-R`): every write goes there
+    /// before the root is signed.
+    link: Option<crate::replica::Linked>,
 }
 
 /// Signed one-admin requests remembered per freshness window.
@@ -474,6 +485,7 @@ impl<S: Storage> Vault<S> {
             recent: Vec::new(),
             new_roots: Vec::new(),
             standby: false,
+            link: None,
         }
     }
 
@@ -590,6 +602,98 @@ impl<S: Storage> Vault<S> {
     #[must_use]
     pub fn is_standby(&self) -> bool {
         self.standby
+    }
+
+    /// Replicate every write to a standby over `link` (M6 piece 3).
+    pub fn set_link(&mut self, link: Box<dyn crate::replica::Link + Send>) {
+        self.link = Some(crate::replica::Linked {
+            link,
+            current: false,
+        });
+    }
+
+    /// Bring the standby to our committed root, unless it is known to be
+    /// there: hello, then a catch-up if it is behind.
+    ///
+    /// # Errors
+    /// [`ServiceError::StandbyUnavailable`], [`ServiceError::StandbyDiverged`],
+    /// or [`ServiceError::RolledBack`] if the standby holds a newer root.
+    fn sync_standby(&mut self) -> Result<()> {
+        use crate::replica::{Standing, append_msg, call_state, hello, root_msg, standing};
+        use proto::vault::ReplPhase;
+        let Some(linked) = self.link.as_mut() else {
+            return Ok(());
+        };
+        if linked.current {
+            return Ok(());
+        }
+        let link = linked.link.as_mut();
+        let pk = self.keeper.root_public().clone();
+        let down = |_| ServiceError::StandbyUnavailable;
+        let seen = call_state(link, &hello(), &pk).map_err(down)?;
+        let ours = self.store.root()?;
+        match standing(ours.as_ref(), seen.root.as_ref()) {
+            Standing::Current => {}
+            Standing::Ahead => return Err(ServiceError::RolledBack),
+            Standing::Diverged => return Err(ServiceError::StandbyDiverged),
+            Standing::Behind { from } => {
+                let ours = ours.ok_or(ServiceError::Store(StoreError::Corrupt))?;
+                call_state(link, &root_msg(ReplPhase::CatchupBegin, &ours), &pk).map_err(down)?;
+                for i in from..ours.body.tree_size {
+                    let rec = self.store.record(i)?;
+                    call_state(link, &append_msg(i, &rec, true), &pk).map_err(down)?;
+                }
+                let done = call_state(link, &root_msg(ReplPhase::CatchupFinish, &ours), &pk)
+                    .map_err(down)?;
+                if done.root.as_ref() != Some(&ours) {
+                    return Err(ServiceError::StandbyDiverged);
+                }
+            }
+        }
+        if let Some(l) = self.link.as_mut() {
+            l.current = true;
+        }
+        Ok(())
+    }
+
+    /// Write-path step 5: the standby appends the record and must answer
+    /// the same tree as ours.
+    fn standby_append(
+        &mut self,
+        index: u64,
+        rec: &Record,
+        next: &crate::ledger::Next,
+    ) -> Result<()> {
+        let Some(link) = self.link.as_mut().map(|l| l.link.as_mut()) else {
+            return Ok(());
+        };
+        let pk = self.keeper.root_public().clone();
+        let msg = crate::replica::append_msg(index, rec, false);
+        match crate::replica::call_state(link, &msg, &pk) {
+            Ok(s)
+                if s.tree_size == next.tree_size()
+                    && crypto::ct_eq(&s.merkle_root, &next.merkle_root()) =>
+            {
+                Ok(())
+            }
+            _ => Err(ServiceError::StandbyUnavailable),
+        }
+    }
+
+    /// After the local commit: the root to the standby. If it doesn't
+    /// arrive, the standby holds the record pending and the next write's
+    /// hello catches it up.
+    fn standby_root(&mut self, root: &SignedRoot) {
+        let Some(linked) = self.link.as_mut() else {
+            return;
+        };
+        let link = linked.link.as_mut();
+        let pk = self.keeper.root_public().clone();
+        let msg = crate::replica::root_msg(proto::vault::ReplPhase::Commit, root);
+        match crate::replica::call_state(link, &msg, &pk) {
+            Ok(s) if s.root.as_ref() == Some(root) => {}
+            _ => linked.current = false,
+        }
     }
 
     /// The store, for a standby's replication. After a root commits, call
@@ -715,6 +819,8 @@ impl<S: Storage> Vault<S> {
         // the store is only cross-checked against it.
         let next = self.ledger.next(rec)?;
         let counter = self.ledger.next_counter()?;
+        // No standby, no write: refused before anything is written.
+        self.sync_standby()?;
         let index = match self.store.append(rec) {
             Ok(i) => i,
             // Refused before anything was written: not fatal.
@@ -752,6 +858,9 @@ impl<S: Storage> Vault<S> {
             {
                 return Err(corrupt());
             }
+            // Step 5: the standby has it too, with the same tree.
+            self.standby_append(index, rec, &next)?;
+            crate::failpoint("write.after_standby");
             // Step 6: sign and commit the new root.
             let root = self.keeper.sign_root(RootBody {
                 tree_size: next.tree_size(),
@@ -762,12 +871,28 @@ impl<S: Storage> Vault<S> {
             crate::failpoint("write.after_sign");
             self.store.commit_root(&root)?;
             crate::failpoint("write.after_commit");
+            self.standby_root(&root);
             self.new_roots.push(root);
             Ok(())
         })();
-        if let Err(e) = after_append {
-            self.halted = true;
-            return Err(e);
+        match after_append {
+            // The standby didn't confirm, before any root was signed: undo
+            // the append here and refuse the write; nothing halts.
+            Err(ServiceError::StandbyUnavailable) => {
+                if let Some(l) = self.link.as_mut() {
+                    l.current = false;
+                }
+                if let Err(e) = self.store.discard_pending() {
+                    self.halted = true;
+                    return Err(e.into());
+                }
+                return Err(ServiceError::StandbyUnavailable);
+            }
+            Err(e) => {
+                self.halted = true;
+                return Err(e);
+            }
+            Ok(()) => {}
         }
         self.ledger.apply(next, counter);
         Ok(rec.version())

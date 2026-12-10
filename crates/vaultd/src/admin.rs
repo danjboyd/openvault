@@ -68,6 +68,7 @@ fn code_for(e: ServiceError) -> ErrorCode {
         ServiceError::NotInitialised => ErrorCode::SEALED,
         ServiceError::RolledBack => ErrorCode::ROLLED_BACK,
         ServiceError::NoWitness => ErrorCode::NO_WITNESS,
+        ServiceError::StandbyUnavailable | ServiceError::StandbyDiverged => ErrorCode::UNAVAILABLE,
         _ => ErrorCode::INTERNAL,
     }
 }
