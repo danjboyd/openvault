@@ -621,20 +621,47 @@ behind its seam until the owner decides otherwise.
      op ID, name, version). The m2 smoke now runs with `-g` and
      collects one, checking that another admin can't and that it can't be
      collected twice.
-  6. Receipts: every `ADMIN_OK` from an unsealed vault carries the
-     keeper's dual signature (root signing key, label `admin-receipt`)
-     over `"openvault/receipt/v1" | SHA-512/256(request frame)`. The
-     encoding is canonical, so the keeper re-encodes what it decoded, and
-     vaultctl hashes what it sent. vaultctl checks this on every `ok`
-     against the pinned root key, and otherwise reports that the operation
-     is not done. This covers put, rotate, revoke, enroll approve, EK CA
-     push and approvals: a frontend can't drop, change or fake one and
-     still show success. It is simpler than the plan's per-kind bodies, and
-     covers more. Replies that return data (`list`, `status`, `ops`,
-     enrollment lists) are not signed: they are read-only, and approval
-     already checks the record itself.
+  6. Receipts (revised after review, below): `ADMIN_OK`,
+     `ADMIN_PENDING_OP`, `ADMIN_STATUS_INFO` and `ADMIN_SECRET_VALUE` from an
+     unsealed vault carry the keeper's dual signature (root signing key,
+     label `admin-receipt`) over `"openvault/receipt/v2" |
+     SHA-512/256(request frame) | SHA-512/256(reply frame, receipt empty)`.
+     Encodings are canonical. vaultctl checks the receipt on every such
+     reply and otherwise reports the operation as not done. The one
+     exception is a status from a sealed vault, which has no signing key
+     yet and is shown as unconfirmed. Lists and `ERROR` replies are
+     unsigned: a compromised frontend can still make a success look like a
+     failure, or hide list entries, but it can't fake a success.
   7. Not covered: names and versions stay visible to the frontend, which
      routes by them.
+  8. **Independent review (2026-12-10) and fixes.** The review found:
+     - (a) A forged break-glass value: the reply key is public, so the
+       frontend could seal its own value to it. Fixed by the receipt on
+       `ADMIN_SECRET_VALUE`, which covers the sealed reply.
+     - (b) `put`, `rotate`, `revoke` and `enroll` had no admin signature,
+       only the frontend's word about the TLS identity, and `keeper.pub` is
+       public. Fixed: they now carry the admin's signature (label
+       `admin-request`) over `"openvault/admin-request/v1" |
+       SHA-512/256(request frame, signature empty)`. The keeper checks it
+       (listed admin, issued within 5 minutes) and refuses a request ID it
+       has seen within the window.
+     - (c) A rotate could be relabelled as a put, losing the `INVALIDATE`.
+       The seal context now names `put` or `rotate`.
+     - (d) `PENDING_OP` and unseal `STATUS_INFO` were unsigned: covered by
+       item 6.
+     - (e) Shares could be replayed within one keeper start. Each sealed
+       share is now accepted once (by request ID, at most 1024 per start),
+       and a bad share or a failed unseal renews the nonce.
+     - (f) Forged shares can still disrupt an unseal: the unseal key is
+       public, so sealing gives confidentiality, not authenticity. Accepted:
+       a denial of service only, fixed by restarting the keeper.
+     - (g) A break-glass read is now read before it is consumed, and an
+       empty value is refused without consuming it.
+     - (h) A receipt signing failure no longer turns a committed write into
+       an error. The receipt is left empty, and vaultctl says "not
+       confirmed".
+     - (i) The unseal seed is wiped after use in the keeper.
+     - (j) vaultctl refuses to guess `keeper.pub` when no CA path is given.
 - **N27. Admin key seam (M3 step 7, 2026-12-10).** vaultctl reaches the
   admin key only through `AdminSigner` (`crates/vaultctl/src/signer.rs`).
   It has two methods: sign an operation, and open the TLS connection as

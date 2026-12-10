@@ -608,9 +608,14 @@ pub fn collect<S: Storage>(
     if who.cert != p.requester_cert || who.name != p.requested_by {
         return Err(ServiceError::AdminAuth);
     }
-    // Once: consumed before the value leaves.
+    // Read first, so a failed read doesn't consume the approval; then
+    // consumed before the value leaves (once).
+    let s = v.get(want, *version)?;
+    if s.value.is_empty() {
+        return Err(ServiceError::NotFound);
+    }
     v.delete(&rec, now)?;
-    v.get(want, *version)
+    Ok(s)
 }
 
 /// See `crate::fuzzing::pending_record`: true unless a record decodes but

@@ -136,12 +136,24 @@ impl<S: Storage> State<S> {
     /// [`Self::admin_inner`], then the keeper signs a receipt into every
     /// `ADMIN_OK` while unsealed (N26).
     fn admin(&mut self, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
-        let copy = req.clone();
+        let mut copy = req.clone();
+        // One-admin requests that act at once carry the admin's own
+        // signature, so the frontend can't make them up (N26.8).
+        if crate::adminseal::auth_mut(&mut copy).is_some()
+            && let Self::Unsealed(v, _) = self
+            && let Err(e) = v.check_signed_request(&req, now)
+        {
+            return (err(*req.request_id(), code_for(e)), Vec::new());
+        }
         let (mut reply, pushes) = self.admin_inner(req, now);
-        if let (VaultMsg::AdminOk(ok), Self::Unsealed(v, _)) = (&mut reply, &*self) {
-            match v.sign_receipt(&copy) {
-                Ok(r) => ok.receipt = r,
-                Err(_) => return (err(ok.request_id, ErrorCode::INTERNAL), pushes),
+        if let Self::Unsealed(v, _) = &*self
+            && crate::adminseal::receipt_mut(&mut reply).is_some()
+        {
+            // A signing failure leaves the receipt empty: vaultctl then
+            // reports the outcome as unconfirmed, not as a failure.
+            let sig = v.sign_receipt(&copy, &reply).unwrap_or_default();
+            if let Some(slot) = crate::adminseal::receipt_mut(&mut reply) {
+                *slot = sig;
             }
         }
         (reply, pushes)
@@ -172,13 +184,13 @@ impl<S: Storage> State<S> {
             VaultMsg::AdminStatus(m) => self.status(m.request_id),
             VaultMsg::AdminUnseal(m) => self.unseal(m.request_id, m.kind, m.material.expose()),
             VaultMsg::AdminPut(m) => self.with_vault(rid, |v, _| {
-                let value = v.open_put(&rid, &m.name, m.value.expose())?;
+                let value = v.open_put(&rid, &m.name, m.value.expose(), false)?;
                 v.put(&m.name, value.as_slice(), NO_POLICY, now)
                     .map(|_| ok_reply(rid))
             }),
             VaultMsg::AdminRotate(m) => {
                 let r = self.with_vault(rid, |v, _| {
-                    let value = v.open_put(&rid, &m.name, m.value.expose())?;
+                    let value = v.open_put(&rid, &m.name, m.value.expose(), true)?;
                     v.put(&m.name, value.as_slice(), NO_POLICY, now)
                         .map(|_| ok_reply(rid))
                 });
@@ -286,6 +298,7 @@ impl<S: Storage> State<S> {
                         name: m.name.clone(),
                         version: s.version,
                         value: SecretBytes::from_slice(&sealed),
+                        receipt: Vec::new(),
                     }))
                 }
             }),
@@ -469,6 +482,7 @@ impl<S: Storage> State<S> {
             counter,
             last_scrub: 0,
             unseal_nonce,
+            receipt: Vec::new(),
         })
     }
 
@@ -485,7 +499,10 @@ impl<S: Storage> State<S> {
             Err(e) => return err(rid, code_for(e)),
         };
         match sv.submit(share.as_slice()) {
-            Err(e) => return err(rid, code_for(e)),
+            Err(e) => {
+                sv.renew_nonce();
+                return err(rid, code_for(e));
+            }
             Ok(Progress::NeedMore { .. }) => return self.status(rid),
             Ok(Progress::Ready) => {}
         }
@@ -498,7 +515,8 @@ impl<S: Storage> State<S> {
                 self.status(rid)
             }
             Err(b) => {
-                let (sv, e) = *b;
+                let (mut sv, e) = *b;
+                sv.renew_nonce();
                 *self = Self::Sealed(sv, agents);
                 err(rid, code_for(e))
             }
@@ -552,6 +570,7 @@ fn pending_op(request_id: [u8; 16], (op_id, expires_at): ([u8; 16], u64)) -> Vau
         request_id,
         op_id,
         expires_at,
+        receipt: Vec::new(),
     })
 }
 
@@ -657,7 +676,11 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines, reason = "one end-to-end scenario")]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        reason = "one end-to-end scenario"
+    )]
     fn sealed_refuses_then_unseals_then_serves() {
         let dir = tmp();
         let (shares, mut v) =
@@ -672,26 +695,40 @@ mod tests {
         let mut st = State::Sealed(SealedVault::open(&dir).unwrap(), Agents::new());
         let name = SecretName::new("a/b").unwrap();
         let kp = crate::adminseal::KeeperPub::load(&dir).unwrap();
-        let put = || {
-            VaultMsg::AdminPut(
-                crate::adminseal::put_message(&kp, [1; 16], name.clone(), b"v").unwrap(),
+        let put_as = |key: &[u8], cert: &[u8], rotate: bool| {
+            let m = crate::adminseal::put_message(
+                &kp,
+                crypto::rng::array(),
+                name.clone(),
+                b"v",
+                3,
+                rotate,
             )
+            .unwrap();
+            crate::adminseal::signed_with(key, cert, m).unwrap()
         };
+        let put = || put_as(&akey, &acert, false);
         assert!(
             matches!(st.handle("alice", put(), 2), VaultMsg::Error(e) if e.code == ErrorCode::SEALED)
         );
 
-        let State::Sealed(sv, _) = &st else {
-            panic!("not sealed")
+        let nonce = |st: &State| match st {
+            State::Sealed(sv, _) => sv.unseal_nonce(),
+            _ => panic!("not sealed"),
         };
-        let nonce = sv.unseal_nonce();
-        let unseal = |s: &[u8]| {
-            VaultMsg::AdminUnseal(
-                crate::adminseal::unseal_message(&kp, [2; 16], &nonce, s).unwrap(),
-            )
+        let unseal_with = |rid: [u8; 16], nonce: [u8; 16], s: &[u8]| {
+            VaultMsg::AdminUnseal(crate::adminseal::unseal_message(&kp, rid, &nonce, s).unwrap())
         };
+        let n0 = nonce(&st);
+        let m = unseal_with(crypto::rng::array(), n0, b"junk");
         assert!(
-            matches!(st.handle("alice", unseal(b"junk"), 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+            matches!(st.handle("alice", m, 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
+        // A bad share renews the nonce: shares sealed before it are refused.
+        assert_ne!(nonce(&st), n0);
+        let m = unseal_with(crypto::rng::array(), n0, shares[0].as_slice());
+        assert!(
+            matches!(st.handle("alice", m, 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
         // A share in plaintext, or sealed for another keeper start, is refused.
         let plain = VaultMsg::AdminUnseal(AdminUnseal {
@@ -708,32 +745,64 @@ mod tests {
         assert!(
             matches!(st.handle("alice", stale, 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
+        let first = unseal_with([3; 16], nonce(&st), shares[0].as_slice());
         assert!(
-            matches!(st.handle("alice", unseal(shares[0].as_slice()), 2), VaultMsg::AdminStatusInfo(s) if s.sealed)
+            matches!(st.handle("alice", first.clone(), 2), VaultMsg::AdminStatusInfo(s) if s.sealed)
         );
+        // The same sealed share again (a frontend replaying it) is refused.
         assert!(
-            matches!(st.handle("alice", unseal(shares[1].as_slice()), 2), VaultMsg::AdminStatusInfo(s) if !s.sealed)
+            matches!(st.handle("alice", first, 2), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
+        let second = unseal_with([4; 16], nonce(&st), shares[1].as_slice());
+        let done = st.handle("alice", second.clone(), 2);
+        assert!(matches!(&done, VaultMsg::AdminStatusInfo(s) if !s.sealed));
         assert!(st.is_unsealed());
-        // A put the frontend redirected to another name is refused.
-        let mut bad = crate::adminseal::put_message(&kp, [1; 16], name.clone(), b"v").unwrap();
+        // The unseal outcome comes with the keeper's receipt.
+        assert!(crate::adminseal::receipt_valid(&kp.root, &second, &done));
+
+        // A put the frontend redirected to another name is refused, even
+        // signed: the value is sealed for the name.
+        let VaultMsg::AdminPut(mut bad) =
+            crate::adminseal::put_message(&kp, [1; 16], name.clone(), b"v", 3, false).unwrap()
+        else {
+            panic!()
+        };
         bad.name = SecretName::new("a/c").unwrap();
+        let bad = crate::adminseal::signed_with(&akey, &acert, VaultMsg::AdminPut(bad)).unwrap();
         assert!(
-            matches!(st.handle("alice", VaultMsg::AdminPut(bad), 3), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+            matches!(st.handle("alice", bad, 3), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
+        // So is a rotate relabelled as a put (no INVALIDATE would follow).
+        let VaultMsg::AdminRotate(r) = put_as(&akey, &acert, true) else {
+            panic!()
+        };
+        let relabelled =
+            crate::adminseal::signed_with(&akey, &acert, VaultMsg::AdminPut(r)).unwrap();
+        assert!(
+            matches!(st.handle("alice", relabelled, 3), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
+        // An unsigned put (the frontend making one up) is refused.
+        let unsigned =
+            crate::adminseal::put_message(&kp, [5; 16], name.clone(), b"x", 3, false).unwrap();
+        assert!(
+            matches!(st.handle("alice", unsigned, 3), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
 
         // The keeper signs a receipt for exactly the request it carried out.
         let req = put();
-        let VaultMsg::AdminOk(ok) = st.handle("alice", req.clone(), 3) else {
-            panic!("put refused")
-        };
+        let ok = st.handle("alice", req.clone(), 3);
+        assert!(matches!(ok, VaultMsg::AdminOk(_)));
         assert!(crate::adminseal::receipt_valid(&kp.root, &req, &ok));
         assert!(!crate::adminseal::receipt_valid(&kp.root, &put(), &ok));
-        let forged = AdminOk {
-            request_id: [1; 16],
+        let forged = VaultMsg::AdminOk(AdminOk {
+            request_id: *req.request_id(),
             receipt: Vec::new(),
-        };
+        });
         assert!(!crate::adminseal::receipt_valid(&kp.root, &req, &forged));
+        // A replay of the signed put is refused.
+        assert!(
+            matches!(st.handle("alice", req, 3), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
+        );
         let op = Op::Get {
             name: name.clone(),
             version: None,
@@ -808,7 +877,12 @@ mod tests {
             st.handle("bob", collect(&bcert, &bkey), 4),
             VaultMsg::Error(e) if e.code == ErrorCode::DENIED
         ));
-        match st.handle("alice", collect(&acert, &akey), 4) {
+        let req = collect(&acert, &akey);
+        let answer = st.handle("alice", req.clone(), 4);
+        // The sealed value comes with the keeper's receipt, so a frontend
+        // can't substitute a value of its own sealed to the public reply key.
+        assert!(crate::adminseal::receipt_valid(&kp.root, &req, &answer));
+        match answer {
             VaultMsg::AdminSecretValue(s) => {
                 // Sealed to the one-time key: only the asking vaultctl opens it.
                 assert_ne!(s.value.expose(), b"v");

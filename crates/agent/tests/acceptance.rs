@@ -17,8 +17,8 @@ use openvault_agent::link::{self, Server};
 use openvault_agent::{Agent, AgentError, local};
 use proto::SecretName;
 use proto::vault::{
-    AdminApproveOp, AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AdminPut,
-    AdminSimple, ErrorCode, Tier, VaultMsg,
+    AdminApproveOp, AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AdminSimple,
+    ErrorCode, Tier, VaultMsg,
 };
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -49,8 +49,20 @@ fn admin_call(c: &mut Client, m: &VaultMsg) -> VaultMsg {
     c.call(m).unwrap()
 }
 
-fn put(k: &KeeperPub, rid: u8, name: &str, v: &[u8]) -> AdminPut {
-    vaultd::adminseal::put_message(k, [rid; 16], SecretName::new(name).unwrap(), v).unwrap()
+/// A sealed, signed put (or rotate) from the admin `(key, cert)`.
+fn put(
+    k: &KeeperPub,
+    (key, cert): (&[u8], &[u8]),
+    t: u64,
+    rotate: bool,
+    rid: u8,
+    name: &str,
+    v: &[u8],
+) -> VaultMsg {
+    let m =
+        vaultd::adminseal::put_message(k, [rid; 16], SecretName::new(name).unwrap(), v, t, rotate)
+            .unwrap();
+    vaultd::adminseal::signed_with(key, cert, m).unwrap()
 }
 
 #[test]
@@ -171,14 +183,14 @@ fn m2_acceptance() {
     assert!(matches!(
         admin_call(
             &mut admin,
-            &VaultMsg::AdminPut(put(&kp, 2, "app/key", b"v1"))
+            &put(&kp, (&akey, &acert), t, false, 2, "app/key", b"v1")
         ),
         VaultMsg::AdminOk(_)
     ));
     assert!(matches!(
         admin_call(
             &mut admin,
-            &VaultMsg::AdminPut(put(&kp, 3, "app/other", b"x"))
+            &put(&kp, (&akey, &acert), t, false, 3, "app/other", b"x")
         ),
         VaultMsg::AdminOk(_)
     ));
@@ -186,11 +198,18 @@ fn m2_acceptance() {
     // Enrollment: admin issues a code, the host submits keys, admin approves.
     let VaultMsg::AdminEnrollCode(code) = admin_call(
         &mut admin,
-        &VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
-            request_id: [4; 16],
-            hostname: "web01".into(),
-            max_tier: Tier::T3,
-        }),
+        &vaultd::adminseal::signed_with(
+            &akey,
+            &acert,
+            VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
+                request_id: [4; 16],
+                hostname: "web01".into(),
+                max_tier: Tier::T3,
+                issued_at: t,
+                auth: vaultd::adminseal::unsigned(),
+            }),
+        )
+        .unwrap(),
     ) else {
         panic!("no enrollment code");
     };
@@ -298,7 +317,7 @@ fn m2_acceptance() {
     assert!(matches!(
         admin_call(
             &mut admin,
-            &VaultMsg::AdminRotate(put(&kp, 6, "app/key", b"v2"))
+            &put(&kp, (&akey, &acert), t, true, 6, "app/key", b"v2")
         ),
         VaultMsg::AdminOk(_)
     ));
@@ -311,10 +330,17 @@ fn m2_acceptance() {
     assert!(matches!(
         admin_call(
             &mut admin,
-            &VaultMsg::AdminEnrollRevoke(AdminById {
-                request_id: [7; 16],
-                id: code.enrollment_id,
-            })
+            &vaultd::adminseal::signed_with(
+                &akey,
+                &acert,
+                VaultMsg::AdminEnrollRevoke(AdminById {
+                    request_id: [7; 16],
+                    id: code.enrollment_id,
+                    issued_at: t,
+                    auth: vaultd::adminseal::unsigned(),
+                }),
+            )
+            .unwrap()
         ),
         VaultMsg::AdminOk(_)
     ));

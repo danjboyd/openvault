@@ -22,7 +22,7 @@
 
 use crypto::e2e::{self, PUBLIC_KEY_LEN};
 use crypto::sign::{self as dsign, DUAL_PUBLIC_LEN, DualPublicKey, DualSignature};
-use proto::vault::{AdminOk, AdminPut, AdminUnseal, UnsealKind, VaultMsg};
+use proto::vault::{AdminAuth, AdminPut, AdminUnseal, UnsealKind, VaultMsg};
 use proto::{SecretBytes, SecretName};
 
 /// The pinned public keys, in the data directory and `init -o`'s output.
@@ -106,12 +106,14 @@ fn info(purpose: &[u8], rid: &[u8; 16], fields: &[&[u8]]) -> Result<Vec<u8>, cry
     Ok(out)
 }
 
-/// Context for a `put` or `rotate` value.
+/// Context for a `put` or `rotate` value. The two differ, so the frontend
+/// can't turn a rotate (which pushes `INVALIDATE`) into a put.
 ///
 /// # Errors
 /// Never for valid names.
-pub fn put_info(rid: &[u8; 16], name: &SecretName) -> Result<Vec<u8>, crypto::Error> {
-    info(b"put", rid, &[name.as_str().as_bytes()])
+pub fn put_info(rid: &[u8; 16], name: &SecretName, rotate: bool) -> Result<Vec<u8>, crypto::Error> {
+    let purpose: &[u8] = if rotate { b"rotate" } else { b"put" };
+    info(purpose, rid, &[name.as_str().as_bytes()])
 }
 
 /// Context for an unseal share, bound to the keeper's current unseal nonce.
@@ -140,7 +142,8 @@ pub fn get_info(
     )
 }
 
-/// An `ADMIN_PUT` (or `ADMIN_ROTATE`) body with `value` sealed to `k`.
+/// An `ADMIN_PUT` (or, with `rotate`, `ADMIN_ROTATE`) with `value` sealed
+/// to `k`, issued at `issued_at`, not yet signed ([`sign_request`]).
 ///
 /// # Errors
 /// As [`seal`].
@@ -149,13 +152,78 @@ pub fn put_message(
     request_id: [u8; 16],
     name: SecretName,
     value: &[u8],
-) -> Result<AdminPut, crypto::Error> {
-    let sealed = seal(&k.admin, &put_info(&request_id, &name)?, value)?;
-    Ok(AdminPut {
+    issued_at: u64,
+    rotate: bool,
+) -> Result<VaultMsg, crypto::Error> {
+    let sealed = seal(&k.admin, &put_info(&request_id, &name, rotate)?, value)?;
+    let m = AdminPut {
         request_id,
         name,
         value: SecretBytes::from_slice(&sealed),
+        issued_at,
+        auth: unsigned(),
+    };
+    Ok(if rotate {
+        VaultMsg::AdminRotate(m)
+    } else {
+        VaultMsg::AdminPut(m)
     })
+}
+
+/// An empty [`AdminAuth`], filled in by [`sign_request`].
+#[must_use]
+pub fn unsigned() -> AdminAuth {
+    AdminAuth {
+        cert_der: Vec::new(),
+        signature: Vec::new(),
+    }
+}
+
+/// Label for an admin's signature over a request ([`request_message`]).
+pub const REQUEST_LABEL: &str = "admin-request";
+
+/// The admin signature of requests that act at once with one admin: `put`,
+/// `rotate`, `revoke` and `enroll`. Without it, a compromised frontend could
+/// make such requests itself (`keeper.pub` is public, so it can seal).
+#[must_use]
+pub fn auth_mut(req: &mut VaultMsg) -> Option<(&mut AdminAuth, u64)> {
+    match req {
+        VaultMsg::AdminPut(m) | VaultMsg::AdminRotate(m) => Some((&mut m.auth, m.issued_at)),
+        VaultMsg::AdminEnrollBegin(m) => Some((&mut m.auth, m.issued_at)),
+        VaultMsg::AdminEnrollRevoke(m) => Some((&mut m.auth, m.issued_at)),
+        _ => None,
+    }
+}
+
+/// What the admin signs: `"openvault/admin-request/v1" | SHA-512/256(the
+/// request frame with an empty signature)`. It covers the type, request ID,
+/// time and every field, sealed value included.
+///
+/// # Errors
+/// A request of another type, or one that doesn't encode.
+pub fn request_message(req: &VaultMsg) -> Result<Vec<u8>, crypto::Error> {
+    let mut bare = req.clone();
+    *auth_mut(&mut bare).ok_or(crypto::Error::InvalidInput)?.0 = unsigned();
+    let frame = bare
+        .encode_frame()
+        .map_err(|_| crypto::Error::InvalidInput)?;
+    let mut m = b"openvault/admin-request/v1".to_vec();
+    m.extend_from_slice(&crypto::hash::sha512_256(&[&frame]));
+    Ok(m)
+}
+
+/// Sign `req` in place with `sign(label, message)`.
+///
+/// # Errors
+/// A request of another type, or `sign`'s error.
+pub fn sign_request<E: From<crypto::Error>>(
+    req: &mut VaultMsg,
+    sign: impl FnOnce(&str, &[u8]) -> Result<AdminAuth, E>,
+) -> Result<(), E> {
+    let msg = request_message(req)?;
+    let auth = sign(REQUEST_LABEL, &msg)?;
+    *auth_mut(req).ok_or(crypto::Error::InvalidInput)?.0 = auth;
+    Ok(())
 }
 
 /// An `ADMIN_UNSEAL` with `share` sealed to `k` and the keeper's `nonce`
@@ -180,30 +248,73 @@ pub fn unseal_message(
 /// Label for keeper receipts, signed with the root signing key.
 pub const RECEIPT_LABEL: &str = "admin-receipt";
 
-/// What a receipt signs: the SHA-512/256 of the request frame exactly as
-/// the keeper decoded it (the encoding is canonical), so vaultctl, which
-/// knows what it sent, learns that the keeper itself carried out *that*
-/// request. A frontend that drops, changes or fakes the request can't
-/// produce one.
+/// [`sign_request`] with a software admin key (PKCS#8) and its
+/// certificate: tests, and callers without an `AdminSigner`.
 ///
 /// # Errors
-/// A request that doesn't encode (never for one that was decoded).
-pub fn receipt_message(request: &VaultMsg) -> Result<Vec<u8>, crypto::Error> {
-    let frame = request
+/// A request of another type, or a bad key.
+pub fn signed_with(
+    key_pkcs8: &[u8],
+    cert_der: &[u8],
+    mut req: VaultMsg,
+) -> Result<VaultMsg, crypto::Error> {
+    sign_request(&mut req, |label, msg| {
+        crate::adminsig::sign(key_pkcs8, cert_der, label, msg)
+    })?;
+    Ok(req)
+}
+
+/// The receipt field of the replies that carry one: `ADMIN_OK`,
+/// `ADMIN_PENDING_OP`, `ADMIN_STATUS_INFO` and `ADMIN_SECRET_VALUE`.
+/// Lists and errors carry none.
+#[must_use]
+pub fn receipt_mut(reply: &mut VaultMsg) -> Option<&mut Vec<u8>> {
+    match reply {
+        VaultMsg::AdminOk(m) => Some(&mut m.receipt),
+        VaultMsg::AdminPendingOp(m) => Some(&mut m.receipt),
+        VaultMsg::AdminStatusInfo(m) => Some(&mut m.receipt),
+        VaultMsg::AdminSecretValue(m) => Some(&mut m.receipt),
+        _ => None,
+    }
+}
+
+/// What a receipt signs: `"openvault/receipt/v2" | SHA-512/256(request
+/// frame) | SHA-512/256(reply frame with an empty receipt)`. Encodings are
+/// canonical, so vaultctl, which knows what it sent, learns that the keeper
+/// itself carried out *that* request and gave *this* answer (a pending
+/// operation's ID, the unseal outcome, a sealed break-glass value). A
+/// frontend that drops, changes or fakes either can't produce one.
+///
+/// # Errors
+/// A reply without a receipt field, or a frame that doesn't encode.
+pub fn receipt_message(request: &VaultMsg, reply: &VaultMsg) -> Result<Vec<u8>, crypto::Error> {
+    let bad = |_| crypto::Error::InvalidInput;
+    let mut bare = reply.clone();
+    receipt_mut(&mut bare)
+        .ok_or(crypto::Error::InvalidInput)?
+        .clear();
+    let mut m = b"openvault/receipt/v2".to_vec();
+    m.extend_from_slice(&crypto::hash::sha512_256(&[&request
         .encode_frame()
-        .map_err(|_| crypto::Error::InvalidInput)?;
-    let mut m = b"openvault/receipt/v1".to_vec();
-    m.extend_from_slice(&crypto::hash::sha512_256(&[&frame]));
+        .map_err(bad)?]));
+    m.extend_from_slice(&crypto::hash::sha512_256(&[&bare
+        .encode_frame()
+        .map_err(bad)?]));
     Ok(m)
 }
 
-/// Whether `ok` carries the keeper's receipt for `request`.
+/// Whether `reply` carries the keeper's receipt for `request`.
 #[must_use]
-pub fn receipt_valid(root: &DualPublicKey, request: &VaultMsg, ok: &AdminOk) -> bool {
-    let (Ok(msg), Ok(sig)) = (receipt_message(request), DualSignature::decode(&ok.receipt)) else {
+pub fn receipt_valid(root: &DualPublicKey, request: &VaultMsg, reply: &VaultMsg) -> bool {
+    let mut r = reply.clone();
+    let Some(sig) = receipt_mut(&mut r).map(|s| DualSignature::decode(s)) else {
         return false;
     };
-    ok.request_id == *request.request_id() && dsign::verify(root, RECEIPT_LABEL, &msg, &sig).is_ok()
+    let (Ok(msg), Ok(sig)) = (receipt_message(request, reply), sig) else {
+        return false;
+    };
+    reply.request_id() == request.request_id()
+        && dsign::verify(root, RECEIPT_LABEL, &msg, &sig).is_ok()
 }
 
 /// Seal `plaintext` to one of the pinned keys under `info`.
@@ -247,11 +358,12 @@ mod tests {
     #[test]
     fn contexts_differ_by_purpose_request_and_field() {
         let n = SecretName::new("a").unwrap();
-        let a = put_info(&[1; 16], &n).unwrap();
-        assert_ne!(a, put_info(&[2; 16], &n).unwrap());
+        let a = put_info(&[1; 16], &n, false).unwrap();
+        assert_ne!(a, put_info(&[2; 16], &n, false).unwrap());
+        assert_ne!(a, put_info(&[1; 16], &n, true).unwrap());
         assert_ne!(
             a,
-            put_info(&[1; 16], &SecretName::new("b").unwrap()).unwrap()
+            put_info(&[1; 16], &SecretName::new("b").unwrap(), false).unwrap()
         );
         assert_ne!(a, unseal_info(&[1; 16], &[0; 16]).unwrap());
     }

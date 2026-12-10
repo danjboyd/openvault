@@ -712,6 +712,9 @@ mod tests {
             service::initialise(&dir, 2, 3, now, &["vault.test".to_string()]).unwrap();
         let mut vault = vault;
         vault.set_admin_get(true);
+        // The TLS certificate comes from a test CA; requests are signed with
+        // a certificate from the vault's own CA, which the keeper checks.
+        let signer_cert = vault.issue_admin("alice", &spki, now).unwrap();
         let state = Arc::new(Mutex::new(State::Unsealed(
             vault,
             crate::agents::Agents::new(),
@@ -733,15 +736,20 @@ mod tests {
         let mut c = Client::connect(TcpStream::connect(addr).unwrap(), ccfg, "vault.test").unwrap();
         assert_eq!(c.kx_group(), Some(rustls::NamedGroup::X25519MLKEM768));
         let name = SecretName::new("svc/token").unwrap();
-        let put = VaultMsg::AdminPut(
+        let put = crate::adminseal::signed_with(
+            &akey,
+            &signer_cert,
             crate::adminseal::put_message(
                 &crate::adminseal::KeeperPub::load(&dir).unwrap(),
                 [1; 16],
                 name.clone(),
                 b"s3cret",
+                now,
+                false,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         assert!(matches!(c.call(&put).unwrap(), VaultMsg::AdminOk(_)));
         let list = VaultMsg::AdminList(proto::vault::AdminList {
             request_id: [2; 16],
@@ -869,11 +877,20 @@ mod tests {
 
         // Admin starts an enrollment and pushes a policy.
         let VaultMsg::AdminEnrollCode(code) = admin
-            .call(&VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
-                request_id: [1; 16],
-                hostname: "web01".into(),
-                max_tier: proto::vault::Tier::T3,
-            }))
+            .call(
+                &crate::adminseal::signed_with(
+                    &akey,
+                    &acert,
+                    VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
+                        request_id: [1; 16],
+                        hostname: "web01".into(),
+                        max_tier: proto::vault::Tier::T3,
+                        issued_at: now,
+                        auth: crate::adminseal::unsigned(),
+                    }),
+                )
+                .unwrap(),
+            )
             .unwrap()
         else {
             panic!("no code");
@@ -926,15 +943,20 @@ mod tests {
             VaultMsg::AdminOk(_)
         ));
         // sys/ names are the vault's own.
-        let sys_put = VaultMsg::AdminPut(
+        let sys_put = crate::adminseal::signed_with(
+            &akey,
+            &acert,
             crate::adminseal::put_message(
                 &crate::adminseal::KeeperPub::load(&dir).unwrap(),
                 [3; 16],
                 SecretName::new("sys/policy").unwrap(),
                 b"x",
+                now,
+                false,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         assert!(
             matches!(admin.call(&sys_put).unwrap(), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
@@ -1042,15 +1064,20 @@ mod tests {
         // With its certificate the agent fetches, then sees INVALIDATE.
         let agent_cfg = client_config(&ca_der, &cert.cert_der, ident.expose_pkcs8()).unwrap();
         let mut agent = connect(agent_cfg.clone()).unwrap();
-        let put = VaultMsg::AdminPut(
+        let put = crate::adminseal::signed_with(
+            &akey,
+            &acert,
             crate::adminseal::put_message(
                 &crate::adminseal::KeeperPub::load(&dir).unwrap(),
                 [8; 16],
                 SecretName::new("app/key").unwrap(),
                 b"v1",
+                now,
+                false,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         assert!(matches!(admin.call(&put).unwrap(), VaultMsg::AdminOk(_)));
         let rid = [9; 16];
         let VaultMsg::Secret(sec) = agent.call(&fetch(rid)).unwrap() else {
@@ -1068,15 +1095,20 @@ mod tests {
                 .as_slice(),
             b"v1"
         );
-        let rotate = VaultMsg::AdminRotate(
+        let rotate = crate::adminseal::signed_with(
+            &akey,
+            &acert,
             crate::adminseal::put_message(
                 &crate::adminseal::KeeperPub::load(&dir).unwrap(),
                 [10; 16],
                 SecretName::new("app/key").unwrap(),
                 b"v2",
+                now,
+                true,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         assert!(matches!(admin.call(&rotate).unwrap(), VaultMsg::AdminOk(_)));
         match agent.recv(Duration::from_secs(5)).unwrap() {
             VaultMsg::Invalidate(inv) => assert_eq!(inv.entries[0].name.as_str(), "app/key"),
@@ -1086,10 +1118,19 @@ mod tests {
         // Revocation is pushed to the agent's session.
         assert!(matches!(
             admin
-                .call(&VaultMsg::AdminEnrollRevoke(AdminById {
-                    request_id: [11; 16],
-                    id,
-                }))
+                .call(
+                    &crate::adminseal::signed_with(
+                        &akey,
+                        &acert,
+                        VaultMsg::AdminEnrollRevoke(AdminById {
+                            request_id: [11; 16],
+                            id,
+                            issued_at: now,
+                            auth: crate::adminseal::unsigned(),
+                        }),
+                    )
+                    .unwrap(),
+                )
                 .unwrap(),
             VaultMsg::AdminOk(_)
         ));

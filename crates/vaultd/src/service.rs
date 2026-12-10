@@ -187,7 +187,14 @@ pub struct SealedVault<S: Storage = Store> {
     admin_get: bool,
     unseal_key: AgentKemSecret,
     unseal_nonce: [u8; 16],
+    /// Request IDs of shares already opened this start: a share is used
+    /// once, so a frontend can't record shares and replay them later.
+    used_rids: Vec<[u8; 16]>,
 }
+
+/// Shares accepted per keeper start before it refuses more (a restart
+/// clears it). Far above any threshold; it bounds the replay list.
+const MAX_SHARE_REQUESTS: usize = 1024;
 
 impl SealedVault<Store> {
     /// Open and verify the store in `dir` (crash recovery runs here, before
@@ -216,9 +223,11 @@ impl<S: Storage> SealedVault<S> {
         if storage.root()?.is_none() {
             return Err(ServiceError::NotInitialised);
         }
-        let seed = storage
-            .read_file(KeyFile::UnsealKey)?
-            .ok_or(ServiceError::NotInitialised)?;
+        let seed = zeroize::Zeroizing::new(
+            storage
+                .read_file(KeyFile::UnsealKey)?
+                .ok_or(ServiceError::NotInitialised)?,
+        );
         let unseal_key = AgentKemSecret::from_seed(&seed)?;
         Ok(Self {
             root_pk,
@@ -227,7 +236,14 @@ impl<S: Storage> SealedVault<S> {
             admin_get: false,
             unseal_key,
             unseal_nonce: crypto::rng::array(),
+            used_rids: Vec::new(),
         })
+    }
+
+    /// After a bad share or a failed unseal: a new nonce, so shares sealed
+    /// before it no longer open.
+    pub fn renew_nonce(&mut self) {
+        self.unseal_nonce = crypto::rng::array();
     }
 
     /// The nonce shares must be sealed with for this keeper start.
@@ -241,10 +257,15 @@ impl<S: Storage> SealedVault<S> {
     ///
     /// # Errors
     /// [`KeeperError::BadShare`] for anything else.
-    pub fn open_share(&self, rid: &[u8; 16], blob: &[u8]) -> Result<LockedBuf> {
+    pub fn open_share(&mut self, rid: &[u8; 16], blob: &[u8]) -> Result<LockedBuf> {
+        let bad = ServiceError::Keeper(KeeperError::BadShare);
+        if self.used_rids.contains(rid) || self.used_rids.len() >= MAX_SHARE_REQUESTS {
+            return Err(bad);
+        }
         let info = adminseal::unseal_info(rid, &self.unseal_nonce)?;
-        crypto::e2e::open_with(&self.unseal_key, &info, blob)
-            .map_err(|_| ServiceError::Keeper(KeeperError::BadShare))
+        let share = crypto::e2e::open_with(&self.unseal_key, &info, blob).map_err(|_| bad)?;
+        self.used_rids.push(*rid);
+        Ok(share)
     }
 
     /// Allow admin reads of secret values (break-glass). Off by default
@@ -347,7 +368,12 @@ pub struct Vault<S: Storage = Store> {
     ledger: Ledger,
     halted: bool,
     admin_get: bool,
+    /// Signed admin requests seen in the freshness window (replay check).
+    recent: Vec<([u8; 16], u64)>,
 }
+
+/// Signed one-admin requests remembered per freshness window.
+const MAX_RECENT: usize = 4096;
 
 impl<S: Storage> Vault<S> {
     fn new(store: S, keeper: Unsealed, ledger: Ledger) -> Self {
@@ -357,6 +383,7 @@ impl<S: Storage> Vault<S> {
             ledger,
             halted: false,
             admin_get: false,
+            recent: Vec::new(),
         }
     }
 
@@ -365,8 +392,14 @@ impl<S: Storage> Vault<S> {
     /// # Errors
     /// [`ServiceError::AdminAuth`] if it doesn't open: the frontend changed
     /// it, or vaultctl pinned another vault's keys.
-    pub fn open_put(&self, rid: &[u8; 16], name: &SecretName, blob: &[u8]) -> Result<LockedBuf> {
-        let info = adminseal::put_info(rid, name)?;
+    pub fn open_put(
+        &self,
+        rid: &[u8; 16],
+        name: &SecretName,
+        blob: &[u8],
+        rotate: bool,
+    ) -> Result<LockedBuf> {
+        let info = adminseal::put_info(rid, name, rotate)?;
         self.keeper
             .open_admin(&info, blob)
             .map_err(|_| ServiceError::AdminAuth)
@@ -376,9 +409,45 @@ impl<S: Storage> Vault<S> {
     ///
     /// # Errors
     /// Signing failure.
-    pub fn sign_receipt(&self, request: &proto::vault::VaultMsg) -> Result<Vec<u8>> {
-        let msg = adminseal::receipt_message(request)?;
+    pub fn sign_receipt(
+        &self,
+        request: &proto::vault::VaultMsg,
+        reply: &proto::vault::VaultMsg,
+    ) -> Result<Vec<u8>> {
+        let msg = adminseal::receipt_message(request, reply)?;
         Ok(self.keeper.sign_receipt(&msg)?.encode())
+    }
+
+    /// Check the admin signature on a `put`, `rotate`, `revoke` or `enroll`
+    /// ([`adminseal::auth_mut`]): a listed admin signed this exact request,
+    /// recently, and it hasn't been seen before.
+    ///
+    /// # Errors
+    /// [`ServiceError::AdminAuth`] for a missing or bad signature or a
+    /// replay; [`ServiceError::Policy`] for a stale one.
+    pub fn check_signed_request(
+        &mut self,
+        req: &proto::vault::VaultMsg,
+        now: u64,
+    ) -> Result<AdminId> {
+        let mut copy = req.clone();
+        let (auth, issued_at) = adminseal::auth_mut(&mut copy).ok_or(ServiceError::AdminAuth)?;
+        let auth = auth.clone();
+        let msg = adminseal::request_message(req)?;
+        let who = self.verify_admin_id(&auth, adminseal::REQUEST_LABEL, &msg, now)?;
+        let skew = crate::agents::POLICY_CLOCK_SKEW;
+        if issued_at > now.saturating_add(skew) || issued_at < now.saturating_sub(skew) {
+            return Err(ServiceError::Policy);
+        }
+        // Replays inside the freshness window: remember request IDs for it.
+        self.recent
+            .retain(|(_, t)| t.saturating_add(2 * skew) >= now);
+        let rid = *req.request_id();
+        if self.recent.iter().any(|(r, _)| *r == rid) || self.recent.len() >= MAX_RECENT {
+            return Err(ServiceError::AdminAuth);
+        }
+        self.recent.push((rid, issued_at));
+        Ok(who)
     }
 
     /// Whether a failed write has halted the vault.

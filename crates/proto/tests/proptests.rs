@@ -96,6 +96,11 @@ fn vault_msg() -> impl Strategy<Value = VaultMsg> {
                 request_id,
                 name,
                 value: SecretBytes::from_slice(&v),
+                issued_at: 1,
+                auth: proto::vault::AdminAuth {
+                    cert_der: vec![2; 30],
+                    signature: vec![1; 64],
+                },
             })
         }),
     ]

@@ -45,7 +45,7 @@ mod signer;
 use proto::vault::{
     AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush,
     AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet, AdminPolicyPush,
-    AdminPut, AdminSimple, Tier, VaultMsg,
+    AdminSimple, Tier, VaultMsg,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -132,6 +132,9 @@ impl Conn {
     /// The pinned keeper keys: `-P`, or `keeper.pub` next to the CA.
     fn keeper(&self) -> Result<KeeperPub, String> {
         let path = if self.keeper.is_empty() {
+            if self.ca.is_empty() {
+                return Err("no keeper.pub: give -P or -c (it is read next to the CA)".into());
+            }
             std::path::Path::new(&self.ca).with_file_name(vaultd::adminseal::KEEPER_PUB)
         } else {
             std::path::PathBuf::from(&self.keeper)
@@ -148,23 +151,48 @@ trait Checked {
 
 impl Checked for Client {
     fn call_checked(&mut self, c: &Conn, req: &VaultMsg) -> Result<VaultMsg, String> {
-        let reply = self.call(req).map_err(|e| e.to_string())?;
-        if let VaultMsg::AdminOk(ok) = &reply
-            && !adminseal::receipt_valid(&c.keeper()?.root, req, ok)
-        {
+        let mut reply = self.call(req).map_err(|e| e.to_string())?;
+        let Some(receipt) = adminseal::receipt_mut(&mut reply).map(|r| r.is_empty()) else {
+            // Lists and errors carry no receipt (DECISIONS N26).
+            return Ok(reply);
+        };
+        // A sealed keeper has no signing key yet: its status is unconfirmed.
+        let sealed_status = matches!(&reply, VaultMsg::AdminStatusInfo(s) if s.sealed);
+        if receipt && sealed_status {
+            return Ok(reply);
+        }
+        if !adminseal::receipt_valid(&c.keeper()?.root, req, &reply) {
             return Err(
-                "the vault said ok without the keeper's receipt: treat the operation as not done"
-                    .into(),
+                "the reply has no valid keeper receipt: treat the operation as not done".into(),
             );
         }
         Ok(reply)
     }
 }
 
-/// Seal a `put` or `rotate` value for request `request_id`.
-fn sealed_put(c: &Conn, request_id: [u8; 16], name: SecretName) -> Result<AdminPut, String> {
+/// A `put` or `rotate`: the value sealed to the keeper, the request signed.
+fn sealed_put(c: &Conn, name: SecretName, rotate: bool) -> Result<VaultMsg, String> {
     let k = c.keeper()?;
-    adminseal::put_message(&k, request_id, name, &read_stdin()?).map_err(|e| e.to_string())
+    let req = adminseal::put_message(&k, rid(), name, &read_stdin()?, now()?, rotate)
+        .map_err(|e| e.to_string())?;
+    signed(c, req)
+}
+
+/// Sign a one-admin request (`put`, `rotate`, `enroll`, `revoke`) with this
+/// admin's key, so the frontend can't make one up (N26).
+fn signed(c: &Conn, mut req: VaultMsg) -> Result<VaultMsg, String> {
+    adminseal::sign_request(&mut req, |label, msg| sign(c, label, msg).map_err(Error))
+        .map_err(|Error(e)| e)?;
+    Ok(req)
+}
+
+/// A `String` error that a crypto error converts into.
+struct Error(String);
+
+impl From<crypto::Error> for Error {
+    fn from(e: crypto::Error) -> Self {
+        Self(e.to_string())
+    }
 }
 
 /// Read a share and seal it to the unseal key with the keeper's current
@@ -282,7 +310,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd, prefix] if cmd == "keygen" => return keygen(prefix).map(Some),
         [cmd] if cmd == "status" => VaultMsg::AdminStatus(AdminSimple { request_id: rid() }),
         [cmd] if cmd == "unseal" => return unseal(&c).map(Some),
-        [cmd, n] if cmd == "put" => VaultMsg::AdminPut(sealed_put(&c, rid(), name(n)?)?),
+        [cmd, n] if cmd == "put" => sealed_put(&c, name(n)?, false)?,
         [cmd, flag, id, n] if cmd == "get" && flag == "--op" => {
             return collect(&c, id, &name(n)?).map(Some);
         }
@@ -293,13 +321,16 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             };
             get(&c, name(n)?, version)?
         }
-        [cmd, n] if cmd == "rotate" => VaultMsg::AdminRotate(sealed_put(&c, rid(), name(n)?)?),
+        [cmd, n] if cmd == "rotate" => sealed_put(&c, name(n)?, true)?,
         [cmd, host, rest @ ..] if cmd == "enroll" && rest.len() <= 1 => {
-            VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
+            let req = VaultMsg::AdminEnrollBegin(AdminEnrollBegin {
                 request_id: rid(),
                 hostname: host.clone(),
                 max_tier: parse_tier(rest.first())?,
-            })
+                issued_at: now()?,
+                auth: adminseal::unsigned(),
+            });
+            signed(&c, req)?
         }
         [cmd] if cmd == "pending" => {
             VaultMsg::AdminEnrollPending(AdminSimple { request_id: rid() })
@@ -314,10 +345,15 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd, sub, rest @ ..] if cmd == "admin" => return admin_cmd(&c, sub, rest).map(Some),
         [cmd, id] if cmd == "approve" => return approve_op(&c, id, false).map(Some),
         [cmd, y, id] if cmd == "approve" && y == "-y" => return approve_op(&c, id, true).map(Some),
-        [cmd, id] if cmd == "revoke" => VaultMsg::AdminEnrollRevoke(AdminById {
-            request_id: rid(),
-            id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
-        }),
+        [cmd, id] if cmd == "revoke" => {
+            let req = VaultMsg::AdminEnrollRevoke(AdminById {
+                request_id: rid(),
+                id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
+                issued_at: now()?,
+                auth: adminseal::unsigned(),
+            });
+            signed(&c, req)?
+        }
         [cmd, file] if cmd == "policy" => policy_push(&c, file)?,
         [cmd, file] if cmd == "ekca" => ekca_push(&c, file)?,
         [cmd, n] if cmd == "delete" => delete(&c, name(n)?)?,

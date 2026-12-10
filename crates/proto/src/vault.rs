@@ -609,13 +609,19 @@ pub struct AdminPut {
     pub name: SecretName,
     /// The value (at most 64 KiB) sealed to the keeper's admin seal key.
     pub value: SecretBytes,
+    /// When the admin signed it (Unix seconds).
+    pub issued_at: u64,
+    /// The admin's signature over the request (vaultd `adminseal`).
+    pub auth: AdminAuth,
 }
 
 impl AdminPut {
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
         self.name.write(out)?;
-        put_blob(out, self.value.expose(), MAX_SEALED_SECRET)
+        put_blob(out, self.value.expose(), MAX_SEALED_SECRET)?;
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -623,6 +629,8 @@ impl AdminPut {
             request_id: read_rid(r)?,
             name: SecretName::read(r)?,
             value: r.secret(MAX_SEALED_SECRET)?,
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
         })
     }
 
@@ -887,6 +895,10 @@ pub struct AdminEnrollBegin {
     pub request_id: RequestId,
     pub hostname: String,
     pub max_tier: Tier,
+    /// When the admin signed it (Unix seconds).
+    pub issued_at: u64,
+    /// The admin's signature over the request.
+    pub auth: AdminAuth,
 }
 
 impl Message for AdminEnrollBegin {
@@ -896,7 +908,8 @@ impl Message for AdminEnrollBegin {
         out.extend_from_slice(&self.request_id);
         put_string(out, &self.hostname)?;
         put_u8(out, self.max_tier.code());
-        Ok(())
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -904,6 +917,8 @@ impl Message for AdminEnrollBegin {
             request_id: read_rid(r)?,
             hostname: r.string()?,
             max_tier: Tier::read(r)?,
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
         })
     }
 }
@@ -916,12 +931,18 @@ impl Message for AdminEnrollBegin {
 pub struct AdminById {
     pub request_id: RequestId,
     pub id: [u8; 16],
+    /// When the admin signed it (Unix seconds).
+    pub issued_at: u64,
+    /// The admin's signature over the request.
+    pub auth: AdminAuth,
 }
 
 impl AdminById {
-    fn encode_body(&self, out: &mut Vec<u8>) {
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
         out.extend_from_slice(&self.id);
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
     }
 
     fn decode(payload: &[u8]) -> Result<Self, ProtoError> {
@@ -929,6 +950,8 @@ impl AdminById {
         let m = Self {
             request_id: read_rid(&mut r)?,
             id: r.array()?,
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(&mut r)?,
         };
         r.finish()?;
         Ok(m)
@@ -1043,6 +1066,10 @@ impl Message for AdminRekeyShares {
 // ---------------------------------------------------------------------------
 
 /// `ADMIN_OK`: the request succeeded and has nothing to return.
+///
+/// Its `receipt`, like those on `ADMIN_PENDING_OP`, `ADMIN_STATUS_INFO` and
+/// `ADMIN_SECRET_VALUE`, is the keeper's signature over the request and this
+/// reply (vaultd `adminseal::receipt_message`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminOk {
     pub request_id: RequestId,
@@ -1074,6 +1101,8 @@ pub struct AdminPendingOp {
     pub op_id: [u8; 16],
     /// Unix seconds after which the operation lapses (24 hours).
     pub expires_at: u64,
+    /// The keeper's receipt (see `AdminOk::receipt`).
+    pub receipt: Vec<u8>,
 }
 
 impl Message for AdminPendingOp {
@@ -1083,7 +1112,7 @@ impl Message for AdminPendingOp {
         out.extend_from_slice(&self.request_id);
         out.extend_from_slice(&self.op_id);
         put_u64(out, self.expires_at);
-        Ok(())
+        put_blob(out, &self.receipt, crate::RECEIPT_LEN)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -1091,6 +1120,7 @@ impl Message for AdminPendingOp {
             request_id: read_rid(r)?,
             op_id: r.array()?,
             expires_at: r.u64()?,
+            receipt: r.blob(crate::RECEIPT_LEN)?.to_vec(),
         })
     }
 }
@@ -1367,6 +1397,8 @@ pub struct AdminStatusInfo {
     /// While sealed: the nonce unseal shares must be sealed with (new at
     /// each keeper start). Zero when unsealed.
     pub unseal_nonce: [u8; 16],
+    /// The keeper's receipt; empty while sealed (no signing key yet).
+    pub receipt: Vec<u8>,
 }
 
 impl Message for AdminStatusInfo {
@@ -1379,7 +1411,7 @@ impl Message for AdminStatusInfo {
         put_u64(out, self.counter);
         put_u64(out, self.last_scrub);
         out.extend_from_slice(&self.unseal_nonce);
-        Ok(())
+        put_blob(out, &self.receipt, crate::RECEIPT_LEN)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -1390,6 +1422,7 @@ impl Message for AdminStatusInfo {
             counter: r.u64()?,
             last_scrub: r.u64()?,
             unseal_nonce: r.array()?,
+            receipt: r.blob(crate::RECEIPT_LEN)?.to_vec(),
         })
     }
 }
@@ -1451,6 +1484,8 @@ pub struct AdminSecretValue {
     pub version: u64,
     /// The value, sealed to the collect request's reply key.
     pub value: SecretBytes,
+    /// The keeper's receipt (see `AdminOk::receipt`).
+    pub receipt: Vec<u8>,
 }
 
 impl Message for AdminSecretValue {
@@ -1460,7 +1495,8 @@ impl Message for AdminSecretValue {
         out.extend_from_slice(&self.request_id);
         self.name.write(out)?;
         put_u64(out, self.version);
-        put_blob(out, self.value.expose(), MAX_SEALED_SECRET)
+        put_blob(out, self.value.expose(), MAX_SEALED_SECRET)?;
+        put_blob(out, &self.receipt, crate::RECEIPT_LEN)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -1469,6 +1505,7 @@ impl Message for AdminSecretValue {
             name: SecretName::read(r)?,
             version: r.u64()?,
             value: r.secret(MAX_SEALED_SECRET)?,
+            receipt: r.blob(crate::RECEIPT_LEN)?.to_vec(),
         })
     }
 }
@@ -1825,10 +1862,7 @@ impl VaultMsg {
             Self::AttestCredential(m) => m.encode_body(out),
             Self::AdminEnrollBegin(m) => m.encode_body(out),
             Self::AdminEnrollApprove(m) => m.encode_body(out),
-            Self::AdminEnrollRevoke(m) => {
-                m.encode_body(out);
-                Ok(())
-            }
+            Self::AdminEnrollRevoke(m) => m.encode_body(out),
             Self::AdminApprove(m) => m.encode_body(out),
             Self::AdminEnrollMigrate(m) => m.encode_body(out),
             Self::AdminAuditTail(m) => m.encode_body(out),
@@ -1963,11 +1997,21 @@ mod tests {
         let by_id = AdminById {
             request_id: RID,
             id: [9; 16],
+            issued_at: 7,
+            auth: AdminAuth {
+                cert_der: vec![2; 30],
+                signature: vec![1; 64],
+            },
         };
         let put = AdminPut {
             request_id: RID,
             name: name("db/prod/password"),
             value: SecretBytes::from_slice(b"hunter2"),
+            issued_at: 7,
+            auth: AdminAuth {
+                cert_der: vec![2; 30],
+                signature: vec![1; 64],
+            },
         };
         vec![
             VaultMsg::Hello(Hello {
@@ -2097,6 +2141,11 @@ mod tests {
                 request_id: RID,
                 hostname: "web01".into(),
                 max_tier: Tier::T1,
+                issued_at: 7,
+                auth: AdminAuth {
+                    cert_der: vec![2; 30],
+                    signature: vec![1; 64],
+                },
             }),
             VaultMsg::AdminEnrollPending(simple.clone()),
             VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
@@ -2170,6 +2219,7 @@ mod tests {
                 request_id: RID,
                 op_id: [2; 16],
                 expires_at: 99,
+                receipt: vec![5; crate::RECEIPT_LEN],
             }),
             VaultMsg::AdminStatusInfo(AdminStatusInfo {
                 request_id: RID,
@@ -2178,6 +2228,7 @@ mod tests {
                 counter: 12,
                 last_scrub: 0,
                 unseal_nonce: [7; 16],
+                receipt: Vec::new(),
             }),
             VaultMsg::AdminListResult(AdminListResult {
                 request_id: RID,
@@ -2192,6 +2243,7 @@ mod tests {
                 name: name("a"),
                 version: 4,
                 value: SecretBytes::from_slice(b"v"),
+                receipt: vec![5; crate::RECEIPT_LEN],
             }),
             VaultMsg::AdminEnrollCode(AdminEnrollCode {
                 request_id: RID,
@@ -2313,6 +2365,11 @@ mod tests {
             request_id: RID,
             name: name("x"),
             value: SecretBytes::from_slice(&vec![0; MAX_SEALED_SECRET + 1]),
+            issued_at: 7,
+            auth: AdminAuth {
+                cert_der: vec![2; 30],
+                signature: vec![1; 64],
+            },
         };
         assert_eq!(
             VaultMsg::AdminPut(put).encode_frame(),
