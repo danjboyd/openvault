@@ -474,5 +474,13 @@ pub fn collect<S: Storage>(
     v.get(want, *version)
 }
 
+/// See `crate::fuzzing::pending_record`: true unless a record decodes but
+/// does not re-encode to the same bytes.
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_round_trip(data: &[u8]) -> bool {
+    Pending::decode(data).map_or(true, |p| p.encode().ok().as_deref() == Some(data))
+}
+
 #[cfg(test)]
 mod tests;

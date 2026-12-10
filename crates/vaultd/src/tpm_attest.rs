@@ -483,6 +483,12 @@ fn handle(op: u8, body: &[u8]) -> Result<Vec<u8>, Reject> {
     Ok(out)
 }
 
+/// See `crate::fuzzing::attest_request`.
+#[doc(hidden)]
+pub fn fuzz_handle(op: u8, body: &[u8]) {
+    let _ = handle(op, body);
+}
+
 /// The attest process's loop: answer until the keeper closes the channel.
 ///
 /// # Errors

@@ -28,6 +28,35 @@ pub mod store;
 pub mod tls;
 pub mod tpm_attest;
 
+/// Entry points for the fuzz targets (`fuzz/`): decoders and IPC handlers
+/// that are otherwise private. Not an API.
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Decode a pending-operation record; if accepted, it must re-encode to
+    /// the same bytes.
+    #[must_use]
+    pub fn pending_record(data: &[u8]) -> bool {
+        crate::ops::fuzz_round_trip(data)
+    }
+
+    /// Decode an admin allowlist record; if accepted, it must re-encode to
+    /// the same bytes.
+    #[must_use]
+    pub fn admins_record(data: &[u8]) -> bool {
+        crate::admins::fuzz_round_trip(data)
+    }
+
+    /// One request to a policy process holding `policy`.
+    pub fn policy_request(policy: &[u8], op: u8, body: &[u8]) {
+        crate::authz::fuzz_handle(policy, op, body);
+    }
+
+    /// One request to the attest process.
+    pub fn attest_request(op: u8, body: &[u8]) {
+        crate::tpm_attest::fuzz_handle(op, body);
+    }
+}
+
 /// Crash-test hook: in test builds, `abort()` when `OPENVAULT_FAILPOINT`
 /// names this point. Compiled out of every other build.
 #[cfg(test)]

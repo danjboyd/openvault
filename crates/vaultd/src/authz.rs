@@ -297,6 +297,14 @@ fn handle(p: &mut Local, op: u8, body: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+/// See `crate::fuzzing::policy_request`.
+#[doc(hidden)]
+pub fn fuzz_handle(policy: &[u8], op: u8, body: &[u8]) {
+    let mut p = Local::default();
+    let _ = p.load(policy);
+    let _ = handle(&mut p, op, body);
+}
+
 /// The policy process's loop: answer until the keeper closes the channel.
 ///
 /// # Errors

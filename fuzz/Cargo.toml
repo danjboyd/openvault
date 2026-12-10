@@ -71,3 +71,27 @@ path = "fuzz_targets/keeper_msg.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pending_op"
+path = "fuzz_targets/pending_op.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "admins_record"
+path = "fuzz_targets/admins_record.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "policy_ipc"
+path = "fuzz_targets/policy_ipc.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "attest_ipc"
+path = "fuzz_targets/attest_ipc.rs"
+test = false
+doc = false

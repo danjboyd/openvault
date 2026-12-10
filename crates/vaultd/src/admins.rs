@@ -198,6 +198,13 @@ pub fn remove<S: Storage>(v: &mut Vault<S>, name: &str, now: u64) -> Result<(), 
     v.put(&record()?, &encode(&l)?, [0; 32], now).map(drop)
 }
 
+/// See `crate::fuzzing::admins_record`.
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_round_trip(data: &[u8]) -> bool {
+    decode(data).map_or(true, |l| encode(&l).ok().as_deref() == Some(data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
