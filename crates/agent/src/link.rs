@@ -11,7 +11,7 @@ use crate::AgentError;
 use crate::cache::Cache;
 use crate::identity::Identity;
 use proto::frame::{self, HEADER_LEN};
-use proto::vault::{AttestResponse, ErrorCode, EvidenceKind, Hello, VaultMsg};
+use proto::vault::{AttestResponse, ErrorCode, Hello, VaultMsg};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use std::collections::HashMap;
@@ -58,7 +58,7 @@ impl Server {
     }
 }
 
-fn attest(c: &mut Client, ident: &Identity, evidence: &[u8]) -> Result<VaultMsg, AgentError> {
+fn attest(c: &mut Client, ident: &Identity, code: Option<&[u8]>) -> Result<VaultMsg, AgentError> {
     let io = |e: std::io::Error| AgentError::Unreachable(e.to_string());
     let rid = crypto::rng::array();
     let VaultMsg::AttestChallenge(ch) = c
@@ -72,15 +72,34 @@ fn attest(c: &mut Client, ident: &Identity, evidence: &[u8]) -> Result<VaultMsg,
     else {
         return Err(AgentError::Refused(ErrorCode::BAD_REQUEST));
     };
-    c.call(&VaultMsg::AttestResponse(AttestResponse {
+    let (kind, quote, evidence) = ident.attest_response(&ch.nonce, code)?;
+    let mut resp = AttestResponse {
         request_id: crypto::rng::array(),
         nonce: ch.nonce,
-        kind: EvidenceKind::Possession,
-        quote: ident.sign_attest(&ch.nonce, evidence)?,
+        kind,
+        quote,
         event_log: Vec::new(),
         enrollment_evidence: evidence.to_vec(),
-    }))
-    .map_err(io)
+        activation: Vec::new(),
+    };
+    let reply = c
+        .call(&VaultMsg::AttestResponse(resp.clone()))
+        .map_err(io)?;
+    // A TPM enrollment: prove the AK is in the TPM holding the EK, then
+    // send the same response again with the recovered credential.
+    let VaultMsg::AttestCredential(cred) = reply else {
+        return Ok(reply);
+    };
+    if cred.nonce != ch.nonce || code.is_none() {
+        return Err(AgentError::Refused(ErrorCode::BAD_REQUEST));
+    }
+    resp.request_id = crypto::rng::array();
+    resp.activation = ident.activate(&cred.blob)?.to_vec();
+    let reply = c.call(&VaultMsg::AttestResponse(resp)).map_err(io)?;
+    if matches!(reply, VaultMsg::AttestCredential(_)) {
+        return Err(AgentError::Refused(ErrorCode::BAD_REQUEST));
+    }
+    Ok(reply)
 }
 
 /// First enrollment with the admin's one-time code. On success the host
@@ -89,8 +108,7 @@ fn attest(c: &mut Client, ident: &Identity, evidence: &[u8]) -> Result<VaultMsg,
 /// # Errors
 /// [`AgentError`]; `Refused(NEEDS_APPROVAL)` means "submitted".
 pub fn enroll(server: &Server, ident: &Identity, code: &[u8]) -> Result<(), AgentError> {
-    let ev = Zeroizing::new(ident.evidence(code)?);
-    match attest(&mut server.anonymous()?, ident, &ev)? {
+    match attest(&mut server.anonymous()?, ident, Some(code))? {
         VaultMsg::Error(e) => Err(AgentError::Refused(e.code)),
         _ => Err(AgentError::Refused(ErrorCode::BAD_REQUEST)),
     }
@@ -102,7 +120,7 @@ pub fn enroll(server: &Server, ident: &Identity, code: &[u8]) -> Result<(), Agen
 /// [`AgentError`]: `Refused(NEEDS_APPROVAL)` while the admin hasn't
 /// approved, `Refused(REVOKED)` after revocation.
 pub fn renew(server: &Server, ident: &Identity) -> Result<Vec<u8>, AgentError> {
-    match attest(&mut server.anonymous()?, ident, &[])? {
+    match attest(&mut server.anonymous()?, ident, None)? {
         VaultMsg::CertIssue(c) => Ok(c.cert_der),
         VaultMsg::Error(e) => Err(AgentError::Refused(e.code)),
         _ => Err(AgentError::Refused(ErrorCode::BAD_REQUEST)),

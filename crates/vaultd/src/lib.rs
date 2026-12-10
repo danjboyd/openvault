@@ -23,6 +23,7 @@ pub mod session;
 pub mod storage;
 pub mod store;
 pub mod tls;
+pub mod tpm_attest;
 
 /// Crash-test hook: in test builds, `abort()` when `OPENVAULT_FAILPOINT`
 /// names this point. Compiled out of every other build.

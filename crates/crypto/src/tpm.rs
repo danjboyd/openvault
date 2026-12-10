@@ -125,6 +125,31 @@ fn wrap(seed: &[u8; 32], name: &[u8], credential: &[u8]) -> Result<(Vec<u8>, [u8
     Ok((id, sym_key))
 }
 
+/// The X.509 `SubjectPublicKeyInfo` DER of an EK, for comparing with the
+/// key in its EK certificate.
+///
+/// # Errors
+/// [`Error::InvalidKey`] for an RSA modulus that is not 2048 bits with the
+/// top bit set.
+pub fn ek_spki(ek: &EkPublic) -> Result<Vec<u8>> {
+    match ek {
+        EkPublic::Rsa2048(m) => rsa2048_spki(m),
+        EkPublic::EccP256 { x, y } => {
+            // SEQUENCE { SEQUENCE { id-ecPublicKey, prime256v1 },
+            //            BIT STRING 04 || x || y }
+            const HEAD: [u8; 27] = [
+                0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+                0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+            ];
+            let mut der = Vec::with_capacity(91);
+            der.extend_from_slice(&HEAD);
+            der.extend_from_slice(x);
+            der.extend_from_slice(y);
+            Ok(der)
+        }
+    }
+}
+
 /// A TPM object's name: `0x000b || SHA-256(TPMT_PUBLIC)` (SHA-256 name
 /// algorithm, the only one the vault accepts).
 #[must_use]

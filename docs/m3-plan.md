@@ -72,7 +72,7 @@ report instead of writing it myself.
   renewal; not per fetch, so the 1 ms cache-hit budget is unaffected.
 - The TCTI comes from config: the device, or swtpm for tests.
 
-### 2. Evidence on the wire
+### 2. Evidence on the wire (done 2026-12-10, in the keeper; DECISIONS N20)
 
 - `EvidenceKind::TpmQuote` (already in proto): EK certificate or EK
   public key, AK public area, identity key public area plus its
@@ -92,7 +92,11 @@ report instead of writing it myself.
 - It is the only process that parses TPM structures, so a parser bug can't
   reach the master key.
 
-### 4. Tiers and golden PCRs
+### 4. Tiers and golden PCRs (T1, T3 and none done 2026-12-10, DECISIONS N20; T2 open)
+
+Open here: on suspension the vault refuses fetches at once, but doesn't
+yet push a purge, so copies the agent already cached live until their
+lease's hard expiry. T2 waits on the owner questions below.
 
 - At approval, the vault records the EK, AK, identity key, KEM key, OS, tier
   ceiling and the PCR values seen (the golden values).
@@ -153,6 +157,73 @@ seccomp allowlists and Landlock rules for vaultd's children and for
 vault-agent, the Linux half of `crates/sandbox`, as the spec's process
 table lists them. Each process's allowlist is tested by a child that
 attempts one forbidden call and must be killed.
+
+## Step 2–4 protocol details (written before the code, 2026-12-10)
+
+Order of work: steps 2 and 4 run in the keeper first, as M2's enrollment
+does (N11.1), so the acceptance tests can pass. Step 3 then moves the TPM
+parsing and checks into the attest process without changing the protocol.
+
+### Evidence on the wire
+
+`ATTEST_RESPONSE` with `kind = TpmQuote`:
+
+* `quote` is a `TpmEvidence`, five `u16`-length fields: the identity key's
+  DER signature over the usual transcript (`id | nonce |
+  SHA-512/256(enrollment_evidence)`), the quote's `TPMS_ATTEST`, its
+  `TPMT_SIGNATURE`, and the `TPM2_Certify` attestation and signature for
+  the identity key. The certify fields are empty on renewal.
+* `enrollment_evidence` on first enrollment is the M2 layout (`code |
+  identity point | KEM key`) followed by four `u16`-length fields: EK
+  `TPMT_PUBLIC`, AK `TPMT_PUBLIC`, identity key `TPMT_PUBLIC` and the EK
+  certificate (empty if the TPM has none). Empty on renewal.
+* A new trailing field, `activation` (at most 32 bytes): empty, or the
+  credential the agent recovered (below).
+* The quote's `extraData` is the 32-byte challenge nonce; the PCR set is
+  SHA-256 0, 2, 4, 7, 8 and 9.
+
+### First enrollment: checks, then credential activation
+
+The vault checks, in order: nonce, code, the identity signature; each
+public area parses in an accepted shape and is TPM-resident; the identity
+point equals the identity public area; the AK certified the identity key
+(`TPM2_Certify` names it, nonce-bound, AK signature valid); the quote is
+nonce-bound and AK-signed over the expected PCR set.
+
+Then, without storing anything, it answers with a new message,
+`ATTEST_CREDENTIAL` (0x0a): `request_id`, `nonce`, and a credential blob
+made with `crypto::tpm::make_credential` for the EK and the AK's name. The
+credential is stateless: `HMAC-SHA-256(nonce key, "openvault/activate/v1" |
+nonce | SHA-512/256(enrollment_evidence))`, first 32 bytes. The agent
+activates it and sends the same `ATTEST_RESPONSE` again with `activation`
+set. The vault re-runs every check, compares the credential in constant
+time, and only then consumes the code and records the host as pending.
+
+The record keeps the EK, AK and identity public areas, the EK certificate,
+and the golden PCR mask and digest.
+
+### Tiers
+
+* **T1:** the EK certificate chains to a trusted EK CA, its key equals
+  the EK public area, and the latest quote matches the golden PCRs.
+* **T2** (vTPM on a T1 host): deferred. It needs a link from the guest's
+  enrollment to its host's, and the owner's answer on the KVM-host TPMs.
+* **T3:** a TPM key with no trusted EK certificate, or a software key.
+* Never more than the admin's ceiling.
+
+Trusted EK CAs are an admin-signed record, `sys/ekca`, pushed with
+`vaultctl ekca push FILE` (PEM bundle), signed and kept fresh like a policy
+push (N13, N16).
+
+### Renewal
+
+A TPM-enrolled host must renew with a fresh quote. Possession evidence is
+refused (no downgrade). The quote must be nonce-bound, AK-signed, over the
+golden PCR set, with the golden digest. Any failure suspends the host:
+state `Suspended` (tier none), `ATTESTATION_FAILED` to the agent, no
+certificate, and fetches denied. An admin re-approves with `vaultctl
+approve`; `pending` shows the old and new PCR digests, and approval adopts
+the new ones.
 
 ## Acceptance tests
 

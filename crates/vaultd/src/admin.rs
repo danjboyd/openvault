@@ -15,8 +15,8 @@ use crate::store::Store;
 use crate::store::StoreError;
 use proto::vault::{
     AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminSecretValue, AdminStatusInfo,
-    AttestChallenge, CertIssue, Error as ErrMsg, ErrorCode, Invalidate, InvalidateEntry, ListEntry,
-    NodeRole, Revoked, UnsealKind, VaultMsg,
+    AttestChallenge, AttestCredential, CertIssue, Error as ErrMsg, ErrorCode, Invalidate,
+    InvalidateEntry, ListEntry, NodeRole, Revoked, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 
@@ -179,6 +179,9 @@ impl<S: Storage> State<S> {
                 pushes.extend(invalidate_pushes(&changed));
                 r
             }
+            VaultMsg::AdminEkcaPush(m) => self.with_vault(rid, |v, _| {
+                Agents::push_ekca(v, &m.bundle, m.issued_at, &m.auth, now).map(|()| ok())
+            }),
             VaultMsg::AdminEnrollBegin(m) => self.with_vault(rid, |v, a| {
                 a.begin(v, &m.hostname, m.max_tier, now).map(|e| {
                     VaultMsg::AdminEnrollCode(AdminEnrollCode {
@@ -190,7 +193,7 @@ impl<S: Storage> State<S> {
                 })
             }),
             VaultMsg::AdminEnrollPending(_) => self.with_vault(rid, |v, _| {
-                Agents::pending(v).map(|entries| {
+                Agents::pending(v, now).map(|entries| {
                     VaultMsg::AdminEnrollList(AdminEnrollList {
                         request_id: rid,
                         entries,
@@ -233,14 +236,29 @@ impl<S: Storage> State<S> {
                 })
             }
             VaultMsg::AttestResponse(m) => {
-                match a.attest(v, &m.nonce, m.kind, &m.quote, &m.enrollment_evidence, now) {
+                match a.attest(
+                    v,
+                    &m.nonce,
+                    m.kind,
+                    &m.quote,
+                    &m.enrollment_evidence,
+                    &m.activation,
+                    now,
+                ) {
+                    Ok(Attest::Credential(blob)) => VaultMsg::AttestCredential(AttestCredential {
+                        request_id: rid,
+                        nonce: m.nonce,
+                        blob,
+                    }),
                     Ok(Attest::Cert(cert_der)) => VaultMsg::CertIssue(CertIssue {
                         request_id: rid,
                         cert_der,
                     }),
                     Ok(Attest::NeedsApproval) => err(rid, ErrorCode::NEEDS_APPROVAL),
                     Ok(Attest::Revoked) => err(rid, ErrorCode::REVOKED),
-                    Ok(Attest::Denied) => err(rid, ErrorCode::ATTESTATION_FAILED),
+                    Ok(Attest::Denied | Attest::Suspended) => {
+                        err(rid, ErrorCode::ATTESTATION_FAILED)
+                    }
                     Err(e) => err(rid, code_for(e)),
                 }
             }
@@ -424,6 +442,7 @@ fn is_admin_msg(m: &VaultMsg) -> bool {
 fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
     Some(match m {
         VaultMsg::AdminPolicyPush(x) => x.request_id,
+        VaultMsg::AdminEkcaPush(x) => x.request_id,
         VaultMsg::AdminEnrollBegin(x) => x.request_id,
         VaultMsg::AdminEnrollPending(x)
         | VaultMsg::AdminAuditVerify(x)

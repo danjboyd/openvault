@@ -459,6 +459,151 @@ impl CredentialBlob {
     }
 }
 
+/// Reads `u16`-length-prefixed fields with per-field limits.
+fn read_fields<const N: usize>(buf: &[u8], max: [usize; N]) -> Result<[Vec<u8>; N], ProtoError> {
+    let mut r = Reader::new(buf);
+    let mut out: [Vec<u8>; N] = core::array::from_fn(|_| Vec::new());
+    for (slot, m) in out.iter_mut().zip(max) {
+        let len = usize::from(r.u16()?);
+        if len > m {
+            return Err(ProtoError::TooLarge);
+        }
+        *slot = r.take(len)?.to_vec();
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+fn write_fields(out: &mut Vec<u8>, fields: &[(&[u8], usize)]) -> Result<(), ProtoError> {
+    for (f, m) in fields {
+        if f.len() > *m {
+            return Err(ProtoError::TooLarge);
+        }
+        let len = u16::try_from(f.len()).map_err(|_| ProtoError::TooLarge)?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    Ok(())
+}
+
+/// Largest DER ECDSA signature by the identity key.
+const MAX_IDENT_SIG: usize = 72;
+/// Largest `TPMS_ATTEST` or `TPMT_PUBLIC` accepted.
+const MAX_STRUCT: usize = 1024;
+/// Largest `TPMT_SIGNATURE` accepted.
+const MAX_SIG: usize = 128;
+/// Largest EK certificate accepted.
+pub const MAX_EK_CERT: usize = 4096;
+
+/// The `quote` field of a TPM `ATTEST_RESPONSE` (docs/m3-plan.md, "Evidence
+/// on the wire").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TpmEvidence {
+    /// The identity key's DER signature over the attestation transcript.
+    pub ident_sig: Vec<u8>,
+    /// The quote's `TPMS_ATTEST`.
+    pub quote_attest: Vec<u8>,
+    /// The quote's `TPMT_SIGNATURE` by the AK.
+    pub quote_sig: Vec<u8>,
+    /// `TPM2_Certify` of the identity key by the AK (enrollment only).
+    pub certify_attest: Vec<u8>,
+    /// Its `TPMT_SIGNATURE` (enrollment only).
+    pub certify_sig: Vec<u8>,
+}
+
+impl TpmEvidence {
+    /// Encodes the five fields.
+    ///
+    /// # Errors
+    /// [`ProtoError::TooLarge`].
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::new();
+        write_fields(
+            &mut out,
+            &[
+                (&self.ident_sig, MAX_IDENT_SIG),
+                (&self.quote_attest, MAX_STRUCT),
+                (&self.quote_sig, MAX_SIG),
+                (&self.certify_attest, MAX_STRUCT),
+                (&self.certify_sig, MAX_SIG),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Decodes; strict.
+    ///
+    /// # Errors
+    /// [`ProtoError`].
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let [
+            ident_sig,
+            quote_attest,
+            quote_sig,
+            certify_attest,
+            certify_sig,
+        ] = read_fields(
+            buf,
+            [MAX_IDENT_SIG, MAX_STRUCT, MAX_SIG, MAX_STRUCT, MAX_SIG],
+        )?;
+        Ok(Self {
+            ident_sig,
+            quote_attest,
+            quote_sig,
+            certify_attest,
+            certify_sig,
+        })
+    }
+}
+
+/// What a TPM host appends to its first-enrollment evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TpmEnrollment {
+    /// EK `TPMT_PUBLIC`.
+    pub ek_public: Vec<u8>,
+    /// AK `TPMT_PUBLIC`.
+    pub ak_public: Vec<u8>,
+    /// Identity key `TPMT_PUBLIC`.
+    pub ident_public: Vec<u8>,
+    /// EK certificate (DER), or empty.
+    pub ek_cert: Vec<u8>,
+}
+
+impl TpmEnrollment {
+    /// Encodes the four fields.
+    ///
+    /// # Errors
+    /// [`ProtoError::TooLarge`].
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::new();
+        write_fields(
+            &mut out,
+            &[
+                (&self.ek_public, MAX_STRUCT),
+                (&self.ak_public, MAX_STRUCT),
+                (&self.ident_public, MAX_STRUCT),
+                (&self.ek_cert, MAX_EK_CERT),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// Decodes; strict.
+    ///
+    /// # Errors
+    /// [`ProtoError`].
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let [ek_public, ak_public, ident_public, ek_cert] =
+            read_fields(buf, [MAX_STRUCT, MAX_STRUCT, MAX_STRUCT, MAX_EK_CERT])?;
+        Ok(Self {
+            ek_public,
+            ak_public,
+            ident_public,
+            ek_cert,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +685,38 @@ mod tests {
         assert!(EcdsaSignature::decode(&s).is_err());
         s[6] = 1;
         assert!(EcdsaSignature::decode(&s).is_ok());
+    }
+
+    #[test]
+    fn evidence_containers_round_trip() {
+        let e = TpmEvidence {
+            ident_sig: vec![1; 70],
+            quote_attest: QUOTE_MSG.to_vec(),
+            quote_sig: QUOTE_SIG.to_vec(),
+            certify_attest: vec![],
+            certify_sig: vec![],
+        };
+        let enc = e.encode().unwrap();
+        assert_eq!(TpmEvidence::decode(&enc).unwrap(), e);
+        for n in 0..enc.len() {
+            assert!(TpmEvidence::decode(&enc[..n]).is_err(), "prefix {n}");
+        }
+        let t = TpmEnrollment {
+            ek_public: EK_RSA_PUB[2..].to_vec(),
+            ak_public: AK_PUB[2..].to_vec(),
+            ident_public: AK_PUB[2..].to_vec(),
+            ek_cert: vec![],
+        };
+        let enc = t.encode().unwrap();
+        assert_eq!(TpmEnrollment::decode(&enc).unwrap(), t);
+        let mut long = enc;
+        long.push(0);
+        assert!(TpmEnrollment::decode(&long).is_err());
+        let too_big = TpmEvidence {
+            ident_sig: vec![0; 73],
+            ..TpmEvidence::default()
+        };
+        assert!(too_big.encode().is_err());
     }
 
     #[test]

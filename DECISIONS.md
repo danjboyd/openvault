@@ -345,3 +345,36 @@ behind its seam until the owner decides otherwise.
      `SMOKE_TCTI` runs the whole M2 flow with TPM keys. Tier evidence
      (quotes, credential activation) is step 2; until then a TPM host still
      enrolls with possession evidence at T3.
+
+- **N20. TPM evidence, credential activation, tiers T1/T3/none (M3 steps
+  2 and 4, 2026-12-10).** The wire design is in docs/m3-plan.md, "Step
+  2–4 protocol details". What it settles:
+  1. The checks run in the keeper for now, as M2's enrollment does
+     (N11.1); `vaultd::tpm_attest` is pure functions over bytes, ready to
+     move into the attest process (step 3) unchanged.
+  2. Credential activation is stateless: the credential is an HMAC, under
+     the per-process nonce key, of the nonce and the evidence. The vault
+     stores nothing between the two rounds, and a credential is only good
+     for the exact evidence it was made for, within the nonce's minute.
+  3. T1 needs an EK certificate that chains to an admin-pushed EK CA bundle
+     (`vaultctl ekca`, signed and kept fresh like a policy push) and a
+     quote that matches the golden PCRs. A TPM host without a trusted EK
+     certificate is T3, its keys still TPM-bound. T2 waits on the owner
+     questions in the plan.
+  4. A renewal whose quote fails, signed by the host's own identity key,
+     suspends the host (tier none, no certificate, fetches refused) instead
+     of only refusing it: only the host can produce that signature, so a
+     failure means its boot state changed or its key is being used without
+     its TPM. A possession-only renewal from a TPM host is refused and
+     changes nothing (no downgrade).
+  5. Approvals now sign a review hash: SHA-512/256 of the enrollment record
+     as `pending` shows it, including a nonce that is refreshed each time
+     the host enters Pending or Suspended. Without it, an approval saved by
+     a hostile frontend could be replayed to lift a later suspension (an
+     approval has no time limit, N13). Re-approval adopts the new PCR
+     values.
+  6. Enrollment records are version 2 (TPM part and review nonce); version
+     1 records from M2 still load.
+  7. Proven by `tools/m3-tpm/run.sh` on swtpm with a private EK CA: T1
+     enrollment and a T1-only fetch, then PCR 7 extended, which suspends
+     the host on its next renewal, then re-approval restores it.

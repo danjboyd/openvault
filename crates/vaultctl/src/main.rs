@@ -16,6 +16,7 @@
 //!                                       # HOST and tier as you enrolled it
 //! vaultctl [conn] revoke ID
 //! vaultctl [conn] policy FILE          # push a policy file (signed with your key)
+//! vaultctl [conn] ekca FILE            # push the trusted EK CA bundle (PEM, signed)
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -C ADMIN.crt -K ADMIN.key
 //!       (or OPENVAULT_ADDR, OPENVAULT_NAME, OPENVAULT_CA, OPENVAULT_CERT,
@@ -26,8 +27,8 @@
 //! changes only where the key lives.
 
 use proto::vault::{
-    AdminById, AdminDelete, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList,
-    AdminPolicyPush, AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
+    AdminById, AdminDelete, AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet,
+    AdminList, AdminPolicyPush, AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::io::{Read, Write};
@@ -38,7 +39,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE"
     );
     ExitCode::from(2)
 }
@@ -150,11 +151,13 @@ fn show(reply: VaultMsg) -> Result<(), String> {
         VaultMsg::AdminEnrollList(l) => {
             for e in l.entries {
                 println!(
-                    "{}\t{}\tkey {}\tmax {:?}\t{}",
+                    "{}\t{}\tkey {}\tmax {:?}\tevidence {}\t{}",
                     vaultd::pki::hex16(&e.enrollment_id),
                     e.hostname,
                     vaultd::adminsig::short_fingerprint(&e.key_fingerprint),
                     e.max_tier,
+                    e.evidence_tier
+                        .map_or("none".to_owned(), |t| format!("{t:?}")),
                     e.summary
                 );
             }
@@ -237,6 +240,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
         }),
         [cmd, file] if cmd == "policy" => policy_push(&c, file)?,
+        [cmd, file] if cmd == "ekca" => ekca_push(&c, file)?,
         [cmd, n] if cmd == "delete" => VaultMsg::AdminDelete(AdminDelete {
             request_id: rid(),
             name: name(n)?,
@@ -267,6 +271,27 @@ fn policy_push(c: &Conn, file: &str) -> Result<VaultMsg, String> {
     Ok(VaultMsg::AdminPolicyPush(AdminPolicyPush {
         request_id: rid(),
         policy,
+        issued_at,
+        auth,
+    }))
+}
+
+/// The trusted EK CA bundle (PEM), signed with this admin's key, issued now.
+/// Hosts whose EK certificate chains to one of these can reach tier T1.
+fn ekca_push(c: &Conn, file: &str) -> Result<VaultMsg, String> {
+    let bundle = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let issued_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let auth = sign(
+        c,
+        vaultd::adminsig::EKCA_LABEL,
+        &vaultd::adminsig::ekca_message(issued_at, &bundle),
+    )?;
+    Ok(VaultMsg::AdminEkcaPush(AdminEkcaPush {
+        request_id: rid(),
+        bundle,
         issued_at,
         auth,
     }))
@@ -329,7 +354,7 @@ fn approve(c: &Conn, id: &str, fp: &str, host: &str, tier: Tier) -> Result<(), S
     let auth = sign(
         c,
         vaultd::adminsig::APPROVE_LABEL,
-        &vaultd::adminsig::approve_message(&id, &fpr, host, tier),
+        &vaultd::adminsig::approve_message(&id, &fpr, host, tier, &entry.review),
     )?;
     let reply = client
         .call(&VaultMsg::AdminEnrollApprove(AdminEnrollApproval {

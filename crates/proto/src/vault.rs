@@ -256,6 +256,44 @@ pub struct AttestResponse {
     /// EK certificate or EK public key, AK public key, and credential
     /// activation material, as the attest process defines; empty on renewal.
     pub enrollment_evidence: Vec<u8>,
+    /// The credential recovered with `TPM2_ActivateCredential`, answering
+    /// an [`AttestCredential`]; empty otherwise.
+    pub activation: Vec<u8>,
+}
+
+/// Largest [`AttestResponse::activation`].
+pub const MAX_ACTIVATION: usize = 32;
+/// Largest [`AttestCredential::blob`].
+pub const MAX_CREDENTIAL_BLOB: usize = 1024;
+
+/// `ATTEST_CREDENTIAL`, vault to agent during TPM enrollment: a credential
+/// only the TPM holding the presented EK can recover, and only for the
+/// presented AK (`TPM2_MakeCredential`). The agent answers with the same
+/// `ATTEST_RESPONSE`, `activation` set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttestCredential {
+    pub request_id: RequestId,
+    pub nonce: [u8; 32],
+    /// `TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET` (`proto::tpm::CredentialBlob`).
+    pub blob: Vec<u8>,
+}
+
+impl Message for AttestCredential {
+    const TYPE: MsgType = MsgType::AttestCredential;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.nonce);
+        put_blob(out, &self.blob, MAX_CREDENTIAL_BLOB)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            nonce: r.array()?,
+            blob: r.blob(MAX_CREDENTIAL_BLOB)?.to_vec(),
+        })
+    }
 }
 
 impl Message for AttestResponse {
@@ -267,7 +305,8 @@ impl Message for AttestResponse {
         put_u8(out, self.kind.code());
         put_blob(out, &self.quote, MAX_PAYLOAD)?;
         put_blob(out, &self.event_log, MAX_PAYLOAD)?;
-        put_blob(out, &self.enrollment_evidence, MAX_PAYLOAD)
+        put_blob(out, &self.enrollment_evidence, MAX_PAYLOAD)?;
+        put_blob(out, &self.activation, MAX_ACTIVATION)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -278,6 +317,7 @@ impl Message for AttestResponse {
             quote: r.blob_vec()?,
             event_log: r.blob_vec()?,
             enrollment_evidence: r.blob_vec()?,
+            activation: r.blob(MAX_ACTIVATION)?.to_vec(),
         })
     }
 }
@@ -771,6 +811,39 @@ impl Message for AdminPolicyPush {
     }
 }
 
+/// `ADMIN_EKCA_PUSH`: replace the trusted EK CA bundle (PEM), signed like a
+/// policy push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminEkcaPush {
+    pub request_id: RequestId,
+    /// PEM certificates of the CAs whose EK certificates mark hardware TPMs.
+    pub bundle: Vec<u8>,
+    /// When the admin signed it (Unix seconds); must exceed the stored one's.
+    pub issued_at: u64,
+    /// The admin's signature over `issued_at` and the bundle's hash.
+    pub auth: AdminAuth,
+}
+
+impl Message for AdminEkcaPush {
+    const TYPE: MsgType = MsgType::AdminEkcaPush;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_blob(out, &self.bundle, MAX_PAYLOAD)?;
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            bundle: r.blob_vec()?,
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
+        })
+    }
+}
+
 /// `ADMIN_ENROLL_BEGIN`: start enrolling a host, capped at a tier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminEnrollBegin {
@@ -1139,6 +1212,8 @@ pub struct PendingEnrollment {
     pub evidence_tier: Option<Tier>,
     /// Human-readable evidence summary for review (EK, AK, PCRs, OS).
     pub summary: String,
+    /// Hash of the record under review; the admin's approval signs it.
+    pub review: [u8; 32],
 }
 
 /// `ADMIN_ENROLL_LIST`: hosts awaiting approval.
@@ -1167,6 +1242,7 @@ impl Message for AdminEnrollList {
                 None => put_bool(out, false),
             }
             put_string(out, &e.summary)?;
+            out.extend_from_slice(&e.review);
         }
         Ok(())
     }
@@ -1192,6 +1268,7 @@ impl Message for AdminEnrollList {
                 max_tier,
                 evidence_tier,
                 summary: r.string()?,
+                review: r.array()?,
             });
         }
         Ok(Self {
@@ -1251,6 +1328,7 @@ pub enum VaultMsg {
     Invalidate(Invalidate),
     Revoked(Revoked),
     Error(Error),
+    AttestCredential(AttestCredential),
     AdminStatus(AdminSimple),
     AdminUnseal(AdminUnseal),
     AdminPut(AdminPut),
@@ -1259,6 +1337,7 @@ pub enum VaultMsg {
     AdminList(AdminList),
     AdminGet(AdminGet),
     AdminPolicyPush(AdminPolicyPush),
+    AdminEkcaPush(AdminEkcaPush),
     AdminEnrollBegin(AdminEnrollBegin),
     AdminEnrollPending(AdminSimple),
     AdminEnrollApprove(AdminEnrollApproval),
@@ -1305,6 +1384,8 @@ impl VaultMsg {
             Self::AdminList(_) => MsgType::AdminList,
             Self::AdminGet(_) => MsgType::AdminGet,
             Self::AdminPolicyPush(_) => MsgType::AdminPolicyPush,
+            Self::AdminEkcaPush(_) => MsgType::AdminEkcaPush,
+            Self::AttestCredential(_) => MsgType::AttestCredential,
             Self::AdminEnrollBegin(_) => MsgType::AdminEnrollBegin,
             Self::AdminEnrollPending(_) => MsgType::AdminEnrollPending,
             Self::AdminEnrollApprove(_) => MsgType::AdminEnrollApprove,
@@ -1356,6 +1437,8 @@ impl VaultMsg {
             Self::AdminList(m) => &m.request_id,
             Self::AdminGet(m) => &m.request_id,
             Self::AdminPolicyPush(m) => &m.request_id,
+            Self::AdminEkcaPush(m) => &m.request_id,
+            Self::AttestCredential(m) => &m.request_id,
             Self::AdminEnrollBegin(m) => &m.request_id,
             Self::AdminEnrollApprove(m) => &m.request_id,
             Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => &m.request_id,
@@ -1406,6 +1489,8 @@ impl VaultMsg {
             Self::AdminList(m) => m.encode_body(out),
             Self::AdminGet(m) => m.encode_body(out),
             Self::AdminPolicyPush(m) => m.encode_body(out),
+            Self::AdminEkcaPush(m) => m.encode_body(out),
+            Self::AttestCredential(m) => m.encode_body(out),
             Self::AdminEnrollBegin(m) => m.encode_body(out),
             Self::AdminEnrollApprove(m) => m.encode_body(out),
             Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => {
@@ -1464,6 +1549,8 @@ impl VaultMsg {
             MsgType::AdminList => Self::AdminList(AdminList::decode(payload)?),
             MsgType::AdminGet => Self::AdminGet(AdminGet::decode(payload)?),
             MsgType::AdminPolicyPush => Self::AdminPolicyPush(AdminPolicyPush::decode(payload)?),
+            MsgType::AdminEkcaPush => Self::AdminEkcaPush(AdminEkcaPush::decode(payload)?),
+            MsgType::AttestCredential => Self::AttestCredential(AttestCredential::decode(payload)?),
             MsgType::AdminEnrollBegin => Self::AdminEnrollBegin(AdminEnrollBegin::decode(payload)?),
             MsgType::AdminEnrollPending => Self::AdminEnrollPending(AdminSimple::decode(payload)?),
             MsgType::AdminEnrollApprove => {
@@ -1559,6 +1646,21 @@ mod tests {
                 quote: vec![1, 2, 3],
                 event_log: vec![4],
                 enrollment_evidence: vec![],
+                activation: vec![7; 32],
+            }),
+            VaultMsg::AttestCredential(AttestCredential {
+                request_id: RID,
+                nonce: [2; 32],
+                blob: vec![0, 1, 9, 0, 0],
+            }),
+            VaultMsg::AdminEkcaPush(AdminEkcaPush {
+                request_id: RID,
+                bundle: b"-----BEGIN CERTIFICATE-----".to_vec(),
+                issued_at: 1_800_000_001,
+                auth: AdminAuth {
+                    cert_der: vec![2; 30],
+                    signature: vec![1; 64],
+                },
             }),
             VaultMsg::CertIssue(CertIssue {
                 request_id: RID,
@@ -1714,6 +1816,7 @@ mod tests {
                     max_tier: Tier::T1,
                     evidence_tier: Some(Tier::T2),
                     summary: "EK ok; PCR7 differs".into(),
+                    review: [9; 32],
                 }],
             }),
             VaultMsg::AdminAuditEntries(AdminAuditEntries {

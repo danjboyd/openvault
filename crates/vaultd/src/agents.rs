@@ -3,7 +3,8 @@
 //!
 //! Enrollment records and the policy are ordinary store records under the
 //! reserved `sys/` prefix, sealed under MK and covered by the signed root.
-//! Evidence is possession only in M2, so every host is at most tier T3.
+//! Evidence is possession of a software key (T3), or a TPM quote with
+//! credential activation (docs/m3-plan.md, "Step 2–4 protocol details").
 
 use crate::adminsig;
 use crate::pki::hex16;
@@ -11,9 +12,11 @@ use crate::policy::{self, Location, Policy, Requester, Tier as PTier};
 use crate::service::{ServiceError, Vault};
 use crate::storage::Storage;
 use crate::store::StoreError;
+use crate::tpm_attest;
 use crypto::hash::{Hash, sha512_256};
 use crypto::{e2e, ident};
 use proto::codec::{put_blob, put_string, put_u8, put_u64};
+use proto::tpm::{TpmEnrollment, TpmEvidence};
 use proto::vault::{AdminAuth, EvidenceKind, PendingEnrollment, Tier};
 use proto::{Reader, SecretName};
 use zeroize::Zeroizing;
@@ -32,7 +35,9 @@ pub const CODE_LEN: usize = 32;
 pub const NONCE_SECS: u64 = 60;
 /// Signature label for attestation responses.
 pub const ATTEST_LABEL: &str = "attest";
-const RECORD_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 2;
+/// The trusted EK CA bundle record: `issued_at (u64) | PEM`.
+pub const EKCA_NAME: &str = "sys/ekca";
 
 /// Whether `name` is reserved for the vault.
 #[must_use]
@@ -51,6 +56,8 @@ pub enum State {
     Active,
     /// Revoked; terminal.
     Revoked,
+    /// A renewal check failed: tier none until an admin re-approves.
+    Suspended,
 }
 
 impl State {
@@ -60,6 +67,7 @@ impl State {
             Self::Pending => 2,
             Self::Active => 3,
             Self::Revoked => 4,
+            Self::Suspended => 5,
         }
     }
 
@@ -69,6 +77,7 @@ impl State {
             2 => Self::Pending,
             3 => Self::Active,
             4 => Self::Revoked,
+            5 => Self::Suspended,
             _ => return None,
         })
     }
@@ -127,6 +136,67 @@ pub struct Enrollment {
     pub kem: Vec<u8>,
     /// Enrollment location (changes only through `enroll migrate`).
     pub location: Location,
+    /// TPM evidence on record; `None` for a software-key host.
+    pub tpm: Option<TpmRecord>,
+    /// Fresh each time the host enters `Pending` or `Suspended`, so an
+    /// admin's approval covers exactly one review and can't be replayed.
+    pub review_nonce: [u8; 16],
+}
+
+/// What a TPM host's enrollment established.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TpmRecord {
+    /// EK `TPMT_PUBLIC`.
+    pub ek_public: Vec<u8>,
+    /// AK `TPMT_PUBLIC`.
+    pub ak_public: Vec<u8>,
+    /// EK certificate (DER), or empty.
+    pub ek_cert: Vec<u8>,
+    /// Golden PCR mask and digest (approved values).
+    pub golden_mask: u32,
+    /// SHA-256 over the golden PCR values.
+    pub golden: [u8; 32],
+    /// The tier the latest check supported.
+    pub checked: Tier,
+    /// The PCR digest a failed renewal quoted, for the admin to review.
+    pub seen: Option<[u8; 32]>,
+}
+
+const MAX_TPM_STRUCT: usize = 1024;
+
+impl TpmRecord {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), proto::ProtoError> {
+        put_blob(out, &self.ek_public, MAX_TPM_STRUCT)?;
+        put_blob(out, &self.ak_public, MAX_TPM_STRUCT)?;
+        put_blob(out, &self.ek_cert, proto::tpm::MAX_EK_CERT)?;
+        out.extend_from_slice(&self.golden_mask.to_be_bytes());
+        out.extend_from_slice(&self.golden);
+        put_u8(out, tier_code(self.checked));
+        match &self.seen {
+            Some(d) => {
+                put_u8(out, 1);
+                out.extend_from_slice(d);
+            }
+            None => put_u8(out, 0),
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, proto::ProtoError> {
+        Ok(Self {
+            ek_public: r.blob(MAX_TPM_STRUCT)?.to_vec(),
+            ak_public: r.blob(MAX_TPM_STRUCT)?.to_vec(),
+            ek_cert: r.blob(proto::tpm::MAX_EK_CERT)?.to_vec(),
+            golden_mask: r.u32()?,
+            golden: r.array()?,
+            checked: tier_from(r.u8()?).ok_or(proto::ProtoError::BadValue)?,
+            seen: if r.option_tag()? {
+                Some(r.array()?)
+            } else {
+                None
+            },
+        })
+    }
 }
 
 impl Enrollment {
@@ -147,6 +217,14 @@ impl Enrollment {
         put_blob(&mut out, &self.identity, ident::PUBLIC_LEN).map_err(bad)?;
         put_blob(&mut out, &self.kem, e2e::PUBLIC_KEY_LEN).map_err(bad)?;
         put_u8(&mut out, location_code(self.location));
+        out.extend_from_slice(&self.review_nonce);
+        match &self.tpm {
+            Some(t) => {
+                put_u8(&mut out, 1);
+                t.write(&mut out).map_err(bad)?;
+            }
+            None => put_u8(&mut out, 0),
+        }
         Ok(out)
     }
 
@@ -159,7 +237,9 @@ impl Enrollment {
         let corrupt = || ServiceError::Store(StoreError::Corrupt);
         let mut r = Reader::new(b);
         let p = (|| -> Result<Self, proto::ProtoError> {
-            if r.u8()? != RECORD_VERSION {
+            // Version 1 (M2) records have no TPM field.
+            let version = r.u8()?;
+            if version != 1 && version != RECORD_VERSION {
                 return Err(proto::ProtoError::BadValue);
             }
             let id = r.array::<16>()?;
@@ -171,6 +251,12 @@ impl Enrollment {
             let identity = r.blob(ident::PUBLIC_LEN)?.to_vec();
             let kem = r.blob(e2e::PUBLIC_KEY_LEN)?.to_vec();
             let location = location_from(r.u8()?).ok_or(proto::ProtoError::BadValue)?;
+            let review_nonce = if version >= 2 { r.array()? } else { [0; 16] };
+            let tpm = if version >= 2 && r.option_tag()? {
+                Some(TpmRecord::read(&mut r)?)
+            } else {
+                None
+            };
             Ok(Self {
                 id,
                 hostname,
@@ -181,6 +267,8 @@ impl Enrollment {
                 identity,
                 kem,
                 location,
+                tpm,
+                review_nonce,
             })
         })()
         .map_err(|_| corrupt())?;
@@ -188,14 +276,72 @@ impl Enrollment {
         Ok(p)
     }
 
-    /// The tier this host has now: possession-only evidence supports T3, and
-    /// never more than the admin's ceiling.
+    /// The tier this host has now: what its latest check supported
+    /// (possession of a software key supports T3), never above the admin's
+    /// ceiling, and none while suspended or not active.
     #[must_use]
-    pub fn tier(&self) -> PTier {
-        // T3 is the weakest; the ceiling can only lower trust, and every
-        // ceiling is at least as strong as T3, so M2 hosts are T3.
-        PTier::T3
+    pub fn tier(&self) -> Option<PTier> {
+        if self.state != State::Active {
+            return None;
+        }
+        let checked = self.tpm.as_ref().map_or(Tier::T3, |t| t.checked);
+        // Lower code = stronger tier; take the weaker of the two.
+        let t = if tier_code(checked) >= tier_code(self.max_tier) {
+            checked
+        } else {
+            self.max_tier
+        };
+        Some(match t {
+            Tier::T1 => PTier::T1,
+            Tier::T2 => PTier::T2,
+            Tier::T3 => PTier::T3,
+        })
     }
+}
+
+impl Enrollment {
+    /// What an admin's approval must cover: the whole record as it stands,
+    /// review nonce included.
+    ///
+    /// # Errors
+    /// [`ServiceError::Store`].
+    pub fn review(&self) -> Result<[u8; 32], ServiceError> {
+        let rec = Zeroizing::new(self.encode()?);
+        Ok(sha512_256(&[b"openvault/review/v1", &rec]))
+    }
+
+    fn summary(&self, trusted: bool) -> String {
+        match &self.tpm {
+            None => "possession of a P-256 identity key (software key, T3)".to_owned(),
+            Some(t) => {
+                let mut s = format!(
+                    "TPM: AK-certified identity key, credential activated; EK {}; PCRs 0,2,4,7,8,9 = {}",
+                    if t.ek_cert.is_empty() {
+                        "without certificate"
+                    } else if trusted {
+                        "certificate chains to a trusted EK CA"
+                    } else {
+                        "certificate not trusted"
+                    },
+                    hex32(&t.golden)
+                );
+                if let Some(seen) = &t.seen {
+                    s.push_str("; SUSPENDED: renewal quoted ");
+                    s.push_str(&hex32(seen));
+                    s.push_str("; approving adopts it");
+                }
+                s
+            }
+        }
+    }
+}
+
+fn hex32(b: &[u8; 32]) -> String {
+    use core::fmt::Write as _;
+    b.iter().fold(String::with_capacity(64), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
 }
 
 fn record_name(id: &[u8; 16]) -> Result<SecretName, ServiceError> {
@@ -242,6 +388,12 @@ pub enum Attest {
     Cert(Vec<u8>),
     /// Code accepted and keys recorded; an admin must approve.
     NeedsApproval,
+    /// TPM enrollment checks passed so far: activate this credential
+    /// (`TPM2B_ID_OBJECT || TPM2B_ENCRYPTED_SECRET`) and answer again.
+    Credential(Vec<u8>),
+    /// A TPM host's renewal failed its checks; it is suspended (tier none)
+    /// until an admin re-approves.
+    Suspended,
     /// The identity is revoked.
     Revoked,
     /// Anything else (no such enrollment, wrong code, expired, bad signature,
@@ -363,6 +515,8 @@ impl Agents {
             identity: Vec::new(),
             kem: Vec::new(),
             location: Location::OnPrem,
+            tpm: None,
+            review_nonce: [0; 16],
         };
         save(v, &e, now)?;
         Ok(NewEnrollment { id, code, expires })
@@ -372,17 +526,25 @@ impl Agents {
     ///
     /// # Errors
     /// Vault errors.
-    pub fn pending<S: Storage>(v: &mut Vault<S>) -> Result<Vec<PendingEnrollment>, ServiceError> {
+    pub fn pending<S: Storage>(
+        v: &mut Vault<S>,
+        now: u64,
+    ) -> Result<Vec<PendingEnrollment>, ServiceError> {
+        let bundle = ekca(v)?;
         let mut out = Vec::new();
         for e in all(v)? {
-            if e.state == State::Pending {
+            if matches!(e.state, State::Pending | State::Suspended) {
+                let trusted = e.tpm.as_ref().is_some_and(|t| {
+                    tpm_attest::ek_trusted(&t.ek_cert, &t.ek_public, &bundle, now)
+                });
                 out.push(PendingEnrollment {
                     enrollment_id: e.id,
                     hostname: e.hostname.clone(),
                     key_fingerprint: adminsig::key_fingerprint(&e.identity),
                     max_tier: e.max_tier,
-                    evidence_tier: Some(Tier::T3),
-                    summary: "possession of a P-256 identity key (software key, T3)".to_owned(),
+                    evidence_tier: Some(if trusted { Tier::T1 } else { Tier::T3 }),
+                    summary: e.summary(trusted),
+                    review: e.review()?,
                 });
             }
         }
@@ -404,7 +566,7 @@ impl Agents {
         now: u64,
     ) -> Result<(), ServiceError> {
         let mut e = load(v, id)?.ok_or(ServiceError::NotFound)?;
-        if e.state != State::Pending {
+        if !matches!(e.state, State::Pending | State::Suspended) {
             return Err(ServiceError::NotFound);
         }
         if !crypto::ct_eq(&adminsig::key_fingerprint(&e.identity), fingerprint) {
@@ -413,9 +575,15 @@ impl Agents {
         v.verify_admin(
             auth,
             adminsig::APPROVE_LABEL,
-            &adminsig::approve_message(id, fingerprint, &e.hostname, e.max_tier),
+            &adminsig::approve_message(id, fingerprint, &e.hostname, e.max_tier, &e.review()?),
             now,
         )?;
+        if let Some(t) = e.tpm.as_mut() {
+            // Re-approval adopts the PCR values the admin just reviewed.
+            if let Some(seen) = t.seen.take() {
+                t.golden = seen;
+            }
+        }
         e.state = State::Active;
         save(v, &e, now)
     }
@@ -438,24 +606,38 @@ impl Agents {
         save(v, &e, now)
     }
 
-    /// Handle `ATTEST_RESPONSE`: first enrollment or renewal.
+    /// Handle `ATTEST_RESPONSE`: first enrollment or renewal, with possession
+    /// (software key) or TPM evidence (docs/m3-plan.md, "Step 2–4 protocol
+    /// details").
     ///
     /// # Errors
     /// Vault errors (store, keeper); protocol problems are [`Attest::Denied`].
+    #[allow(clippy::too_many_arguments)]
     pub fn attest<S: Storage>(
         &mut self,
         v: &mut Vault<S>,
         nonce: &[u8; 32],
         kind: EvidenceKind,
-        sig: &[u8],
+        quote: &[u8],
         evidence: &[u8],
+        activation: &[u8],
         now: u64,
     ) -> Result<Attest, ServiceError> {
         let Some(id) = self.check_nonce(nonce, now) else {
             return Ok(Attest::Denied);
         };
-        if kind != EvidenceKind::Possession {
-            // TPM and MDM evidence arrive in M3.
+        // The identity key's signature: the whole `quote` field for
+        // possession, the first field of the TPM evidence otherwise.
+        let tpm_ev = match kind {
+            EvidenceKind::Possession => None,
+            EvidenceKind::TpmQuote => match TpmEvidence::decode(quote) {
+                Ok(ev) => Some(ev),
+                Err(_) => return Ok(Attest::Denied),
+            },
+            EvidenceKind::MdmAttestation => return Ok(Attest::Denied),
+        };
+        let sig = tpm_ev.as_ref().map_or(quote, |ev| ev.ident_sig.as_slice());
+        if kind == EvidenceKind::Possession && !activation.is_empty() {
             return Ok(Attest::Denied);
         }
         let Some(mut e) = load(v, &id)? else {
@@ -465,22 +647,31 @@ impl Agents {
         transcript.extend_from_slice(&id);
         transcript.extend_from_slice(nonce);
         transcript.extend_from_slice(&sha512_256(&[evidence]));
+        let signed_by = |key: &[u8]| ident::verify(key, ATTEST_LABEL, &transcript, sig).is_ok();
         match e.state {
             State::Revoked => Ok(Attest::Revoked),
             State::Pending => {
                 // Only the key that enrolled learns the state; anyone else
                 // racing the same code gets nothing.
-                if ident::verify(&e.identity, ATTEST_LABEL, &transcript, sig).is_err() {
-                    return Ok(Attest::Denied);
-                }
-                Ok(Attest::NeedsApproval)
+                Ok(if signed_by(&e.identity) {
+                    Attest::NeedsApproval
+                } else {
+                    Attest::Denied
+                })
             }
+            State::Suspended => Ok(if signed_by(&e.identity) {
+                Attest::Suspended
+            } else {
+                Attest::Denied
+            }),
             State::Waiting => {
-                // evidence = code(32) | identity(65) | kem(1216)
-                let (Some(code), Some(identity), Some(kem)) = (
+                // evidence = code(32) | identity(65) | kem(1216) | TPM part
+                let kem_end = CODE_LEN + ident::PUBLIC_LEN + e2e::PUBLIC_KEY_LEN;
+                let (Some(code), Some(identity), Some(kem), Some(rest)) = (
                     evidence.get(..CODE_LEN),
                     evidence.get(CODE_LEN..CODE_LEN + ident::PUBLIC_LEN),
-                    evidence.get(CODE_LEN + ident::PUBLIC_LEN..),
+                    evidence.get(CODE_LEN + ident::PUBLIC_LEN..kem_end),
+                    evidence.get(kem_end..),
                 ) else {
                     return Ok(Attest::Denied);
                 };
@@ -488,29 +679,168 @@ impl Agents {
                     &sha512_256(&[b"openvault/enroll-code/v1", code]),
                     &e.code_hash,
                 );
-                if !code_ok
-                    || now >= e.code_expires
-                    || kem.len() != e2e::PUBLIC_KEY_LEN
-                    || ident::verify(identity, ATTEST_LABEL, &transcript, sig).is_err()
-                {
+                if !code_ok || now >= e.code_expires || !signed_by(identity) {
                     return Ok(Attest::Denied);
                 }
+                let tpm = match &tpm_ev {
+                    None if rest.is_empty() => None,
+                    None => return Ok(Attest::Denied),
+                    Some(ev) => match self
+                        .tpm_enroll(v, nonce, identity, rest, ev, evidence, activation, now)?
+                    {
+                        Ok(rec) => Some(rec),
+                        Err(reply) => return Ok(reply),
+                    },
+                };
                 e.identity = identity.to_vec();
                 e.kem = kem.to_vec();
                 e.code_hash = [0; 32];
                 e.state = State::Pending;
+                e.tpm = tpm;
+                e.review_nonce = crypto::rng::array();
                 save(v, &e, now)?;
                 Ok(Attest::NeedsApproval)
             }
             State::Active => {
-                if !evidence.is_empty()
-                    || ident::verify(&e.identity, ATTEST_LABEL, &transcript, sig).is_err()
-                {
+                if !evidence.is_empty() || !activation.is_empty() || !signed_by(&e.identity) {
                     return Ok(Attest::Denied);
                 }
-                Ok(Attest::Cert(v.issue_agent(&e.id, &e.identity, now)?))
+                let Some(t) = e.tpm.as_mut() else {
+                    // A software-key host renews with possession only.
+                    if tpm_ev.is_some() {
+                        return Ok(Attest::Denied);
+                    }
+                    return Ok(Attest::Cert(v.issue_agent(&e.id, &e.identity, now)?));
+                };
+                // Possession alone is a downgrade: refused, state unchanged.
+                let Some(ev) = tpm_ev.as_ref() else {
+                    return Ok(Attest::Denied);
+                };
+                let ok = renew_tpm(v, t, nonce, ev, now)?;
+                if !ok {
+                    e.state = State::Suspended;
+                    e.review_nonce = crypto::rng::array();
+                }
+                save(v, &e, now)?;
+                if ok {
+                    Ok(Attest::Cert(v.issue_agent(&e.id, &e.identity, now)?))
+                } else {
+                    Ok(Attest::Suspended)
+                }
             }
         }
+    }
+
+    /// TPM first enrollment after the code and identity signature checked:
+    /// the evidence checks, then credential activation. `Err` is the reply
+    /// to send instead of recording the host.
+    #[allow(clippy::too_many_arguments)]
+    fn tpm_enroll<S: Storage>(
+        &self,
+        v: &mut Vault<S>,
+        nonce: &[u8; 32],
+        identity: &[u8],
+        tpm_part: &[u8],
+        ev: &TpmEvidence,
+        evidence: &[u8],
+        activation: &[u8],
+        now: u64,
+    ) -> Result<Result<TpmRecord, Attest>, ServiceError> {
+        let Ok(part) = TpmEnrollment::decode(tpm_part) else {
+            return Ok(Err(Attest::Denied));
+        };
+        let Ok(checked) = tpm_attest::verify_enrollment(nonce, identity, &part, ev) else {
+            return Ok(Err(Attest::Denied));
+        };
+        // Credential activation proves the AK lives in the TPM that holds
+        // this EK. Stateless: derived from the nonce and the evidence, so
+        // the second round needs nothing stored.
+        let cred = self.credential(nonce, evidence);
+        if activation.is_empty() {
+            let Ok(c) = crypto::tpm::make_credential(&checked.ek, &checked.ak_name, &cred) else {
+                return Ok(Err(Attest::Denied));
+            };
+            let blob = proto::tpm::CredentialBlob {
+                id_object: c.id_object,
+                secret: c.encrypted_secret,
+            };
+            let mut out = Vec::new();
+            return Ok(Err(match blob.encode(&mut out) {
+                Ok(()) => Attest::Credential(out),
+                Err(_) => Attest::Denied,
+            }));
+        }
+        if !crypto::ct_eq(activation, &cred) {
+            return Ok(Err(Attest::Denied));
+        }
+        let trusted = tpm_attest::ek_trusted(&part.ek_cert, &part.ek_public, &ekca(v)?, now);
+        Ok(Ok(TpmRecord {
+            ek_public: part.ek_public,
+            ak_public: part.ak_public,
+            ek_cert: part.ek_cert,
+            golden_mask: checked.golden.mask,
+            golden: checked.golden.digest,
+            checked: if trusted { Tier::T1 } else { Tier::T3 },
+            seen: None,
+        }))
+    }
+
+    /// The credential a TPM enrollment must recover.
+    fn credential(&self, nonce: &[u8; 32], evidence: &[u8]) -> [u8; 32] {
+        crypto::hash::hmac_sha256(
+            self.nonce_key.as_slice(),
+            &[b"openvault/activate/v1", nonce, &sha512_256(&[evidence])],
+        )
+    }
+
+    /// Replace the trusted EK CA bundle (admin). Signed and kept fresh like a
+    /// policy push; every certificate in it must parse.
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] for a bad bundle or issue time;
+    /// [`ServiceError::AdminAuth`]; vault errors.
+    pub fn push_ekca<S: Storage>(
+        v: &mut Vault<S>,
+        bundle: &[u8],
+        issued_at: u64,
+        auth: &AdminAuth,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::pem::PemObject;
+        let mut n = 0usize;
+        for c in CertificateDer::pem_slice_iter(bundle) {
+            let c = c.map_err(|_| ServiceError::Policy)?;
+            webpki::anchor_from_trusted_cert(&c).map_err(|_| ServiceError::Policy)?;
+            n = n.saturating_add(1);
+        }
+        if n == 0 && !bundle.is_empty() {
+            return Err(ServiceError::Policy);
+        }
+        v.verify_admin(
+            auth,
+            adminsig::EKCA_LABEL,
+            &adminsig::ekca_message(issued_at, bundle),
+            now,
+        )?;
+        let name = SecretName::new(EKCA_NAME).map_err(|_| ServiceError::Policy)?;
+        let last = match v.latest_version(&name) {
+            Some(ver) => {
+                let s = v.get(&name, Some(ver))?;
+                let t = s.value.as_slice().get(..8).ok_or(ServiceError::Policy)?;
+                u64::from_be_bytes(t.try_into().map_err(|_| ServiceError::Policy)?)
+            }
+            None => 0,
+        };
+        if issued_at <= last
+            || issued_at > now.saturating_add(POLICY_CLOCK_SKEW)
+            || issued_at < now.saturating_sub(POLICY_CLOCK_SKEW)
+        {
+            return Err(ServiceError::Policy);
+        }
+        let mut rec = issued_at.to_be_bytes().to_vec();
+        rec.extend_from_slice(bundle);
+        v.put(&name, &rec, [0; 32], now).map(drop)
     }
 
     /// Store a new policy (admin). It must parse, secrets under `sys/` can't
@@ -627,14 +957,17 @@ impl Agents {
         match e.state {
             State::Active => {}
             State::Revoked => return Ok(Fetched::Revoked),
-            State::Waiting | State::Pending => return Ok(Fetched::Denied),
+            State::Waiting | State::Pending | State::Suspended => return Ok(Fetched::Denied),
         }
         if is_reserved(name.as_str()) {
             return Ok(Fetched::Denied);
         }
+        let Some(tier) = e.tier() else {
+            return Ok(Fetched::Denied);
+        };
         let who = Requester {
             host: &e.hostname,
-            tier: e.tier(),
+            tier,
             location: e.location,
             account,
             app: (!exe_path.is_empty()).then_some(exe_path),
@@ -690,6 +1023,41 @@ fn load<S: Storage>(v: &mut Vault<S>, id: &[u8; 16]) -> Result<Option<Enrollment
             Ok(Some(e))
         }
         Err(ServiceError::NotFound) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// A TPM host's renewal quote: it must match the golden PCRs. The identity
+/// key signed the response, so a failure is the host itself (changed boot
+/// state, or its key used without its TPM): returns false and records what
+/// was quoted for the admin. On success, re-checks the EK certificate (the
+/// trusted bundle may have changed).
+fn renew_tpm<S: Storage>(
+    v: &mut Vault<S>,
+    rec: &mut TpmRecord,
+    nonce: &[u8; 32],
+    ev: &TpmEvidence,
+    now: u64,
+) -> Result<bool, ServiceError> {
+    match tpm_attest::verify_quote(nonce, &rec.ak_public, ev) {
+        Ok(q) if q.mask == rec.golden_mask && crypto::ct_eq(&q.digest, &rec.golden) => {
+            let trusted = tpm_attest::ek_trusted(&rec.ek_cert, &rec.ek_public, &ekca(v)?, now);
+            rec.checked = if trusted { Tier::T1 } else { Tier::T3 };
+            Ok(true)
+        }
+        other => {
+            rec.seen = Some(other.map_or([0; 32], |q| q.digest));
+            Ok(false)
+        }
+    }
+}
+
+/// The trusted EK CA bundle (PEM), or empty.
+fn ekca<S: Storage>(v: &mut Vault<S>) -> Result<Vec<u8>, ServiceError> {
+    let name = SecretName::new(EKCA_NAME).map_err(|_| ServiceError::Policy)?;
+    match v.get(&name, None) {
+        Ok(s) => Ok(s.value.as_slice().get(8..).unwrap_or_default().to_vec()),
+        Err(ServiceError::NotFound) => Ok(Vec::new()),
         Err(err) => Err(err),
     }
 }

@@ -173,6 +173,20 @@ fn m2_acceptance() {
         "no certificate before approval"
     );
     let fp = vaultd::adminsig::key_fingerprint(&ident.ident.public_key());
+    let VaultMsg::AdminEnrollList(list) = admin_call(
+        &mut admin,
+        &VaultMsg::AdminEnrollPending(proto::vault::AdminSimple {
+            request_id: [6; 16],
+        }),
+    ) else {
+        panic!("no pending list");
+    };
+    let review = list
+        .entries
+        .iter()
+        .find(|e| e.enrollment_id == code.enrollment_id)
+        .unwrap()
+        .review;
     assert!(matches!(
         admin_call(
             &mut admin,
@@ -180,19 +194,19 @@ fn m2_acceptance() {
                 request_id: [5; 16],
                 id: code.enrollment_id,
                 key_fingerprint: fp,
-                auth:
-                    vaultd::adminsig::sign(
-                        &akey,
-                        &acert,
-                        vaultd::adminsig::APPROVE_LABEL,
-                        &vaultd::adminsig::approve_message(
-                            &code.enrollment_id,
-                            &fp,
-                            "web01",
-                            Tier::T3,
-                        ),
-                    )
-                    .unwrap(),
+                auth: vaultd::adminsig::sign(
+                    &akey,
+                    &acert,
+                    vaultd::adminsig::APPROVE_LABEL,
+                    &vaultd::adminsig::approve_message(
+                        &code.enrollment_id,
+                        &fp,
+                        "web01",
+                        Tier::T3,
+                        &review,
+                    ),
+                )
+                .unwrap(),
             })
         ),
         VaultMsg::AdminOk(_)

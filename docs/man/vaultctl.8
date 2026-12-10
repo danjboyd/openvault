@@ -66,13 +66,23 @@ Push a
 signed with the administrator key.
 The vault checks the signature itself and refuses a policy older than the
 current one.
+.It Cm ekca Ar file
+Push the bundle of trusted TPM endorsement-key CA certificates
+.Pq PEM ,
+signed with the administrator key.
+A host whose EK certificate chains to one of them, and whose boot
+measurements match the approved values, is tier T1.
+The bundle replaces the previous one; an empty file trusts none.
 .It Cm enroll Ar host Op Cm T1 | T2 | T3
 Start enrolling
 .Ar host
 and print its enrollment ID and one-time code
 .Pq valid for 15 minutes .
 .It Cm pending
-List hosts waiting for approval, with their key fingerprints.
+List hosts waiting for approval, with their key fingerprints and a summary
+of their evidence.
+A TPM host whose boot measurements changed is listed as suspended, with the
+old and new values; approving it adopts the new ones.
 .It Cm approve Ar id fingerprint host Op Cm T1 | T2 | T3
 Approve the host key with
 .Ar fingerprint ,
@@ -83,8 +93,10 @@ on the host, as
 .Ar host
 at the tier given to
 .Cm enroll .
-The signature covers all of these: the vault refuses if it holds a
-different key, hostname or tier.
+The signature covers all of these, and the record as
+.Cm pending
+showed it: the vault refuses if it holds a different key, hostname, tier
+or evidence, so an approval can't be replayed later.
 .It Cm revoke Ar id
 Revoke a host; its agent purges its cache and is refused from then on.
 .El

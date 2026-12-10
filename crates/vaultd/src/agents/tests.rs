@@ -76,7 +76,7 @@ impl Admin {
             &self.key,
             &self.cert,
             adminsig::APPROVE_LABEL,
-            &adminsig::approve_message(id, fp, hostname, tier),
+            &adminsig::approve_message(id, fp, hostname, tier, &review_of(v, id)),
         )
         .unwrap();
         Agents::approve(v, id, fp, &auth, NOW)
@@ -100,6 +100,15 @@ impl Admin {
     }
 }
 
+/// The review hash `pending` shows for `id` (zero if it isn't listed).
+fn review_of(v: &mut Vault, id: &[u8; 16]) -> [u8; 32] {
+    Agents::pending(v, NOW)
+        .unwrap()
+        .iter()
+        .find(|p| p.enrollment_id == *id)
+        .map_or([0; 32], |p| p.review)
+}
+
 fn fp(h: &Host) -> [u8; 32] {
     adminsig::key_fingerprint(&h.ident.public_key())
 }
@@ -111,11 +120,11 @@ fn enroll(a: &mut Agents, v: &mut Vault, h: &Host, hostname: &str) -> [u8; 16] {
     let ev = h.evidence(code.as_slice());
     let sig = h.sign(&id, &nonce, &ev);
     assert_eq!(
-        a.attest(v, &nonce, EvidenceKind::Possession, &sig, &ev, NOW)
+        a.attest(v, &nonce, EvidenceKind::Possession, &sig, &ev, &[], NOW)
             .unwrap(),
         Attest::NeedsApproval
     );
-    let pend = Agents::pending(v).unwrap();
+    let pend = Agents::pending(v, NOW).unwrap();
     assert!(
         pend.iter()
             .any(|p| p.enrollment_id == id && p.hostname == hostname)
@@ -127,7 +136,7 @@ fn enroll(a: &mut Agents, v: &mut Vault, h: &Host, hostname: &str) -> [u8; 16] {
 fn renew(a: &mut Agents, v: &mut Vault, h: &Host, id: &[u8; 16]) -> Attest {
     let nonce = a.challenge(*id, NOW);
     let sig = h.sign(id, &nonce, &[]);
-    a.attest(v, &nonce, EvidenceKind::Possession, &sig, &[], NOW)
+    a.attest(v, &nonce, EvidenceKind::Possession, &sig, &[], &[], NOW)
         .unwrap()
 }
 
@@ -289,6 +298,7 @@ fn enroll_approve_renew_fetch_revoke() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "one table of refusals")]
 fn bad_enrollments_are_denied() {
     let (dir, mut v) = vault();
     let mut a = Agents::new();
@@ -300,8 +310,16 @@ fn bad_enrollments_are_denied() {
     let ev = h.evidence(&[0u8; CODE_LEN]);
     let sig = h.sign(&id, &nonce, &ev);
     assert_eq!(
-        a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev, NOW)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::Possession,
+            &sig,
+            &ev,
+            &[],
+            NOW
+        )
+        .unwrap(),
         Attest::Denied
     );
     // A nonce for another enrollment, or a forged one, is refused.
@@ -309,16 +327,32 @@ fn bad_enrollments_are_denied() {
     forged[31] ^= 1;
     let sig = h.sign(&id, &forged, &ev);
     assert_eq!(
-        a.attest(&mut v, &forged, EvidenceKind::Possession, &sig, &ev, NOW)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &forged,
+            EvidenceKind::Possession,
+            &sig,
+            &ev,
+            &[],
+            NOW
+        )
+        .unwrap(),
         Attest::Denied
     );
     // A nonce from another keeper process (restart) is refused.
     let other = Agents::new().challenge(id, NOW);
     let sig = h.sign(&id, &other, &ev);
     assert_eq!(
-        a.attest(&mut v, &other, EvidenceKind::Possession, &sig, &ev, NOW)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &other,
+            EvidenceKind::Possession,
+            &sig,
+            &ev,
+            &[],
+            NOW
+        )
+        .unwrap(),
         Attest::Denied
     );
     // Right code, signature by a different key.
@@ -326,16 +360,32 @@ fn bad_enrollments_are_denied() {
     let ev = h.evidence(code.as_slice());
     let sig = Host::new().sign(&id, &nonce, &ev);
     assert_eq!(
-        a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev, NOW)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::Possession,
+            &sig,
+            &ev,
+            &[],
+            NOW
+        )
+        .unwrap(),
         Attest::Denied
     );
     // Expired code.
     let nonce = a.challenge(id, expires);
     let sig = h.sign(&id, &nonce, &ev);
     assert_eq!(
-        a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev, expires)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::Possession,
+            &sig,
+            &ev,
+            &[],
+            expires
+        )
+        .unwrap(),
         Attest::Denied
     );
     // Stale nonce.
@@ -348,6 +398,7 @@ fn bad_enrollments_are_denied() {
             EvidenceKind::Possession,
             &sig,
             &ev,
+            &[],
             NOW + NONCE_SECS
         )
         .unwrap(),
@@ -357,8 +408,16 @@ fn bad_enrollments_are_denied() {
     let nonce = a.challenge([9; 16], NOW);
     let sig = h.sign(&[9; 16], &nonce, &ev);
     assert_eq!(
-        a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev, NOW)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::Possession,
+            &sig,
+            &ev,
+            &[],
+            NOW
+        )
+        .unwrap(),
         Attest::Denied
     );
     // Approve only works on pending.
@@ -379,8 +438,16 @@ fn code_is_single_use() {
     let nonce = a.challenge(id, NOW);
     let sig = h.sign(&id, &nonce, &ev);
     assert_eq!(
-        a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev, NOW)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::Possession,
+            &sig,
+            &ev,
+            &[],
+            NOW
+        )
+        .unwrap(),
         Attest::NeedsApproval
     );
     // A second host with the same code can't replace the keys, and isn't
@@ -390,8 +457,16 @@ fn code_is_single_use() {
     let nonce = a.challenge(id, NOW);
     let sig = h2.sign(&id, &nonce, &ev2);
     assert_eq!(
-        a.attest(&mut v, &nonce, EvidenceKind::Possession, &sig, &ev2, NOW)
-            .unwrap(),
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::Possession,
+            &sig,
+            &ev2,
+            &[],
+            NOW
+        )
+        .unwrap(),
         Attest::Denied,
         "state stays pending with the first host's keys"
     );
@@ -409,7 +484,7 @@ fn code_is_single_use() {
         &k2,
         &c2,
         adminsig::APPROVE_LABEL,
-        &adminsig::approve_message(&id, &fp(&h), "web03", Tier::T3),
+        &adminsig::approve_message(&id, &fp(&h), "web03", Tier::T3, &review_of(&mut v, &id)),
     )
     .unwrap();
     assert_eq!(
@@ -526,6 +601,8 @@ fn enrollment_record_round_trips_and_rejects_junk() {
         identity: vec![4; 65],
         kem: vec![5; e2e::PUBLIC_KEY_LEN],
         location: Location::Oci,
+        tpm: None,
+        review_nonce: [6; 16],
     };
     let b = e.encode().unwrap();
     assert_eq!(Enrollment::decode(&b).unwrap(), e);
@@ -533,4 +610,197 @@ fn enrollment_record_round_trips_and_rejects_junk() {
     trailing.push(0);
     assert!(Enrollment::decode(&trailing).is_err());
     assert!(Enrollment::decode(&b[..b.len() - 1]).is_err());
+    // With TPM evidence, suspended.
+    let t = Enrollment {
+        state: State::Suspended,
+        tpm: Some(TpmRecord {
+            ek_public: vec![1; 280],
+            ak_public: vec![2; 88],
+            ek_cert: vec![3; 900],
+            golden_mask: 0x395,
+            golden: [4; 32],
+            checked: Tier::T1,
+            seen: Some([5; 32]),
+        }),
+        ..e.clone()
+    };
+    let b = t.encode().unwrap();
+    assert_eq!(Enrollment::decode(&b).unwrap(), t);
+    for n in 0..b.len() {
+        assert!(Enrollment::decode(&b[..n]).is_err());
+    }
+    // An M2 (version 1) record still loads: no TPM part, zero review nonce.
+    let mut v1 = vec![1u8];
+    let b = e.encode().unwrap();
+    let loc_end = b.len() - 1 - 16 - 1; // .. location | nonce | tpm tag
+    v1.extend_from_slice(&b[1..=loc_end]);
+    let old = Enrollment::decode(&v1).unwrap();
+    assert_eq!(old.review_nonce, [0; 16]);
+    assert_eq!(old.tpm, None);
+    assert_eq!(old.location, Location::Oci);
+}
+
+/// A TPM host's renewal: possession alone is a downgrade and refused; a
+/// quote that doesn't match the golden PCRs suspends it (tier none, no
+/// fetch); an approval signed before the suspension can't lift it; a fresh
+/// one adopts the new values. The TPM checks themselves are covered by
+/// `tpm_attest` and tools/m3-tpm with real quotes; here the quote is junk.
+#[test]
+#[allow(clippy::many_single_char_names, reason = "test")]
+fn tpm_host_suspends_and_old_approvals_do_not_replay() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let h = Host::new();
+    let admin = Admin::new(&mut v);
+    let id = enroll(&mut a, &mut v, &h, "web01");
+    // The approval that was just accepted, kept by a hostile frontend.
+    let e = load(&mut v, &id).unwrap().unwrap();
+    // Make the record a TPM host's, as a TPM enrollment would have.
+    let mut e = e;
+    e.tpm = Some(TpmRecord {
+        ek_public: vec![1; 10],
+        ak_public: vec![2; 10],
+        ek_cert: Vec::new(),
+        golden_mask: tpm_attest::pcr_mask(),
+        golden: [7; 32],
+        checked: Tier::T3,
+        seen: None,
+    });
+    save(&mut v, &e, NOW).unwrap();
+    assert_eq!(e.tier(), Some(PTier::T3));
+
+    // Possession only: refused, and nothing changes.
+    assert_eq!(renew(&mut a, &mut v, &h, &id), Attest::Denied);
+    assert_eq!(load(&mut v, &id).unwrap().unwrap().state, State::Active);
+
+    // A quote that fails (here: unparseable) under a valid identity
+    // signature suspends the host.
+    let tpm_renew = |a: &mut Agents, v: &mut Vault| {
+        let nonce = a.challenge(id, NOW);
+        let ev = TpmEvidence {
+            ident_sig: h.sign(&id, &nonce, &[]),
+            quote_attest: vec![0xff; 40],
+            quote_sig: vec![0; 10],
+            ..TpmEvidence::default()
+        };
+        a.attest(
+            v,
+            &nonce,
+            EvidenceKind::TpmQuote,
+            &ev.encode().unwrap(),
+            &[],
+            &[],
+            NOW,
+        )
+        .unwrap()
+    };
+    assert_eq!(tpm_renew(&mut a, &mut v), Attest::Suspended);
+    let s = load(&mut v, &id).unwrap().unwrap();
+    assert_eq!(s.state, State::Suspended);
+    assert_eq!(s.tier(), None);
+    assert_eq!(s.tpm.as_ref().unwrap().seen, Some([0; 32]));
+    v.put(&n("db/password"), b"hunter2", [0; 32], NOW).unwrap();
+    assert!(matches!(
+        a.fetch(
+            &mut v,
+            &id,
+            &[1; 16],
+            &n("db/password"),
+            None,
+            "www",
+            "",
+            NOW
+        )
+        .unwrap(),
+        Fetched::Denied
+    ));
+    // Still suspended on the next try; a forged identity signature learns
+    // nothing.
+    assert_eq!(tpm_renew(&mut a, &mut v), Attest::Suspended);
+    let other = Host::new();
+    let nonce = a.challenge(id, NOW);
+    let ev = TpmEvidence {
+        ident_sig: other.sign(&id, &nonce, &[]),
+        ..TpmEvidence::default()
+    };
+    assert_eq!(
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::TpmQuote,
+            &ev.encode().unwrap(),
+            &[],
+            &[],
+            NOW
+        )
+        .unwrap(),
+        Attest::Denied
+    );
+
+    // An approval over the record as it was before the suspension (what a
+    // frontend could have kept) is refused.
+    let old_review = e.review().unwrap();
+    let replay = adminsig::sign(
+        &admin.key,
+        &admin.cert,
+        adminsig::APPROVE_LABEL,
+        &adminsig::approve_message(&id, &fp(&h), "web01", Tier::T1, &old_review),
+    )
+    .unwrap();
+    assert_eq!(
+        Agents::approve(&mut v, &id, &fp(&h), &replay, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    // A fresh approval adopts the new measurements.
+    admin.approve(&mut v, &id, &fp(&h)).unwrap();
+    let r = load(&mut v, &id).unwrap().unwrap();
+    assert_eq!(r.state, State::Active);
+    let t = r.tpm.unwrap();
+    assert_eq!((t.golden, t.seen), ([0; 32], None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A software-key host can't renew with TPM evidence, and possession
+/// evidence with an activation field is refused.
+#[test]
+#[allow(clippy::many_single_char_names, reason = "test")]
+fn evidence_kinds_do_not_mix() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let h = Host::new();
+    let id = enroll(&mut a, &mut v, &h, "web02");
+    let nonce = a.challenge(id, NOW);
+    let ev = TpmEvidence {
+        ident_sig: h.sign(&id, &nonce, &[]),
+        ..TpmEvidence::default()
+    };
+    assert_eq!(
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::TpmQuote,
+            &ev.encode().unwrap(),
+            &[],
+            &[],
+            NOW
+        )
+        .unwrap(),
+        Attest::Denied
+    );
+    let sig = h.sign(&id, &nonce, &[]);
+    assert_eq!(
+        a.attest(
+            &mut v,
+            &nonce,
+            EvidenceKind::Possession,
+            &sig,
+            &[],
+            &[1; 32],
+            NOW
+        )
+        .unwrap(),
+        Attest::Denied
+    );
+    assert!(matches!(renew(&mut a, &mut v, &h, &id), Attest::Cert(_)));
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -42,6 +42,7 @@ pub enum MsgType {
     Invalidate = 0x07,
     Revoked = 0x08,
     Error = 0x09,
+    AttestCredential = 0x0a,
 
     AdminStatus = 0x40,
     AdminUnseal = 0x41,
@@ -65,6 +66,7 @@ pub enum MsgType {
     AdminRekeyShares = 0x53,
     AdminRotateMaster = 0x54,
     AdminPromote = 0x55,
+    AdminEkcaPush = 0x56,
 
     AdminOk = 0x60,
     AdminPendingOp = 0x61,
@@ -83,7 +85,7 @@ pub enum MsgType {
 
 impl MsgType {
     /// Every defined type, in code order.
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 45] = [
         Self::Hello,
         Self::AttestChallenge,
         Self::AttestResponse,
@@ -93,6 +95,7 @@ impl MsgType {
         Self::Invalidate,
         Self::Revoked,
         Self::Error,
+        Self::AttestCredential,
         Self::AdminStatus,
         Self::AdminUnseal,
         Self::AdminPut,
@@ -115,6 +118,7 @@ impl MsgType {
         Self::AdminRekeyShares,
         Self::AdminRotateMaster,
         Self::AdminPromote,
+        Self::AdminEkcaPush,
         Self::AdminOk,
         Self::AdminPendingOp,
         Self::AdminStatusInfo,
@@ -285,7 +289,7 @@ mod tests {
         let mut codes: Vec<u8> = MsgType::ALL.iter().map(|t| t.code()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 43);
+        assert_eq!(codes.len(), 45);
     }
 
     #[test]

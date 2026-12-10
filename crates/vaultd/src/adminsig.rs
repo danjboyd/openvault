@@ -27,6 +27,8 @@ use rustls::pki_types::{CertificateDer, UnixTime};
 pub const APPROVE_LABEL: &str = "admin-approve";
 /// Label for pushing a policy.
 pub const POLICY_LABEL: &str = "admin-policy";
+/// Label for pushing the trusted EK CA bundle.
+pub const EKCA_LABEL: &str = "admin-ekca";
 
 /// Fingerprint of a host identity key (shown to the host operator and the
 /// approving admin).
@@ -57,6 +59,7 @@ pub fn approve_message(
     fingerprint: &[u8; 32],
     hostname: &str,
     max_tier: proto::vault::Tier,
+    review: &[u8; 32],
 ) -> Vec<u8> {
     let mut m = id.to_vec();
     m.extend_from_slice(fingerprint);
@@ -68,6 +71,17 @@ pub fn approve_message(
             .to_be_bytes(),
     );
     m.extend_from_slice(hostname.as_bytes());
+    // The record under review, so an approval can't be replayed to lift a
+    // later suspension (docs/m3-plan.md, "Renewal").
+    m.extend_from_slice(review);
+    m
+}
+
+/// What an EK CA bundle push signs.
+#[must_use]
+pub fn ekca_message(issued_at: u64, bundle: &[u8]) -> Vec<u8> {
+    let mut m = issued_at.to_be_bytes().to_vec();
+    m.extend_from_slice(&sha512_256(&[b"openvault/ekca/v1", bundle]));
     m
 }
 
@@ -147,7 +161,7 @@ mod tests {
         let ca = Ca::generate(NOW).unwrap();
         let (key, spki) = generate_admin_key().unwrap();
         let cert = ca.issue_admin("alice", &spki, NOW).unwrap();
-        let msg = approve_message(&[1; 16], &[2; 32], "h", proto::vault::Tier::T3);
+        let msg = approve_message(&[1; 16], &[2; 32], "h", proto::vault::Tier::T3, &[0; 32]);
         let auth = sign(&key, &cert, APPROVE_LABEL, &msg).unwrap();
         assert_eq!(
             verify(ca.cert_der(), &auth, APPROVE_LABEL, &msg, NOW).as_deref(),
@@ -160,7 +174,7 @@ mod tests {
                 ca.cert_der(),
                 &auth,
                 APPROVE_LABEL,
-                &approve_message(&[1; 16], &[3; 32], "h", proto::vault::Tier::T3),
+                &approve_message(&[1; 16], &[3; 32], "h", proto::vault::Tier::T3, &[0; 32]),
                 NOW
             )
             .is_none()

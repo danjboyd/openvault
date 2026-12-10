@@ -71,6 +71,10 @@ impl TpmKey {
     }
 }
 
+/// An `ATTEST_RESPONSE`'s evidence kind, `quote` field and enrollment
+/// evidence.
+pub type AttestParts = (proto::vault::EvidenceKind, Vec<u8>, Zeroizing<Vec<u8>>);
+
 /// The host's identity key.
 #[derive(Debug)]
 pub enum IdentKey {
@@ -327,6 +331,81 @@ impl Identity {
         ev.extend_from_slice(&self.ident.public_key());
         ev.extend_from_slice(&self.kem.public_key().map_err(|_| AgentError::Crypto)?);
         Ok(ev)
+    }
+
+    /// Build an `ATTEST_RESPONSE`'s evidence: `(kind, quote, enrollment
+    /// evidence)`. `code` is the enrollment code on first enrollment, `None`
+    /// on renewal. A software key proves possession; a TPM key adds the
+    /// TPM part and a quote (docs/m3-plan.md, "Evidence on the wire").
+    ///
+    /// # Errors
+    /// [`AgentError::Crypto`].
+    pub fn attest_response(
+        &self,
+        nonce: &[u8; 32],
+        code: Option<&[u8]>,
+    ) -> Result<AttestParts, AgentError> {
+        let mut ev = Zeroizing::new(match code {
+            Some(c) => self.evidence(c)?,
+            None => Vec::new(),
+        });
+        let IdentKey::Tpm(k) = &self.ident else {
+            let sig = self.sign_attest(nonce, &ev)?;
+            return Ok((proto::vault::EvidenceKind::Possession, sig, ev));
+        };
+        let enc = |_| AgentError::Crypto;
+        let (quote, certify) = k
+            .with(|t| {
+                let q = t.quote(nonce, &vaultd::tpm_attest::PCRS)?;
+                let c = match code {
+                    Some(_) => Some(t.certify_ident(nonce)?),
+                    None => None,
+                };
+                Ok::<_, platform_tpm::Error>((q, c))
+            })
+            .map_err(tpm_err)?;
+        if code.is_some() {
+            let (pubs, cert) = k.with(|t| (t.publics(), t.ek_certificate()));
+            let [ek_public, ak_public, ident_public] = pubs.map_err(tpm_err)?;
+            let part = proto::tpm::TpmEnrollment {
+                ek_public,
+                ak_public,
+                ident_public,
+                ek_cert: cert.unwrap_or_default(),
+            }
+            .encode()
+            .map_err(enc)?;
+            ev.extend_from_slice(&part);
+        }
+        let certify = certify.unwrap_or(platform_tpm::Signed {
+            attest: Vec::new(),
+            signature: Vec::new(),
+        });
+        let quote = proto::tpm::TpmEvidence {
+            ident_sig: self.sign_attest(nonce, &ev)?,
+            quote_attest: quote.attest,
+            quote_sig: quote.signature,
+            certify_attest: certify.attest,
+            certify_sig: certify.signature,
+        }
+        .encode()
+        .map_err(enc)?;
+        Ok((proto::vault::EvidenceKind::TpmQuote, quote, ev))
+    }
+
+    /// Recover the vault's enrollment credential with
+    /// `TPM2_ActivateCredential`.
+    ///
+    /// # Errors
+    /// [`AgentError::Crypto`] for a software key or a malformed blob; TPM
+    /// errors (the credential was not made for this TPM's EK and AK).
+    pub fn activate(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+        let IdentKey::Tpm(k) = &self.ident else {
+            return Err(AgentError::Crypto);
+        };
+        let b = proto::tpm::CredentialBlob::decode(blob).map_err(|_| AgentError::Crypto)?;
+        k.with(|t| t.activate(&b.id_object, &b.secret))
+            .map_err(tpm_err)
     }
 
     /// Sign an attestation response: `id | nonce | SHA-512/256(evidence)`.

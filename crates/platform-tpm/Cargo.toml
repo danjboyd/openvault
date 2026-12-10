@@ -18,6 +18,8 @@ workspace = true
 # Linux only: OpenBSD has no TPM stack, and the vault never links this.
 [target.'cfg(target_os = "linux")'.dependencies]
 tss-esapi = { version = "7.7.0", default-features = false }
+
+[dependencies]
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]

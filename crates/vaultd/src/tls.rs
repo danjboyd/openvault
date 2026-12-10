@@ -921,6 +921,7 @@ mod tests {
                 quote: ident.sign(ATTEST_LABEL, &t).unwrap(),
                 event_log: Vec::new(),
                 enrollment_evidence: evidence,
+                activation: Vec::new(),
             }))
             .unwrap()
         };
@@ -954,6 +955,20 @@ mod tests {
 
         // Admin approves that key; the host renews and receives its certificate.
         let fp = crate::adminsig::key_fingerprint(&ident.public_key());
+        let VaultMsg::AdminEnrollList(list) = admin
+            .call(&VaultMsg::AdminEnrollPending(proto::vault::AdminSimple {
+                request_id: [8; 16],
+            }))
+            .unwrap()
+        else {
+            panic!("no pending list");
+        };
+        let review = list
+            .entries
+            .iter()
+            .find(|e| e.enrollment_id == id)
+            .unwrap()
+            .review;
         assert!(matches!(
             admin
                 .call(&VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
@@ -969,6 +984,7 @@ mod tests {
                             &fp,
                             "web01",
                             proto::vault::Tier::T3,
+                            &review,
                         ),
                     )
                     .unwrap(),

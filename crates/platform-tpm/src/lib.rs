@@ -203,12 +203,19 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::Tpm;
 
-/// Stand-in so the agent builds where there is no TPM back end.
+/// Stand-in so the agent builds where there is no TPM back end. It can't
+/// be constructed ([`Tpm::open`] always fails), so its other methods are
+/// unreachable.
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug)]
-pub struct Tpm(());
+pub struct Tpm(Never);
 
 #[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+enum Never {}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::missing_errors_doc, clippy::unused_self, reason = "stub")]
 impl Tpm {
     /// Always [`Error::Unsupported`].
     ///
@@ -216,6 +223,41 @@ impl Tpm {
     /// [`Error::Unsupported`].
     pub fn open(_tcti: &str) -> Result<Self> {
         Err(Error::Unsupported)
+    }
+    pub fn provision(&mut self, _kem_seed: &[u8]) -> Result<Blobs> {
+        match self.0 {}
+    }
+    pub fn load(&mut self, _b: &Blobs) -> Result<()> {
+        match self.0 {}
+    }
+    pub fn ident_point(&self) -> Result<[u8; 65]> {
+        match self.0 {}
+    }
+    pub fn publics(&self) -> Result<[Vec<u8>; 3]> {
+        match self.0 {}
+    }
+    #[must_use]
+    pub fn ek_certificate(&mut self) -> Option<Vec<u8>> {
+        match self.0 {}
+    }
+    pub fn sign_digest(&mut self, _digest: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
+        match self.0 {}
+    }
+    pub fn unseal_seed(&mut self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        match self.0 {}
+    }
+    pub fn quote(&mut self, _nonce: &[u8], _pcrs: &[u8]) -> Result<Signed> {
+        match self.0 {}
+    }
+    pub fn certify_ident(&mut self, _nonce: &[u8]) -> Result<Signed> {
+        match self.0 {}
+    }
+    pub fn activate(
+        &mut self,
+        _id_object: &[u8],
+        _secret: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        match self.0 {}
     }
 }
 
