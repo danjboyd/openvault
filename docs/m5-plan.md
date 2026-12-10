@@ -226,7 +226,8 @@ NASM, rustc and cargo.
 ```powershell
 cd C:\ov
 cargo build --release --workspace --exclude openvault-client-py
-cargo test --workspace --exclude openvault-client-py
+# vaultd is the server: OpenBSD and Linux only; its tests don't apply here.
+cargo test --workspace --exclude openvault-client-py --exclude openvault-vaultd
 ```
 
 Pass: the build links (the first real proof for everything `win-check`

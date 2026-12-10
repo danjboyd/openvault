@@ -144,14 +144,18 @@ for every instance:
 
 - **owner:** the agent's own account (`NT SERVICE\vault-agent` as a
   service);
-- **DACL (protected):** network logons denied; full control for `SYSTEM`
-  and the agent's account; for `vault-clients` only read data, write
+- **DACL (protected):** full control for `SYSTEM` and the agent's
+  account; for `vault-clients` only read data, write
   data, read attributes, read control and synchronize (`0x120083`). Not
   `FILE_APPEND_DATA`, which on a pipe is the right to create an instance,
   so clients can't add instances of their own. The group is looked up
   as `HOST\vault-clients` and must be a local group: on a domain-joined
   host an unqualified name could resolve to a domain group or user;
-- `PIPE_REJECT_REMOTE_CLIENTS`;
+- `PIPE_REJECT_REMOTE_CLIENTS`: the only remote-access control. An
+  earlier draft also denied the `NETWORK` group, but every local process
+  started from an ssh or WinRM session carries that group, so it shut out
+  deployment scripts and remote-admin sessions while adding nothing
+  against remote clients (found on the Windows host; DECISIONS N41);
 - `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance: the agent fails
   at start if anyone already holds the name. After that it always keeps
   one unconnected instance, creating the next before handing a connection

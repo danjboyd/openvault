@@ -4,7 +4,9 @@
 //! * **Server** ([`PipeServer`]): every instance carries the same security
 //!   descriptor: owner = the agent's own account; full control for `SYSTEM`
 //!   and that account; read, write and read-control for `vault-clients`;
-//!   network logons denied, and remote clients rejected by the pipe mode.
+//!   remote clients rejected by the pipe mode. No deny for the `NETWORK`
+//!   group: remote clients are already refused, and that deny only shut
+//!   out local processes started over ssh or `WinRM` (DECISIONS N41).
 //!   Clients get no `FILE_APPEND_DATA`, which on a pipe means "create an
 //!   instance", so they can't add instances of their own. The first
 //!   instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so the agent
@@ -116,7 +118,7 @@ impl PipeServer {
         let clients = sid_string(&local_group_sid(clients_group)?)?;
         // Deny first (canonical order); protected, so nothing inherits.
         let sd = descriptor(&format!(
-            "O:{owner}D:P(D;;FA;;;NU)(A;;FA;;;SY)(A;;FA;;;{owner})(A;;{CLIENT_ACCESS};;;{clients})"
+            "O:{owner}D:P(A;;FA;;;SY)(A;;FA;;;{owner})(A;;{CLIENT_ACCESS};;;{clients})"
         ))?;
         let name = wide(name);
         let pending = create(&name, &sd, true)?;

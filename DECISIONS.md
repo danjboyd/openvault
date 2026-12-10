@@ -952,3 +952,14 @@ behind its seam until the owner decides otherwise.
   and the first witness to come back is checked against the counter; a
   witness ahead of the local root then halts the vault. Built in M6
   piece 2 (docs/m6-plan.md).
+
+- **N41. The agent's pipe no longer denies the NETWORK group
+  (2026-12-10).** The first Windows test run, over ssh, was refused: a
+  token from an ssh or WinRM logon carries `NT AUTHORITY\NETWORK` even
+  for local processes, and the pipe's DACL denied that group. The deny
+  protected nothing that `PIPE_REJECT_REMOTE_CLIENTS` doesn't already
+  (remote clients never reach the DACL), and it would have refused
+  deployment scripts and remote-admin sessions that can use the agent on
+  Linux. Access is now: the clients group, by local membership; remote
+  clients refused by the pipe mode. The server itself (vaultd) runs only
+  on OpenBSD and Linux, so its tests are not run on Windows (W1).
