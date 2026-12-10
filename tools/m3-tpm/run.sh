@@ -23,6 +23,7 @@ cleanup() {
     if [ -n "$AGENT" ]; then kill "$AGENT" 2>/dev/null; fi
     $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
     if [ -f "$W/tpm.pid" ]; then kill "$(cat "$W/tpm.pid")" 2>/dev/null; fi
+    if [ -f "$W/tpm2.pid" ]; then kill "$(cat "$W/tpm2.pid")" 2>/dev/null; fi
     sleep 1
     $SUDO rm -rf "$W"
     exit $rc
@@ -101,6 +102,23 @@ start_agent
 ./fetch app/t1 > got.out || fail "T1 fetch refused"
 grep -q "len=7" got.out || fail "wrong value"
 
+echo "--- a copy of the host's state on another TPM is useless (clone)"
+mkdir state2
+swtpm_setup --tpm2 --tpmstate "$W/state2" --config "$W/setup.conf" \
+    --create-ek-cert --overwrite > setup2.log 2>&1 || { cat setup2.log; fail "swtpm_setup 2"; }
+swtpm socket --tpm2 --tpmstate dir="$W/state2" --server type=tcp,port=$((TPORT + 2)) \
+    --ctrl type=tcp,port=$((TPORT + 3)) --flags startup-clear --daemon --pid file="$W/tpm2.pid"
+cp -R "$W/agent" "$W/clone"
+echo "swtpm:port=$((TPORT + 2))" > "$W/clone/tcti"
+if "$B/vault-agent" -d "$W/clone" -s "$W/run/clone.sock" run -D > clone.log 2>&1 & then
+    CLONE=$!
+    sleep 3
+    if kill -0 "$CLONE" 2>/dev/null; then kill "$CLONE"; fail "cloned state started on another TPM"; fi
+fi
+cat clone.log
+kill "$(cat "$W/tpm2.pid")"; rm -f "$W/tpm2.pid"
+./fetch app/t1 > got1b.out || fail "the real host lost access after the clone attempt"
+
 echo "--- extend PCR 7 (a changed boot) and restart the agent"
 stop_agent
 TPM2TOOLS_TCTI=$TCTI tpm2_pcrextend \
@@ -117,4 +135,4 @@ stop_agent; start_agent
 grep -q "len=7" got3.out || fail "wrong value after re-approval"
 
 echo "--- logs"; cat serve.log
-echo "PASS: T1 enrollment, PCR change suspends, re-approval restores"
+echo "PASS: T1 enrollment, a cloned state is useless on another TPM, PCR change suspends, re-approval restores"

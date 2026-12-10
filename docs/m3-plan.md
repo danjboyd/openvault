@@ -238,7 +238,11 @@ the new ones.
   renewal, see "none", REVOKED pushed and fetches refused. Re-approval
   restores it.
 - **Clone detection fires:** the M2 test (N15.1) re-run with TPM-backed
-  identities.
+  identities. (2026-12-10: for TPM hosts the stronger property holds and
+  is tested in tools/m3-tpm/run.sh: a copy of the state directory can't
+  even start on another TPM, since the key blobs fail to load there,
+  TPM_RC_INTEGRITY. Session-level detection (N15) is key-type agnostic and
+  stays covered by the M2 tests.)
 - **Plus:** a credential-activation mismatch (another TPM's EK) is refused;
   a replayed quote with an old nonce is refused; the same admin can't
   approve their own operation; an expired pending operation is refused; a
