@@ -270,7 +270,7 @@ certificate fingerprint (SHA-256 of the DER).
 - Pending operations from a removed admin can no longer be approved, and
   a removed admin can't approve anything.
 
-### 9. Linux sandbox (carried over from M2, DECISIONS N18; vaultd done 2026-12-10, N25; vault-agent next)
+### 9. Linux sandbox (carried over from M2, DECISIONS N18; done 2026-12-10, N25: vaultd seccomp + Landlock, vault-agent seccomp)
 
 seccomp allowlists and Landlock rules for vaultd's children and for
 vault-agent, the Linux half of `crates/sandbox`, as the spec's process

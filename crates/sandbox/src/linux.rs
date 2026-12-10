@@ -288,8 +288,10 @@ fn has(promises: &[&str], p: &str) -> bool {
 fn fs(promises: &[&str], r: &mut Vec<Rule>) {
     #[allow(clippy::wildcard_imports, reason = "libc's SYS_ and flag names")]
     use libc::*;
+    // dns and getpw read their files (resolv.conf, passwd, ...): read-only
+    // path calls here, and the caller unveils exactly those files.
     let (rp, wp, cp) = (
-        has(promises, "rpath"),
+        has(promises, "rpath") || has(promises, "dns") || has(promises, "getpw"),
         has(promises, "wpath"),
         has(promises, "cpath"),
     );
@@ -305,6 +307,8 @@ fn fs(promises: &[&str], r: &mut Vec<Rule>) {
             ],
             r,
         );
+        #[cfg(target_arch = "x86_64")]
+        allow(&[SYS_readlink, SYS_stat, SYS_lstat, SYS_access], r);
     }
     let acc = u(O_ACCMODE);
     match (rp, wp, cp) {
@@ -372,11 +376,10 @@ fn quiet(r: &mut Vec<Rule>) {
 fn rules_for(promises: &[&str]) -> Result<Vec<Rule>, Error> {
     #[allow(clippy::wildcard_imports, reason = "libc's SYS_ and flag names")]
     use libc::*;
-    // Not yet: dns and getpw (the agent, which needs resolver and passwd
-    // files), and any other OpenBSD promise.
+    // Any other OpenBSD promise is refused.
     let known = [
-        "stdio", "rpath", "wpath", "cpath", "flock", "inet", "unix", "proc", "exec", "sendfd",
-        "recvfd",
+        "stdio", "rpath", "wpath", "cpath", "flock", "inet", "unix", "dns", "getpw", "proc",
+        "exec", "sendfd", "recvfd",
     ];
     if !promises.iter().all(|p| known.contains(p)) || !has(promises, "stdio") {
         return Err(Error::Pledge);
@@ -391,7 +394,8 @@ fn rules_for(promises: &[&str]) -> Result<Vec<Rule>, Error> {
     if has(promises, "flock") {
         allow(&[SYS_flock], &mut r);
     }
-    let inet = has(promises, "inet");
+    let dns = has(promises, "dns");
+    let inet = has(promises, "inet") || dns;
     let unix = has(promises, "unix");
     if inet || unix {
         allow(
@@ -410,6 +414,10 @@ fn rules_for(promises: &[&str]) -> Result<Vec<Rule>, Error> {
     if inet {
         allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_INET))], &mut r);
         allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_INET6))], &mut r);
+    }
+    if dns {
+        // getaddrinfo asks the kernel for local addresses (AI_ADDRCONFIG).
+        allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_NETLINK))], &mut r);
     }
     if unix {
         allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_UNIX))], &mut r);
@@ -470,7 +478,7 @@ fn install(promises: &[&str]) -> Result<(), Error> {
 pub fn pledge(promises: &str) -> Result<(), Error> {
     let p: Vec<&str> = promises.split_whitespace().collect();
     // No filesystem promise: no filesystem at all, by Landlock too.
-    let fs = ["rpath", "wpath", "cpath", "exec"];
+    let fs = ["rpath", "wpath", "cpath", "exec", "dns", "getpw"];
     if !p.iter().any(|x| fs.contains(x)) && !LANDLOCKED.load(Ordering::SeqCst) {
         match landlock(&[]) {
             Ok(()) | Err(Error::Unsupported) => {}

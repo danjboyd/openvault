@@ -7,6 +7,7 @@
 # Usage: tools/m3-tpm/run.sh TARGETDIR   (after cargo build --release)
 # Needs swtpm, swtpm_setup, swtpm_localca and tpm2-tools. vaultd runs as
 # root, sandboxed (seccomp and Landlock, DECISIONS N25), loopback only.
+# AGENT_ROOT=1 runs vault-agent as root too: hardened and sandboxed.
 set -eu
 B=$(cd "${1:?target/release dir}" && pwd)
 R=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +21,7 @@ cleanup() {
     rc=$?
     set +e
     if [ -s "$W/agent.log" ]; then echo "--- agent.log"; cat "$W/agent.log"; fi
-    if [ -n "$AGENT" ]; then kill "$AGENT" 2>/dev/null; fi
+    if [ -n "$AGENT" ]; then $SUDO kill "$AGENT" 2>/dev/null; fi
     $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
     if [ -f "$W/tpm.pid" ]; then kill "$(cat "$W/tpm.pid")" 2>/dev/null; fi
     if [ -f "$W/tpm2.pid" ]; then kill "$(cat "$W/tpm2.pid")" 2>/dev/null; fi
@@ -94,13 +95,24 @@ grep -q "evidence T1" pending.out || fail "TPM host with a trusted EK certificat
 mkdir -p "$W/run"
 export OPENVAULT_AGENT_SOCKET=$W/run/agent.sock
 start_agent() {
-    rm -f "$W/run/agent.sock"
-    nohup "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D >> agent.log 2>&1 < /dev/null &
-    AGENT=$!
+    $SUDO rm -f "$W/run/agent.sock"
+    if [ "${AGENT_ROOT:-0}" = 1 ]; then
+        # The socket takes the directory's group (setgid), as in m2-smoke.
+        chmod 2770 "$W/run"
+        $SUDO sh -c "nohup $B/vault-agent -H $OPENVAULT_ADDR -N $OPENVAULT_NAME -c $OPENVAULT_CA -d $W/agent -s $W/run/agent.sock run >> $W/agent.log 2>&1 < /dev/null & echo \$! > $W/agent.pid"
+        AGENT=$(cat "$W/agent.pid")
+    else
+        nohup "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D >> agent.log 2>&1 < /dev/null &
+        AGENT=$!
+    fi
     for i in $(seq 1 20); do [ -S "$W/run/agent.sock" ] && break; sleep 0.5; done
     sleep 2
 }
-stop_agent() { kill "$AGENT"; wait "$AGENT" 2>/dev/null || true; AGENT=; }
+stop_agent() {
+    $SUDO kill "$AGENT"
+    while $SUDO kill -0 "$AGENT" 2>/dev/null; do sleep 0.2; done
+    AGENT=
+}
 
 echo "--- T1 host fetches a T1-only secret"
 start_agent

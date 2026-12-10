@@ -307,7 +307,7 @@ behind its seam until the owner decides otherwise.
      starting a thread). `sandbox::lock_all_memory` now refuses on Linux
      unless the process is root or the limit is unlimited. The systemd unit
      already runs the agent as root with `LimitMEMLOCK=infinity`.
-  2. Open (closed for vaultd by N25): vaultd and vault-agent have no Linux syscall or filesystem
+  2. Closed by N25 (2026-12-10): vaultd and vault-agent have no Linux syscall or filesystem
      sandbox yet. The spec asks for seccomp and Landlock on both, and
      docs/m2-plan.md promised them for the agent. vaultd refuses to serve
      unsandboxed without `-D`, so the Linux smoke runs with `SMOKE_DEV=1`.
@@ -576,6 +576,17 @@ behind its seam until the owner decides otherwise.
      in its directory. A parent starts children but can't `ptrace`. vaultd
      confines a copy of itself as each role and checks that one call the
      role never needs kills it.
-  8. **Not yet:** the `dns` and `getpw` promises (refused for now), which
-     vault-agent needs, and vault-agent's own trace; aarch64 builds but is
-     untested.
+  8. **vault-agent** (traced separately) pledges `stdio inet dns unix
+     getpw` on Linux too. `dns` and `getpw` allow read-only path calls,
+     and `dns` allows netlink sockets for `getaddrinfo`. Its TPM context
+     is opened when the identity loads, before the filter, so no TCTI
+     library is loaded later. It gets **seccomp only, no Landlock**. A
+     Landlock domain also limits ptrace access, so the agent could no
+     longer read a caller's `/proc/PID/exe`, which `app` rules need (the
+     smoke caught this: the fetch was denied). The filter still allows no
+     writes, no exec, no executable memory and no ptrace. A compromised
+     agent could read files, as root. A small caller-identity helper
+     outside the agent's Landlock domain would close that; it is left for
+     later. The m2 smoke and the TPM test (`AGENT_ROOT=1`) run the agent
+     as root under its filter, with no kills logged.
+  9. aarch64 builds the same lists but is untested.

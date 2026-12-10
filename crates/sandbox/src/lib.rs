@@ -190,9 +190,11 @@ pub fn unveil_lock() -> Result<(), Error> {
 /// Restrict this process to the system-call groups in `promises`
 /// (space-separated, e.g. `"stdio inet"`). `execpromises` stays unchanged.
 ///
-/// On Linux: `stdio rpath wpath cpath flock inet unix proc exec sendfd
-/// recvfd` (others are refused), as a seccomp filter on every thread. A
-/// process with no filesystem promise also gets an empty Landlock ruleset.
+/// On Linux: `stdio rpath wpath cpath flock inet unix dns getpw proc exec
+/// sendfd recvfd` (others are refused), as a seccomp filter on every
+/// thread. `dns` and `getpw` allow read-only path calls (unveil narrows
+/// them). A process with no filesystem promise also gets an empty Landlock
+/// ruleset.
 ///
 /// # Errors
 /// [`Error::Pledge`], [`Error::BadArgument`], [`Error::Unsupported`].

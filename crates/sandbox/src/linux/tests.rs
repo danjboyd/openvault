@@ -109,6 +109,21 @@ fn run_case(case: &str) -> i32 {
             unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
             9
         }
+        "getpw-dns" => {
+            pledge("stdio inet dns unix getpw").unwrap();
+            // Reads the passwd file, may ask the kernel for addresses, but
+            // can't write.
+            let read = std::fs::read("/etc/passwd").is_ok();
+            // SAFETY: a plain syscall with valid arguments; the test is whether the filter lets it through.
+            let nl = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, 0) };
+            let wrote = eacces(std::fs::OpenOptions::new().write(true).open("/dev/null"));
+            if !read || nl < 0 || !wrote {
+                return 2;
+            }
+            // SAFETY: a plain syscall with valid arguments; the test is whether the filter lets it through.
+            unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+            9
+        }
         "unveil" => {
             let dir = std::env::var(DIR).unwrap();
             unveil(&dir, "rwc").unwrap();
@@ -163,6 +178,11 @@ fn rpath_reads_but_does_not_write() {
 #[test]
 fn inet_is_not_unix() {
     assert!(killed(run("inet-unix", None)));
+}
+
+#[test]
+fn the_agents_promises_read_names_but_cannot_write_or_trace() {
+    assert!(killed(run("getpw-dns", None)));
 }
 
 #[test]

@@ -124,7 +124,8 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
 
 /// After setup the agent needs only: connect to the vault (`inet`, `dns`),
 /// accept local clients and read their credentials (`unix`), and look up
-/// account names (`getpw`). No filesystem access at all.
+/// account names (`getpw`). No other filesystem access (on Linux, no
+/// writes: seccomp without Landlock, see below).
 fn restrict(hardened: bool, dev: bool) -> Result<(), String> {
     if !hardened {
         // Without mlockall each locked buffer calls mlock(2), which no
@@ -132,22 +133,21 @@ fn restrict(hardened: bool, dev: bool) -> Result<(), String> {
         eprintln!("vault-agent: WARNING: not sandboxed (-D without hardening)");
         return Ok(());
     }
-    if cfg!(target_os = "linux") {
-        // The agent's Linux filter needs its own trace first: it reads
-        // /proc for callers, the TPM device, and the resolver and passwd
-        // files (docs/m3-plan.md step 9).
-        if !dev {
-            eprintln!("vault-agent: note: no syscall sandbox on Linux yet");
-        }
-        return Ok(());
-    }
-    let res = sandbox::unveil_lock().and_then(|()| sandbox::pledge("stdio inet dns unix getpw"));
+    let res = if cfg!(target_os = "linux") {
+        // seccomp only: a Landlock domain would also stop the agent reading
+        // a caller's /proc/PID/exe (Landlock scopes ptrace access), which
+        // app rules need. The filter allows no writes, no exec and no
+        // ptrace; reads are read-only (DECISIONS N25).
+        sandbox::pledge("stdio inet dns unix getpw")
+    } else {
+        sandbox::unveil_lock().and_then(|()| sandbox::pledge("stdio inet dns unix getpw"))
+    };
     match res {
         Ok(()) => Ok(()),
         Err(sandbox::Error::Unsupported) if !cfg!(target_os = "openbsd") => {
-            // Linux seccomp and Landlock come with the agent's systemd unit work.
+            // No seccomp or Landlock (Linux before 5.13), or another system.
             if !dev {
-                eprintln!("vault-agent: note: no syscall sandbox on this system yet");
+                eprintln!("vault-agent: WARNING: no sandbox on this system");
             }
             Ok(())
         }
