@@ -788,3 +788,24 @@ behind its seam until the owner decides otherwise.
   - (7) and (8): the smaps test now fails if it checked nothing, and the
     Rust scanner's wipe can't be optimised away. The Python scan also
     covers the escaped-view path.
+- **N33. Objective-C binding, VClient (M4 step 3, 2026-12-10).**
+  `crates/client-objc/` (VClient.h, VClient.m) wraps libvaultclient for
+  clang, libobjc2 and ARC.
+  - `-withBytes:` lends the bytes to a `NS_NOESCAPE` block. Nothing turns
+    them into an NSString or NSData except `-exposeAsStringUnsafe`.
+  - An Objective-C exception from the block is caught in the C callback
+    and rethrown after `vault_with_bytes` returns, so it never unwinds
+    through Rust frames.
+  - `-wipe` from inside the block (or another thread) waits until the
+    block returns, as in Python and Perl. `-dealloc` frees.
+  - Redacted `-description` and `-debugDescription`. No NSCopying or
+    NSCoding: `-copy` raises, and keyed and plain archivers get nil in
+    place of the secret (`replacementObjectFor...`). A refusing
+    `-encodeWithCoder:` would throw through Foundation's archivers, which
+    crashed GNUstep. `-init`/`+new` raise: GNUstep's `NS_UNAVAILABLE` may
+    expand to nothing.
+  - Built with a plain shell script (`build.sh`, using `gnustep-config`)
+    rather than gnustep-make: a single .m file needs no GNUmakefile. The
+    runner is a plain TAP executable, not XCTest, so it builds the same
+    way against Apple's Foundation later (open decision 9, M7).
+  - Nothing GNUstep-only is used.

@@ -102,6 +102,11 @@ least 1 during, 0 after release, control found) and both fork tests
   avoids anything GNUstep-only, so it compiles against Apple's Foundation
   later.
 
+**Result (DECISIONS N33):** done. The Objective-C runner passes 40 tests in
+`tools/m4-suite/run.sh`: every shared case, the leak rules, an exception
+thrown from the block, wiping inside the block, async fetch, fork and the
+memory scan. See [`client-objc.md`](client-objc.md).
+
 ### 4. Python (PyO3)
 
 - `crates/client-py/`, module `vaultclient`, built with PyO3 and
