@@ -35,6 +35,19 @@ pub fn sha512_256(parts: &[&[u8]]) -> Hash {
     finish(ctx)
 }
 
+/// SHA-256, only where a fixed external algorithm requires it: hardware
+/// keys sign SHA-256 digests (ECDSA P-256 with SHA-256 in TLS and in the
+/// TPM). Everything the vault defines itself uses SHA-512/256.
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, data);
+    let mut out = [0u8; 32];
+    for (o, i) in out.iter_mut().zip(d.as_ref()) {
+        *o = *i;
+    }
+    out
+}
+
 /// HMAC-SHA-256 (RFC 2104) of the concatenation of `parts` under `key`.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {

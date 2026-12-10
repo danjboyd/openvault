@@ -122,6 +122,39 @@ pub fn client_config(
     Ok(Arc::new(cfg))
 }
 
+/// Client configuration whose certificate key signs outside rustls (a TPM
+/// or Secure Enclave key, through `signer`).
+///
+/// # Errors
+/// [`TlsError::Config`].
+pub fn client_config_with_signer(
+    ca_der: &[u8],
+    cert_der: &[u8],
+    signer: Arc<dyn rustls::sign::SigningKey>,
+) -> Result<Arc<ClientConfig>, TlsError> {
+    #[derive(Debug)]
+    struct One(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::client::ResolvesClientCert for One {
+        fn resolve(
+            &self,
+            _hints: &[&[u8]],
+            _schemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+    let ck = rustls::sign::CertifiedKey::new(vec![CertificateDer::from(cert_der.to_vec())], signer);
+    let cfg = ClientConfig::builder_with_provider(pq_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| TlsError::Config(e.to_string()))?
+        .with_root_certificates(roots(ca_der)?)
+        .with_client_cert_resolver(Arc::new(One(Arc::new(ck))));
+    Ok(Arc::new(cfg))
+}
+
 /// Client configuration without a client certificate: enrollment and
 /// renewal of an expired certificate.
 ///

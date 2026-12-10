@@ -12,6 +12,7 @@
 .Op Fl c Ar ca.crt
 .Op Fl d Ar statedir
 .Op Fl s Ar socket
+.Op Fl t Ar tcti
 .Cm enroll
 .Ar id
 .Nm vault-agent
@@ -38,6 +39,19 @@ reads the one-time code an administrator obtained with
 .Xr vaultctl 8
 .Cm enroll
 from standard input, and submits the keys.
+With
+.Fl t ,
+on Linux, the identity key is created inside the TPM named by
+.Ar tcti
+.Po for example
+.Li device:/dev/tpmrm0
+.Pc
+and never leaves it, and the key that opens secrets is sealed to that TPM;
+.Ar statedir
+then holds only TPM-encrypted blobs.
+Without
+.Fl t
+both keys are kept in root-only files, and the host is limited to tier T3.
 It prints the key's fingerprint, which the administrator must see unchanged in
 .Xr vaultctl 8
 .Cm pending

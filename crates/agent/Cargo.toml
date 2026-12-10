@@ -20,6 +20,7 @@ openvault-crypto = { path = "../crypto" }
 openvault-memlock = { path = "../memlock" }
 openvault-proto = { path = "../proto" }
 openvault-sandbox = { path = "../sandbox" }
+openvault-platform-tpm = { path = "../platform-tpm" }
 # Interim: TLS configuration, frame reading and hex helpers are shared with
 # vaultd until they move to a small common crate.
 openvault-vaultd = { path = "../vaultd" }

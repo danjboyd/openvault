@@ -1,26 +1,179 @@
 //! The host's identity: enrollment ID, signing key and X-Wing key.
 //!
-//! Interim back end (DECISIONS N11, docs/m2-plan.md): software keys in a
-//! root-only directory, 0600 files. The TPM back end replaces this in M3;
-//! the rest of the agent sees only [`Identity`].
+//! Two back ends (docs/m3-plan.md, step 1):
+//!
+//! * **TPM** (Linux, `vault-agent enroll -t TCTI`): the identity key is a
+//!   TPM-resident P-256 key that never leaves the TPM, and the X-Wing seed
+//!   is sealed to the TPM. Only TPM-encrypted blobs and the TCTI string are
+//!   stored (`tpm.blobs`, `tcti`).
+//! * **Software** (interim, DECISIONS N11): both keys in root-only 0600
+//!   files. Capped at tier T3, which is what it is.
+//!
+//! The rest of the agent sees only [`Identity`] and [`IdentKey`].
 
 use crate::AgentError;
 use crypto::e2e::AgentKemSecret;
 use crypto::ident::IdentityKey;
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 const ID_FILE: &str = "enrollment";
 const IDENT_FILE: &str = "identity.key";
 const KEM_FILE: &str = "kem.seed";
+const TPM_FILE: &str = "tpm.blobs";
+const TCTI_FILE: &str = "tcti";
+
+/// A TPM-resident identity key.
+pub struct TpmKey {
+    tpm: Mutex<platform_tpm::Tpm>,
+    point: [u8; 65],
+    blobs: platform_tpm::Blobs,
+    tcti: String,
+}
+
+impl core::fmt::Debug for TpmKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TpmKey")
+            .field("tcti", &self.tcti)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TpmKey {
+    /// Run `f` on the TPM. A poisoned lock means a thread panicked mid
+    /// command; the TPM state is still sound, so carry on.
+    fn with<T>(&self, f: impl FnOnce(&mut platform_tpm::Tpm) -> T) -> T {
+        let mut g = self
+            .tpm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut g)
+    }
+
+    /// Sign a SHA-256 digest; DER signature, checked against our own public
+    /// key before it is returned (a fault becomes [`AgentError::Crypto`]).
+    fn sign_digest(
+        &self,
+        digest: &[u8; 32],
+        check: impl Fn(&[u8]) -> bool,
+    ) -> Result<Vec<u8>, AgentError> {
+        let (r, s) = self
+            .with(|t| t.sign_digest(digest))
+            .map_err(|_| AgentError::Crypto)?;
+        let der = platform_tpm::ecdsa_der(&r, &s);
+        if check(&der) {
+            Ok(der)
+        } else {
+            Err(AgentError::Crypto)
+        }
+    }
+}
+
+/// The host's identity key.
+#[derive(Debug)]
+pub enum IdentKey {
+    /// Software key (interim, T3 only).
+    Software(IdentityKey),
+    /// Key inside the TPM.
+    Tpm(Arc<TpmKey>),
+}
+
+impl IdentKey {
+    /// The 65-byte uncompressed public point.
+    #[must_use]
+    pub fn public_key(&self) -> Vec<u8> {
+        match self {
+            Self::Software(k) => k.public_key(),
+            Self::Tpm(k) => k.point.to_vec(),
+        }
+    }
+
+    /// Whether the key is bound to hardware.
+    #[must_use]
+    pub fn is_hardware(&self) -> bool {
+        matches!(self, Self::Tpm(_))
+    }
+
+    /// Sign `msg` for `label` (`crypto::ident` framing, DER signature).
+    ///
+    /// # Errors
+    /// [`AgentError::Crypto`].
+    pub fn sign(&self, label: &str, msg: &[u8]) -> Result<Vec<u8>, AgentError> {
+        match self {
+            Self::Software(k) => k.sign(label, msg).map_err(|_| AgentError::Crypto),
+            Self::Tpm(k) => {
+                let d =
+                    crypto::ident::signing_digest(label, msg).map_err(|_| AgentError::Crypto)?;
+                k.sign_digest(&d, |sig| {
+                    crypto::ident::verify(&k.point, label, msg, sig).is_ok()
+                })
+            }
+        }
+    }
+
+    /// The key as rustls sees it, for the TLS client certificate.
+    ///
+    /// # Errors
+    /// [`AgentError::Tls`].
+    pub fn tls_signer(&self) -> Result<Arc<dyn rustls::sign::SigningKey>, AgentError> {
+        match self {
+            Self::Software(k) => {
+                let der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(k.expose_pkcs8().to_vec()),
+                );
+                vaultd::tls::pq_provider()
+                    .key_provider
+                    .load_private_key(der)
+                    .map_err(|e| AgentError::Tls(e.to_string()))
+            }
+            Self::Tpm(k) => Ok(Arc::new(TpmTls(k.clone()))),
+        }
+    }
+}
+
+/// rustls signing through the TPM: ECDSA P-256 with SHA-256 only, which is
+/// what the TPM key is.
+#[derive(Debug)]
+struct TpmTls(Arc<TpmKey>);
+
+impl rustls::sign::SigningKey for TpmTls {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        offered
+            .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+            .then(|| Box::new(TpmTls(self.0.clone())) as Box<dyn rustls::sign::Signer>)
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::ECDSA
+    }
+}
+
+impl rustls::sign::Signer for TpmTls {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        let digest = crypto::hash::sha256(message);
+        let k = &self.0;
+        k.sign_digest(&digest, |sig| {
+            crypto::ident::verify_der_raw(&k.point, message, sig).is_ok()
+        })
+        .map_err(|e| rustls::Error::General(e.to_string()))
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+    }
+}
 
 /// The enrolled host's keys.
 pub struct Identity {
     /// Enrollment ID the vault assigned.
     pub id: [u8; 16],
     /// Signs attestation responses; also the TLS client key.
-    pub ident: IdentityKey,
+    pub ident: IdentKey,
     /// Opens secrets the vault seals to this host.
     pub kem: AgentKemSecret,
 }
@@ -29,6 +182,7 @@ impl core::fmt::Debug for Identity {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Identity")
             .field("id", &vaultd::pki::hex16(&self.id))
+            .field("hardware", &self.ident.is_hardware())
             .finish_non_exhaustive()
     }
 }
@@ -48,16 +202,41 @@ fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), AgentError>
     std::fs::rename(&tmp, dir.join(name)).map_err(|e| AgentError::State(e.to_string()))
 }
 
+fn tpm_err(e: platform_tpm::Error) -> AgentError {
+    AgentError::State(format!("tpm: {e}"))
+}
+
 impl Identity {
-    /// Fresh keys for enrollment `id`.
+    /// Fresh software keys for enrollment `id` (interim, T3 only).
     ///
     /// # Errors
     /// [`AgentError::Crypto`].
     pub fn generate(id: [u8; 16]) -> Result<Self, AgentError> {
         Ok(Self {
             id,
-            ident: IdentityKey::generate().map_err(|_| AgentError::Crypto)?,
+            ident: IdentKey::Software(IdentityKey::generate().map_err(|_| AgentError::Crypto)?),
             kem: AgentKemSecret::generate().map_err(|_| AgentError::Crypto)?,
+        })
+    }
+
+    /// Fresh keys in the TPM named by `tcti` for enrollment `id`.
+    ///
+    /// # Errors
+    /// [`AgentError::State`] if the TPM can't be used; [`AgentError::Crypto`].
+    pub fn generate_tpm(id: [u8; 16], tcti: &str) -> Result<Self, AgentError> {
+        let kem = AgentKemSecret::generate().map_err(|_| AgentError::Crypto)?;
+        let mut tpm = platform_tpm::Tpm::open(tcti).map_err(tpm_err)?;
+        let blobs = tpm.provision(kem.expose_seed()).map_err(tpm_err)?;
+        let point = tpm.ident_point().map_err(tpm_err)?;
+        Ok(Self {
+            id,
+            ident: IdentKey::Tpm(Arc::new(TpmKey {
+                tpm: Mutex::new(tpm),
+                point,
+                blobs,
+                tcti: tcti.to_owned(),
+            })),
+            kem,
         })
     }
 
@@ -79,13 +258,23 @@ impl Identity {
             .mode(0o700)
             .create(dir)
             .map_err(|e| AgentError::State(e.to_string()))?;
-        write_private(dir, IDENT_FILE, self.ident.expose_pkcs8())?;
-        write_private(dir, KEM_FILE, self.kem.expose_seed())?;
+        match &self.ident {
+            IdentKey::Software(k) => {
+                write_private(dir, IDENT_FILE, k.expose_pkcs8())?;
+                write_private(dir, KEM_FILE, self.kem.expose_seed())?;
+            }
+            IdentKey::Tpm(k) => {
+                let enc = k.blobs.encode().map_err(tpm_err)?;
+                write_private(dir, TPM_FILE, &enc)?;
+                write_private(dir, TCTI_FILE, k.tcti.as_bytes())?;
+            }
+        }
         // Written last: its presence marks a complete identity.
         write_private(dir, ID_FILE, vaultd::pki::hex16(&self.id).as_bytes())
     }
 
-    /// Load from `dir`.
+    /// Load from `dir`. A TPM identity opens its TPM and unseals the KEM
+    /// seed into locked memory.
     ///
     /// # Errors
     /// [`AgentError::State`], [`AgentError::Crypto`].
@@ -100,9 +289,31 @@ impl Identity {
             .ok()
             .and_then(|s| vaultd::pki::parse_hex16(s.trim()))
             .ok_or_else(|| AgentError::State("bad enrollment file".into()))?;
+        if dir.join(TPM_FILE).exists() {
+            let tcti = String::from_utf8(read(TCTI_FILE)?.to_vec())
+                .map_err(|_| AgentError::State("bad tcti file".into()))?;
+            let blobs = platform_tpm::Blobs::decode(&read(TPM_FILE)?).map_err(tpm_err)?;
+            let mut tpm = platform_tpm::Tpm::open(tcti.trim()).map_err(tpm_err)?;
+            tpm.load(&blobs).map_err(tpm_err)?;
+            let seed = tpm.unseal_seed().map_err(tpm_err)?;
+            let kem = AgentKemSecret::from_seed(&seed).map_err(|_| AgentError::Crypto)?;
+            let point = tpm.ident_point().map_err(tpm_err)?;
+            return Ok(Self {
+                id,
+                ident: IdentKey::Tpm(Arc::new(TpmKey {
+                    tpm: Mutex::new(tpm),
+                    point,
+                    blobs,
+                    tcti: tcti.trim().to_owned(),
+                })),
+                kem,
+            });
+        }
         Ok(Self {
             id,
-            ident: IdentityKey::from_pkcs8(&read(IDENT_FILE)?).map_err(|_| AgentError::Crypto)?,
+            ident: IdentKey::Software(
+                IdentityKey::from_pkcs8(&read(IDENT_FILE)?).map_err(|_| AgentError::Crypto)?,
+            ),
             kem: AgentKemSecret::from_seed(&read(KEM_FILE)?).map_err(|_| AgentError::Crypto)?,
         })
     }
@@ -126,8 +337,6 @@ impl Identity {
         let mut t = self.id.to_vec();
         t.extend_from_slice(nonce);
         t.extend_from_slice(&crypto::hash::sha512_256(&[evidence]));
-        self.ident
-            .sign(vaultd::agents::ATTEST_LABEL, &t)
-            .map_err(|_| AgentError::Crypto)
+        self.ident.sign(vaultd::agents::ATTEST_LABEL, &t)
     }
 }

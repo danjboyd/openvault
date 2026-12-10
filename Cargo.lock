@@ -858,6 +858,7 @@ dependencies = [
  "openvault-client",
  "openvault-crypto",
  "openvault-memlock",
+ "openvault-platform-tpm",
  "openvault-proto",
  "openvault-sandbox",
  "openvault-vaultd",

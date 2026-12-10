@@ -28,11 +28,13 @@ struct Opts {
     ca: String,
     dir: PathBuf,
     sock: PathBuf,
+    /// TPM to enroll with (`device:/dev/tpmrm0`); none means software keys.
+    tcti: Option<String>,
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] enroll ID < CODE | run [-D]"
+        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] [-t tcti] enroll ID < CODE | run [-D]"
     );
     ExitCode::from(2)
 }
@@ -69,7 +71,11 @@ fn enroll(o: &Opts, id: &str) -> Result<(), String> {
         .read_to_string(&mut line)
         .map_err(|e| e.to_string())?;
     let code = unhex(&line).ok_or("bad code")?;
-    let ident = Identity::generate(id).map_err(|e| e.to_string())?;
+    let ident = match &o.tcti {
+        Some(t) => Identity::generate_tpm(id, t),
+        None => Identity::generate(id),
+    }
+    .map_err(|e| e.to_string())?;
     // Save first: if the vault accepts the keys, they must not be lost.
     ident.save(&o.dir).map_err(|e| e.to_string())?;
     match link::enroll(&server(o)?, &ident, &code) {
@@ -149,6 +155,7 @@ fn main() -> ExitCode {
         ca: env("OPENVAULT_CA"),
         dir: PathBuf::from("/var/db/vault-agent"),
         sock: PathBuf::from("/run/vault-agent/agent.sock"),
+        tcti: None,
     };
     let mut rest = args.as_slice();
     while let [flag, val, tail @ ..] = rest {
@@ -158,6 +165,7 @@ fn main() -> ExitCode {
             "-c" => val.clone_into(&mut o.ca),
             "-d" => o.dir = PathBuf::from(val),
             "-s" => o.sock = PathBuf::from(val),
+            "-t" => o.tcti = Some(val.clone()),
             _ => break,
         }
         rest = tail;

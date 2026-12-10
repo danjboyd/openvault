@@ -335,3 +335,13 @@ behind its seam until the owner decides otherwise.
      accepts, a nonce-bound quote verified with `crypto::tpm::verify_attest`,
      certification of the identity key by the AK, and activation of the
      vault's own MakeCredential (refused when made for another object).
+  5. The agent (2026-12-10): `vault-agent -t TCTI enroll` creates the keys
+     in the TPM; `statedir` then holds `tpm.blobs` and `tcti`, never a
+     private key. The identity key signs attestation responses and TLS
+     handshakes through the TPM (rustls gets a custom `SigningKey`); each
+     signature is checked against the key's public point before use. The
+     KEM seed is unsealed once at start into locked memory. Without `-t`
+     the software keys remain, capped at T3. `tools/m2-smoke/run.sh` with
+     `SMOKE_TCTI` runs the whole M2 flow with TPM keys. Tier evidence
+     (quotes, credential activation) is step 2; until then a TPM host still
+     enrolls with possession evidence at T3.

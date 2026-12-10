@@ -51,6 +51,24 @@ pub fn signing_input(label: &str, msg: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Verify a DER ECDSA-P256-SHA256 signature over `msg` as is, with no
+/// label: for signatures made under someone else's framing (a TLS
+/// handshake), never for the vault's own messages.
+///
+/// # Errors
+/// [`Error::InvalidKey`] for a malformed point; [`Error::Verify`].
+pub fn verify_der_raw(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
+    if public.len() != PUBLIC_LEN || public.first() != Some(&0x04) {
+        return Err(Error::InvalidKey);
+    }
+    if sig.is_empty() || sig.len() > MAX_SIG_LEN {
+        return Err(Error::Verify);
+    }
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
+        .verify(msg, sig)
+        .map_err(|_| Error::Verify)
+}
+
 /// SHA-256 of [`signing_input`]: the digest a hardware key (TPM, Secure
 /// Enclave) signs so that [`verify`] accepts the result.
 ///

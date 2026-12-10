@@ -146,8 +146,9 @@ impl Link {
         cache: Arc<Mutex<Cache>>,
         revoked: Arc<AtomicBool>,
     ) -> Result<Self, AgentError> {
-        let cfg = tls::client_config(&server.ca_der, cert_der, ident.ident.expose_pkcs8())
-            .map_err(|e| AgentError::Tls(e.to_string()))?;
+        let cfg =
+            tls::client_config_with_signer(&server.ca_der, cert_der, ident.ident.tls_signer()?)
+                .map_err(|e| AgentError::Tls(e.to_string()))?;
         let name = ServerName::try_from(server.name.clone())
             .map_err(|e| AgentError::Tls(e.to_string()))?;
         let conn = ClientConnection::new(cfg, name).map_err(|e| AgentError::Tls(e.to_string()))?;

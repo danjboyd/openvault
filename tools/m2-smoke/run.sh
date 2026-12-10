@@ -4,7 +4,8 @@
 # vault-agent enroll + run, and a C program linked against libvaultclient.
 # Usage: tools/m2-smoke/run.sh TARGETDIR   (after cargo build --release --workspace)
 # On Linux vaultd has no sandbox yet; set SMOKE_DEV=1 to serve with -D
-# (unsandboxed development mode, loopback only).
+# (unsandboxed development mode, loopback only). SMOKE_TCTI (for example
+# swtpm:port=2321) enrolls the agent with its keys in that TPM.
 set -eu
 B=${1:?target/release dir}
 R=$(cd "$(dirname "$0")" && pwd)
@@ -53,7 +54,10 @@ P
 printf 'hunter2' | "$B/vaultctl" put app/key
 "$B/vaultctl" enroll web01 > enroll.out
 ID=$(awk '$1=="id"{print $2}' enroll.out); CODE=$(awk '$1=="code"{print $2}' enroll.out)
-echo "$CODE" | "$B/vault-agent" -d "$W/agent" enroll "$ID" | tee agent-enroll.out
+TPMOPT=; [ -n "${SMOKE_TCTI:-}" ] && TPMOPT="-t $SMOKE_TCTI"
+echo "$CODE" | "$B/vault-agent" -d "$W/agent" $TPMOPT enroll "$ID" | tee agent-enroll.out
+[ -n "$TPMOPT" ] && { [ -f "$W/agent/tpm.blobs" ] && [ ! -f "$W/agent/identity.key" ] || {
+    echo "FAIL: TPM enrollment left a software key"; exit 1; }; echo "agent keys are in the TPM"; }
 FP=$(awk '/^key fingerprint:/{print $3}' agent-enroll.out)
 "$B/vaultctl" pending
 echo "--- approving the wrong fingerprint must fail"
