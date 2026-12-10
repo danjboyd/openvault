@@ -9,5 +9,14 @@ trap 'rm -rf "$work"' EXIT INT TERM
 cp -R "$root/crates/client-perl/." "$work/"
 cd "$work"
 OPENVAULT_INCLUDE="$root/crates/client-ffi/include" perl Makefile.PL >/dev/null
-make -s >/dev/null
-perl -Mblib "$here/shared.t"
+case $(uname -s) in
+MINGW*|MSYS*|CYGWIN*)
+	# Strawberry Perl: gmake, and the DLL found on PATH at run time.
+	gmake -s >/dev/null
+	PATH="$OPENVAULT_LIBDIR:$PATH" perl -Mblib "$here/shared.t"
+	;;
+*)
+	make -s >/dev/null
+	perl -Mblib "$here/shared.t"
+	;;
+esac

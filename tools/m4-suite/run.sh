@@ -14,6 +14,9 @@ target=${1:-${CARGO_TARGET_DIR:-$root/target}}
 cases=$root/tests/shared/cases.txt
 work=$(mktemp -d "${TMPDIR:-/tmp}/ov-m4.XXXXXX")
 sock=$work/agent.sock
+case $(uname -s) in
+MINGW*|MSYS*|CYGWIN*) sock="\\\\.\\pipe\\ov-m4-$$" ;;	# a named pipe
+esac
 agent_pid=
 cleanup() {
 	[ -n "$agent_pid" ] && kill "$agent_pid" 2>/dev/null || :
@@ -23,7 +26,7 @@ trap cleanup EXIT INT TERM
 
 have() {
 	case $1 in
-	python)	command -v python3 >/dev/null ;;
+	python)	command -v python3 >/dev/null || command -v python >/dev/null ;;
 	objc)	command -v gnustep-config >/dev/null ||
 		    [ -x /usr/GNUstep/System/Tools/gnustep-config ] ;;
 	perl)	command -v perl >/dev/null ;;

@@ -90,8 +90,11 @@ for my $c (@cases) {
     $s->wipe;   # twice is fine
 }
 
-# Fork: the child croaks instead of reading.
-{
+# Fork: the child croaks instead of reading. Windows has no fork (Perl's
+# emulation is threads, which the library refuses), so both fork blocks
+# are skipped there.
+SKIP: {
+    skip 'Windows has no fork', 2 if $^O eq 'MSWin32';
     my $s = Vault::Client->fetch('app/simple');
     my $pid = fork // die "fork: $!";
     if ($pid == 0) {
@@ -108,7 +111,8 @@ for my $c (@cases) {
 # exit inside the callback: the jump is held until the library has let go,
 # the kept alias is already detached when END runs, and the process exits
 # with the callback's code instead of hanging on the secret's lock.
-{
+SKIP: {
+    skip 'Windows has no fork', 1 if $^O eq 'MSWin32';
     my $pid = fork // die "fork: $!";
     if ($pid == 0) {
         alarm 10;

@@ -184,6 +184,7 @@ class LeakRules(unittest.TestCase):
 
         self.assertTrue(asyncio.run(go()))
 
+    @unittest.skipUnless(hasattr(os, "fork"), "Windows has no fork")
     def test_harden_process_in_child(self):
         pid = os.fork()
         if pid == 0:
@@ -202,6 +203,7 @@ def _mp_child(s):  # never reached: the secret can't be sent
     return 0
 
 
+@unittest.skipUnless(hasattr(os, "fork"), "Windows has no fork")
 class Fork(unittest.TestCase):
     def test_child_gets_error(self):
         s = vaultclient.fetch("app/simple")
