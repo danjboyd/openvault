@@ -406,13 +406,22 @@ impl Pcp {
         ])
     }
 
-    /// The EK certificate: the DER copy in the TPM's NV storage, else the
-    /// one Windows fetched from the manufacturer.
+    /// The EK certificate, DER, if there is one: the copy in the TPM's NV
+    /// storage, else the one Windows fetched. Only a DER certificate is
+    /// returned: the fetched property can be a serialized certificate
+    /// store (on the test host, an empty one: 8 bytes, `0, "CERT"`), which
+    /// isn't parsed yet; without a certificate the host enrolls as T3.
     #[must_use]
     pub fn ek_certificate(&mut self) -> Option<Vec<u8>> {
+        let der = |c: Vec<u8>| (c.first() == Some(&0x30) && c.len() > 64).then_some(c);
         get_property(self.prov.0, NCRYPT_PCP_EKNVCERT_PROPERTY)
-            .or_else(|_| get_property(self.prov.0, NCRYPT_PCP_EKCERT_PROPERTY))
             .ok()
+            .and_then(der)
+            .or_else(|| {
+                get_property(self.prov.0, NCRYPT_PCP_EKCERT_PROPERTY)
+                    .ok()
+                    .and_then(der)
+            })
     }
 
     /// Sign a SHA-256 digest with the identity key; returns `(r, s)`.

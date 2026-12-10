@@ -202,6 +202,12 @@ I/O when the Windows host can test it.
 Settled on the host (2026-12-10): the PCP makes P-256 identity keys
 (NULL scheme, signed per call with SHA-256), but ECC AKs only with a
 fixed ECDSA-SHA-1 scheme, so AKs are RSA 2048 RSASSA/SHA-256 (N42).
+Also settled: the platform claim quotes the SHA-256 bank and carries no
+event log (TBS supplies it); the key claim can't be signed by our AK, so
+the identity key is bound by its own credential activation (N43).
+Still open: the test vTPM has no EK certificate, and the fetched-cert
+property returns a serialized certificate store, which isn't parsed yet;
+on hardware with a manufacturer certificate, check where it comes from.
 
 - Which PCR bank the PCP quotes (there is no hash-algorithm parameter);
   the vault accepts SHA-256 only, so a SHA-1 quote fails enrollment.
