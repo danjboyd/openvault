@@ -138,9 +138,40 @@ pub trait Storage {
     /// # Errors
     /// [`StoreError::NotFound`] past the committed size; store errors.
     fn record(&mut self, index: u64) -> Result<Record, StoreError>;
+    /// A standby's catch-up: see [`Store::catch_up_begin`]. Stores that
+    /// don't replicate refuse.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn catch_up_begin(&mut self, _root: &SignedRoot) -> Result<(), StoreError> {
+        Err(StoreError::Invalid)
+    }
+    /// See [`Store::catch_up_record`].
+    ///
+    /// # Errors
+    /// Store errors.
+    fn catch_up_record(&mut self, _rec: &Record) -> Result<(), StoreError> {
+        Err(StoreError::Invalid)
+    }
+    /// See [`Store::catch_up_finish`].
+    ///
+    /// # Errors
+    /// Store errors.
+    fn catch_up_finish(&mut self) -> Result<(), StoreError> {
+        Err(StoreError::Invalid)
+    }
 }
 
 impl Storage for Store {
+    fn catch_up_begin(&mut self, root: &SignedRoot) -> Result<(), StoreError> {
+        Self::catch_up_begin(self, root)
+    }
+    fn catch_up_record(&mut self, rec: &Record) -> Result<(), StoreError> {
+        Self::catch_up_record(self, rec)
+    }
+    fn catch_up_finish(&mut self) -> Result<(), StoreError> {
+        Self::catch_up_finish(self)
+    }
     fn append(&mut self, rec: &Record) -> Result<u64, StoreError> {
         Store::append(self, rec)
     }

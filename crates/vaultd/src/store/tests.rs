@@ -579,3 +579,38 @@ fn no_root_commits_over_a_catch_up_in_progress() {
     s.catch_up_finish().unwrap();
     assert_eq!(s.root(), pri.root());
 }
+
+/// The same catch-up through the store process's channel, and a bad
+/// record over it leaves the standby as it was.
+#[cfg(unix)]
+#[test]
+fn catch_up_crosses_the_store_channel() {
+    use crate::ipc::{Channel, StoreClient, serve_store};
+    use crate::storage::Storage;
+    use std::os::unix::net::UnixStream;
+    let (p, sb) = (TempDir::new(), TempDir::new());
+    let k = DualSigningKey::generate().unwrap();
+    let (pri, recs) = ahead(&p.0, &sb.0, &k);
+    let root = pri.root().unwrap().clone();
+    let (near, far) = UnixStream::pair().unwrap();
+    let dir = sb.0.clone();
+    let pk = k.public().clone();
+    let server = std::thread::spawn(move || {
+        let mut s = Store::open(&dir, &pk).unwrap();
+        let _ = serve_store(&mut Channel::new(far), &mut s);
+    });
+    let mut c = StoreClient::new(near);
+    let before = c.root().unwrap();
+    c.catch_up_begin(&root).unwrap();
+    c.catch_up_record(&recs[0]).unwrap();
+    assert_eq!(c.catch_up_record(&recs[0]), Err(StoreError::Conflict));
+    assert_eq!(c.root().unwrap(), before);
+    c.catch_up_begin(&root).unwrap();
+    for r in &recs {
+        c.catch_up_record(r).unwrap();
+    }
+    c.catch_up_finish().unwrap();
+    assert_eq!(c.root().unwrap().as_ref(), Some(&root));
+    drop(c);
+    server.join().unwrap();
+}

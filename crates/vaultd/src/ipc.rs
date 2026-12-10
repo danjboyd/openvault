@@ -138,6 +138,9 @@ const S_LIST: u8 = 9;
 const S_COMPACT: u8 = 10;
 const S_READ_FILE: u8 = 11;
 const S_RECORD: u8 = 12;
+const S_CATCHUP_BEGIN: u8 = 13;
+const S_CATCHUP_RECORD: u8 = 14;
+const S_CATCHUP_FINISH: u8 = 15;
 const R_OK: u8 = 0x80;
 const R_ERR: u8 = 0x81;
 
@@ -181,6 +184,30 @@ fn read_opt_blob<'a>(r: &mut Reader<'a>) -> Result<Option<&'a [u8]>, IpcError> {
     }
 }
 
+/// The catch-up store requests (a standby's, M6 piece 3).
+fn catch_up_op<S: Storage>(
+    store: &mut S,
+    op: u8,
+    mut r: Reader<'_>,
+) -> Result<Result<(), StoreError>, IpcError> {
+    Ok(match op {
+        S_CATCHUP_BEGIN => {
+            let root = SignedRoot::decode(r.blob(MAX_FRAME)?).map_err(|_| IpcError::Protocol)?;
+            r.finish()?;
+            store.catch_up_begin(&root)
+        }
+        S_CATCHUP_RECORD => {
+            let rec = Record::decode(r.blob(MAX_FRAME)?).map_err(|_| IpcError::Protocol)?;
+            r.finish()?;
+            store.catch_up_record(&rec)
+        }
+        _ => {
+            r.finish()?;
+            store.catch_up_finish()
+        }
+    })
+}
+
 /// Handle one store request. `Err` here means the request was malformed.
 fn store_op<S: Storage>(
     store: &mut S,
@@ -219,6 +246,9 @@ fn store_op<S: Storage>(
             let root = SignedRoot::decode(r.blob(MAX_FRAME)?).map_err(|_| IpcError::Protocol)?;
             r.finish()?;
             store.commit_root(&root)
+        }
+        S_CATCHUP_BEGIN | S_CATCHUP_RECORD | S_CATCHUP_FINISH => {
+            return catch_up_op(store, op, r).map(|res| res.map(|()| out));
         }
         S_ROOT => {
             r.finish()?;
@@ -378,6 +408,22 @@ impl<T: Read + Write> Storage for StoreClient<T> {
         let mut b = Vec::new();
         put_blob(&mut b, &root.encode(), MAX_FRAME).map_err(|_| StoreError::Invalid)?;
         self.call(S_COMMIT_ROOT, &b).map(|_| ())
+    }
+
+    fn catch_up_begin(&mut self, root: &SignedRoot) -> Result<(), StoreError> {
+        let mut b = Vec::new();
+        put_blob(&mut b, &root.encode(), MAX_FRAME).map_err(|_| StoreError::Invalid)?;
+        self.call(S_CATCHUP_BEGIN, &b).map(|_| ())
+    }
+
+    fn catch_up_record(&mut self, rec: &Record) -> Result<(), StoreError> {
+        let mut b = Vec::new();
+        put_blob(&mut b, &rec.encode(), MAX_FRAME).map_err(|_| StoreError::Invalid)?;
+        self.call(S_CATCHUP_RECORD, &b).map(|_| ())
+    }
+
+    fn catch_up_finish(&mut self) -> Result<(), StoreError> {
+        self.call(S_CATCHUP_FINISH, &[]).map(|_| ())
     }
 
     fn root(&mut self) -> Result<Option<SignedRoot>, StoreError> {
