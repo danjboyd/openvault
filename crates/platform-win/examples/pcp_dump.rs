@@ -25,11 +25,11 @@ fn main() {
         NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PCP_EKPUB_PROPERTY,
         NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
         NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, NCRYPT_PCP_RSA_SCHEME_PROPERTY,
-        NCRYPT_SILENT_FLAG, NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE,
-        NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK,
-        NCryptCreateClaim, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey,
-        NCryptFinalizeKey, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
-        NCryptSetProperty,
+        NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY, NCRYPT_SILENT_FLAG,
+        NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
+        NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK, NCryptCreateClaim, NCryptCreatePersistedKey,
+        NCryptDeleteKey, NCryptExportKey, NCryptFinalizeKey, NCryptGetProperty, NCryptOpenKey,
+        NCryptOpenStorageProvider, NCryptSetProperty,
     };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut prov = 0usize;
@@ -503,6 +503,75 @@ fn main() {
             hex(&out[at..at + len.min(12)])
         );
         at += len;
+    }
+    // Credential activation through a non-AIK key: a credential made for
+    // the P-256 subject's own name under the EK. Does the PCP activate it?
+    {
+        let export_pub = |k: usize| {
+            let mut n = 0u32;
+            unsafe {
+                NCryptExportKey(
+                    k,
+                    0,
+                    BCRYPT_OPAQUE_KEY_BLOB,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    0,
+                    &raw mut n,
+                    0,
+                )
+            };
+            let mut blob = vec![0u8; n as usize];
+            unsafe {
+                NCryptExportKey(
+                    k,
+                    0,
+                    BCRYPT_OPAQUE_KEY_BLOB,
+                    core::ptr::null(),
+                    blob.as_mut_ptr(),
+                    n,
+                    &raw mut n,
+                    0,
+                )
+            };
+            let hdr = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+            let cb = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
+            blob[hdr + 2..hdr + cb].to_vec()
+        };
+        let (_, modulus) = platform_win::blob::rsa_public(&ek).unwrap();
+        let ekp = crypto::tpm::EkPublic::Rsa2048(modulus);
+        for (label, k) in [("subject", subj), ("rsa ak", ak)] {
+            let name = crypto::tpm::object_name(&export_pub(k));
+            let secret = [0x42u8; 16];
+            let cred = crypto::tpm::make_credential(&ekp, &name, &secret).unwrap();
+            let b = platform_win::blob::activation_blob(&cred.id_object, &cred.encrypted_secret)
+                .unwrap();
+            let hr = unsafe {
+                NCryptSetProperty(
+                    k,
+                    NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY,
+                    b.as_ptr(),
+                    b.len() as u32,
+                    0,
+                )
+            };
+            let mut got = [0u8; 64];
+            let mut n = 0u32;
+            let hr2 = unsafe {
+                NCryptGetProperty(
+                    k,
+                    NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY,
+                    got.as_mut_ptr(),
+                    64,
+                    &raw mut n,
+                    0,
+                )
+            };
+            println!(
+                "activate via {label}: set {hr:#x} get {hr2:#x} match {}",
+                hr2 == 0 && got[..n as usize] == secret
+            );
+        }
     }
     println!("subject delete: {:#x}", unsafe { NCryptDeleteKey(subj, 0) });
     println!("rsa delete: {:#x}", unsafe { NCryptDeleteKey(ak, 0) });
