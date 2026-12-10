@@ -43,6 +43,9 @@ pub const MAX_SECRET: usize = 64 * 1024;
 /// X-Wing ciphertext, nonce, tag); vaultd's tests check the two agree.
 pub const SEAL_OVERHEAD: usize = 1 + 1120 + 24 + 16;
 
+/// An X-Wing public key's length (`crypto::e2e::PUBLIC_KEY_LEN`).
+pub const KEM_PUBLIC_LEN: usize = 1216;
+
 /// A 128-bit request identifier, carried by every request and echoed by its
 /// response so the audit log can record it.
 pub type RequestId = [u8; 16];

@@ -252,14 +252,19 @@ impl<S: Storage> State<S> {
                     };
                     ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
                 }
-                Some(id) => ops::collect(v, &id, &m.name, m.issued_at, &m.auth, now).map(|s| {
-                    VaultMsg::AdminSecretValue(AdminSecretValue {
+                Some(id) => {
+                    let s = ops::collect(v, &id, &m.name, m.issued_at, &m.auth, &m.reply_key, now)?;
+                    // Sealed to the admin's one-time key: the frontend
+                    // never sees the value (N26).
+                    let info = crate::adminseal::get_info(&rid, &id, &m.name, s.version)?;
+                    let sealed = crate::adminseal::seal(&m.reply_key, &info, s.value.as_slice())?;
+                    Ok(VaultMsg::AdminSecretValue(AdminSecretValue {
                         request_id: rid,
                         name: m.name.clone(),
                         version: s.version,
-                        value: SecretBytes::from_slice(s.value.as_slice()),
-                    })
-                }),
+                        value: SecretBytes::from_slice(&sealed),
+                    }))
+                }
             }),
             VaultMsg::AdminAdminAdd(m) => self.with_vault(rid, |v, a| {
                 let op = Op::AdminAdd {
@@ -709,6 +714,7 @@ mod tests {
             issued_at: 4,
             auth: crate::adminsig::sign(&akey, &acert, ops::OP_LABEL, &ops::op_message(4, &op))
                 .unwrap(),
+            reply_key: Vec::new(),
         });
         // Off by default: denied until enabled.
         assert!(
@@ -745,6 +751,8 @@ mod tests {
             .unwrap(),
         });
         assert!(matches!(st.handle("bob", approve, 4), VaultMsg::AdminOk(_)));
+        let reply = crypto::e2e::AgentKemSecret::generate().unwrap();
+        let reply_pk = reply.public_key().unwrap();
         let collect = |cert: &[u8], key: &[u8]| {
             VaultMsg::AdminGet(AdminGet {
                 request_id: [6; 16],
@@ -756,9 +764,10 @@ mod tests {
                     key,
                     cert,
                     ops::COLLECT_LABEL,
-                    &ops::collect_message(&p.op_id, 4),
+                    &ops::collect_message(&p.op_id, 4, &reply_pk),
                 )
                 .unwrap(),
+                reply_key: reply_pk.clone(),
             })
         };
         assert!(matches!(
@@ -767,7 +776,11 @@ mod tests {
         ));
         match st.handle("alice", collect(&acert, &akey), 4) {
             VaultMsg::AdminSecretValue(s) => {
-                assert_eq!((s.version, s.value.expose()), (1, &b"v"[..]));
+                // Sealed to the one-time key: only the asking vaultctl opens it.
+                assert_ne!(s.value.expose(), b"v");
+                let info = crate::adminseal::get_info(&[6; 16], &p.op_id, &name, 1).unwrap();
+                let v = crypto::e2e::open_with(&reply, &info, s.value.expose()).unwrap();
+                assert_eq!((s.version, v.as_slice()), (1, &b"v"[..]));
             }
             other => panic!("{other:?}"),
         }

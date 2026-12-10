@@ -37,7 +37,7 @@ export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/o
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
 DEV=; [ "${SMOKE_DEV:-0}" = 1 ] && DEV=-D
 WRAP=${SMOKE_WRAP:-}
-$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT $DEV > $W/serve.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
 grep '^share' init.out | sed -n 2p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
@@ -102,6 +102,15 @@ echo "--- rotate (agent must drop its cached copy)"
 printf 'hunter3' | "$B/vaultctl" rotate app/key
 sleep 0.5
 ./fetch app/key
+echo "--- break-glass get (-g; two-person; the value is sealed to vaultctl)"
+"$B/vaultctl" get app/key > get.out
+GOP=$(awk '$1=="op"{print $2}' get.out)
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve -y "$GOP"
+if OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" get --op "$GOP" app/key; then
+    echo "FAIL: another admin collected the read"; exit 1
+fi
+[ "$("$B/vaultctl" get --op "$GOP" app/key)" = hunter3 ] || { echo "FAIL: break-glass value"; exit 1; }
+if "$B/vaultctl" get --op "$GOP" app/key; then echo "FAIL: collected twice"; exit 1; fi
 echo "--- delete (two-person; agents drop the name once approved)"
 "$B/vaultctl" delete app/key > del.out
 DOP=$(awk '$1=="op"{print $2}' del.out)

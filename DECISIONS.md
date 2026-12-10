@@ -613,5 +613,12 @@ behind its seam until the owner decides otherwise.
      keeper start, given in `ADMIN_STATUS_INFO`, so shares a frontend kept
      from one start don't open at the next. A value the frontend moves to
      another name doesn't open, and is refused as `DENIED`.
-  5. Still to come: sealed break-glass replies (to a per-request vaultctl
-     key bound into the collect signature), and keeper-signed receipts.
+  5. Break-glass replies: for each collect, vaultctl makes a one-time
+     X-Wing key pair and sends the public key in `ADMIN_GET`. The collect
+     signature (`openvault/collect/v2`) covers its SHA-512/256, so the
+     frontend can't swap in its own key. The keeper checks the key before
+     consuming the read, then seals the value to it (purpose `get`:
+     op ID, name, version). The m2 smoke now runs with `-g` and
+     collects one, checking that another admin can't and that it can't be
+     collected twice.
+  6. Still to come: keeper-signed receipts.

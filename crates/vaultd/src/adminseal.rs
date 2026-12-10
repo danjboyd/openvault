@@ -122,6 +122,24 @@ pub fn unseal_info(rid: &[u8; 16], nonce: &[u8; 16]) -> Result<Vec<u8>, crypto::
     info(b"unseal", rid, &[nonce])
 }
 
+/// Context for a break-glass value sealed to the collect request's one-time
+/// reply key.
+///
+/// # Errors
+/// Never for valid names.
+pub fn get_info(
+    rid: &[u8; 16],
+    op_id: &[u8; 16],
+    name: &SecretName,
+    version: u64,
+) -> Result<Vec<u8>, crypto::Error> {
+    info(
+        b"get",
+        rid,
+        &[op_id, name.as_str().as_bytes(), &version.to_be_bytes()],
+    )
+}
+
 /// An `ADMIN_PUT` (or `ADMIN_ROTATE`) body with `value` sealed to `k`.
 ///
 /// # Errors
@@ -193,6 +211,7 @@ mod tests {
     #[test]
     fn the_seal_overhead_matches_the_wire_limits() {
         assert_eq!(e2e::OVERHEAD, proto::SEAL_OVERHEAD);
+        assert_eq!(e2e::PUBLIC_KEY_LEN, proto::KEM_PUBLIC_LEN);
     }
 
     #[test]

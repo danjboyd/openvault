@@ -265,8 +265,10 @@ fn break_glass_read_is_released_to_the_asker_once() {
         request(a, v, op, NOW, &auth, NOW)
     };
     let collect_as = |who: &Admin, v: &mut Vault, id: &[u8; 16], name: &str| {
-        let auth = who.sign(COLLECT_LABEL, &collect_message(id, NOW));
-        collect(v, id, &n(name), NOW, &auth, NOW)
+        let key = crypto::e2e::AgentKemSecret::generate().unwrap();
+        let pk = key.public_key().unwrap();
+        let auth = who.sign(COLLECT_LABEL, &collect_message(id, NOW, &pk));
+        collect(v, id, &n(name), NOW, &auth, &pk, NOW)
     };
     let (id, _) = ask(&mut a, &mut v).unwrap();
     // Not before approval.

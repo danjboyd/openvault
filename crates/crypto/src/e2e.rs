@@ -219,6 +219,16 @@ pub fn seal_to(public_key: &[u8], info: &[u8], plaintext: &[u8]) -> Result<Vec<u
     seal_info(public_key, info, plaintext, &eseed, &rng::array())
 }
 
+/// Check that `public_key` is an X-Wing public key [`seal_to`] accepts.
+///
+/// # Errors
+/// [`Error::InvalidKey`].
+pub fn check_public_key(public_key: &[u8]) -> Result<()> {
+    EncapsulationKey::try_from(public_key)
+        .map(|_| ())
+        .map_err(|_| Error::InvalidKey)
+}
+
 /// Open a [`seal_to`] blob made with the same `info`.
 ///
 /// # Errors

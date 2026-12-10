@@ -166,12 +166,15 @@ pub fn approve_op_message(op_id: &[u8; 16], review: &[u8; 32]) -> Vec<u8> {
     m
 }
 
-/// What the asking admin signs to collect an approved read.
+/// What the asking admin signs to collect an approved read: the operation,
+/// the time, and the SHA-512/256 of the one-time key the value is sealed to
+/// (so the frontend can't substitute its own, N26).
 #[must_use]
-pub fn collect_message(op_id: &[u8; 16], issued_at: u64) -> Vec<u8> {
-    let mut m = b"openvault/collect/v1".to_vec();
+pub fn collect_message(op_id: &[u8; 16], issued_at: u64, reply_key: &[u8]) -> Vec<u8> {
+    let mut m = b"openvault/collect/v2".to_vec();
     m.extend_from_slice(op_id);
     m.extend_from_slice(&issued_at.to_be_bytes());
+    m.extend_from_slice(&crypto::hash::sha512_256(&[reply_key]));
     m
 }
 
@@ -580,9 +583,13 @@ pub fn collect<S: Storage>(
     name: &SecretName,
     issued_at: u64,
     auth: &AdminAuth,
+    reply_key: &[u8],
     now: u64,
 ) -> Result<crate::service::Secret, ServiceError> {
-    let who = v.verify_admin_id(auth, COLLECT_LABEL, &collect_message(op_id, issued_at), now)?;
+    let msg = collect_message(op_id, issued_at, reply_key);
+    let who = v.verify_admin_id(auth, COLLECT_LABEL, &msg, now)?;
+    // Checked before the read is consumed, so sealing the reply can't fail.
+    crypto::e2e::check_public_key(reply_key).map_err(|_| ServiceError::Policy)?;
     if !fresh(issued_at, now) {
         return Err(ServiceError::Policy);
     }

@@ -715,6 +715,9 @@ pub struct AdminGet {
     /// When the admin signed it (Unix seconds).
     pub issued_at: u64,
     pub auth: AdminAuth,
+    /// Collect only: a one-time X-Wing public key the value is sealed to,
+    /// covered by the collect signature. Empty when asking.
+    pub reply_key: Vec<u8>,
 }
 
 impl Message for AdminGet {
@@ -732,7 +735,8 @@ impl Message for AdminGet {
             None => put_bool(out, false),
         }
         put_u64(out, self.issued_at);
-        self.auth.write(out)
+        self.auth.write(out)?;
+        put_blob(out, &self.reply_key, crate::KEM_PUBLIC_LEN)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -743,6 +747,7 @@ impl Message for AdminGet {
             op_id: if r.bool()? { Some(r.array()?) } else { None },
             issued_at: r.u64()?,
             auth: AdminAuth::read(r)?,
+            reply_key: r.blob(crate::KEM_PUBLIC_LEN)?.to_vec(),
         })
     }
 }
@@ -1440,7 +1445,7 @@ pub struct AdminSecretValue {
     pub request_id: RequestId,
     pub name: SecretName,
     pub version: u64,
-    /// Secret.
+    /// The value, sealed to the collect request's reply key.
     pub value: SecretBytes,
 }
 
@@ -1451,7 +1456,7 @@ impl Message for AdminSecretValue {
         out.extend_from_slice(&self.request_id);
         self.name.write(out)?;
         put_u64(out, self.version);
-        put_blob(out, self.value.expose(), MAX_SECRET)
+        put_blob(out, self.value.expose(), MAX_SEALED_SECRET)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -1459,7 +1464,7 @@ impl Message for AdminSecretValue {
             request_id: read_rid(r)?,
             name: SecretName::read(r)?,
             version: r.u64()?,
-            value: r.secret(MAX_SECRET)?,
+            value: r.secret(MAX_SEALED_SECRET)?,
         })
     }
 }
@@ -2073,6 +2078,7 @@ mod tests {
                     cert_der: vec![2; 300],
                     signature: vec![1; 64],
                 },
+                reply_key: vec![4; crate::KEM_PUBLIC_LEN],
             }),
             VaultMsg::AdminPolicyPush(AdminPolicyPush {
                 request_id: RID,

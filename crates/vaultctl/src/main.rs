@@ -189,12 +189,6 @@ fn show(reply: VaultMsg) -> Result<(), String> {
             if s.sealed { "sealed" } else { "unsealed" },
             s.counter
         ),
-        VaultMsg::AdminSecretValue(v) => {
-            let mut out = std::io::stdout().lock();
-            out.write_all(v.value.expose()).map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
-            eprintln!("(version {})", v.version);
-        }
         VaultMsg::AdminListResult(l) => {
             for e in l.entries {
                 println!("{}\t{}", e.name.as_str(), e.latest_version);
@@ -272,7 +266,9 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd] if cmd == "status" => VaultMsg::AdminStatus(AdminSimple { request_id: rid() }),
         [cmd] if cmd == "unseal" => return unseal(&c).map(Some),
         [cmd, n] if cmd == "put" => VaultMsg::AdminPut(sealed_put(&c, rid(), name(n)?)?),
-        [cmd, flag, id, n] if cmd == "get" && flag == "--op" => collect(&c, id, name(n)?)?,
+        [cmd, flag, id, n] if cmd == "get" && flag == "--op" => {
+            return collect(&c, id, &name(n)?).map(Some);
+        }
         [cmd, n, rest @ ..] if cmd == "get" && rest.len() <= 1 => {
             let version = match rest.first() {
                 Some(v) => Some(v.parse().map_err(|_| "bad version")?),
@@ -418,26 +414,49 @@ fn get(c: &Conn, name: SecretName, version: Option<u64>) -> Result<VaultMsg, Str
         op_id: None,
         issued_at,
         auth,
+        reply_key: Vec::new(),
     }))
 }
 
 /// Collect an approved break-glass read (only the admin who asked, once).
-fn collect(c: &Conn, id: &str, name: SecretName) -> Result<VaultMsg, String> {
+/// The keeper seals the value to a key made here for this request alone,
+/// and the signature covers that key (N26).
+fn collect(c: &Conn, id: &str, name: &SecretName) -> Result<(), String> {
     let op_id = vaultd::pki::parse_hex16(id).ok_or("bad operation ID")?;
     let issued_at = now()?;
+    let key = crypto::e2e::AgentKemSecret::generate().map_err(|e| e.to_string())?;
+    let reply_key = key.public_key().map_err(|e| e.to_string())?;
     let auth = sign(
         c,
         vaultd::ops::COLLECT_LABEL,
-        &vaultd::ops::collect_message(&op_id, issued_at),
+        &vaultd::ops::collect_message(&op_id, issued_at, &reply_key),
     )?;
-    Ok(VaultMsg::AdminGet(AdminGet {
-        request_id: rid(),
-        name,
+    let request_id = rid();
+    let req = VaultMsg::AdminGet(AdminGet {
+        request_id,
+        name: name.clone(),
         version: None,
         op_id: Some(op_id),
         issued_at,
         auth,
-    }))
+        reply_key,
+    });
+    let reply = connect(c)?.call(&req).map_err(|e| e.to_string())?;
+    let VaultMsg::AdminSecretValue(v) = reply else {
+        return show(reply);
+    };
+    if v.request_id != request_id || &v.name != name {
+        return Err("the vault answered another request".into());
+    }
+    let info = vaultd::adminseal::get_info(&request_id, &op_id, name, v.version)
+        .map_err(|e| e.to_string())?;
+    let value = crypto::e2e::open_with(&key, &info, v.value.expose())
+        .map_err(|_| "the value did not open: not sealed by the keeper for this request")?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(value.as_slice()).map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    eprintln!("(version {})", v.version);
+    Ok(())
 }
 
 /// A delete request signed with this admin's key, issued now. It waits for
