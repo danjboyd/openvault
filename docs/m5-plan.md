@@ -102,6 +102,11 @@ host. The first test checks that the PCP quote verifies with
 `crypto::tpm::verify_attest`, and that the vault's MakeCredential
 activates through PCP.
 
+**Progress (0b54ac6):** `crates/platform-win`: `Pcp` with
+`platform_tpm::Tpm`'s methods, picked by target in the agent; parsers
+tested on Linux; compiled for Windows. Unverified until the host: the
+PCP-toolkit layouts and whether the PCP makes a P-256 AK (DECISIONS N35).
+
 ### 2. TCG event log on the vault
 
 - A parser for the TCG PC Client event log (crypto-agile format), with a
@@ -127,6 +132,12 @@ activates through PCP.
   `\\.\pipe\vault-agent` first could collect requests and serve fake
   secrets (pipe squatting). Reads and writes use overlapped I/O with the
   same timeouts as the Unix socket.
+
+**Progress:** `platform_win::pipe` (server, caller identity, client
+with the pipe-owner check); the agent's request loop is shared with the
+Unix socket; the client library and `vault-fake-agent` use the pipe on
+Windows. Compiled for Windows; not yet run (W4, W5). No I/O timeouts yet
+(docs/m5-service.md, "The pipe").
 
 ### 4. Locked memory on Windows (`crates/memlock`)
 

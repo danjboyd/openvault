@@ -879,6 +879,7 @@ version = "0.0.1"
 dependencies = [
  "getrandom 0.4.4",
  "openvault-memlock",
+ "openvault-platform-win",
  "openvault-proto",
  "zeroize",
 ]
@@ -924,6 +925,7 @@ dependencies = [
  "libc",
  "openvault-client",
  "openvault-client-ffi",
+ "openvault-platform-win",
  "openvault-proto",
 ]
 

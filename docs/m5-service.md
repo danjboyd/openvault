@@ -124,28 +124,54 @@ the fallback is raw TPM 2.0 commands through `Tbsip_Submit_Command`
 
 ## The pipe
 
-The agent creates `\\.\pipe\vault-agent` with:
+Built in `crates/platform-win/src/pipe.rs`; the agent's request loop is
+the Unix one (`agent::local::handle_conn`).
 
-- `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance, so the agent
-  fails at start if another process already owns the name (squatting,
-  seen from the server side);
-- `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit deny for the `NETWORK`
-  SID in the DACL;
-- a DACL granting read and write to `vault-clients` and full control to
-  the service SID, and nothing to anyone else.
+The agent creates `\\.\pipe\vault-agent` with one security descriptor
+for every instance:
 
-Each connection's caller is `GetNamedPipeClientProcessId`, then the
-client's token (`OpenProcessToken` on that process, or
-`ImpersonateNamedPipeClient` plus `OpenThreadToken` and `RevertToSelf`):
-the user SID is the policy's `account`, and `QueryFullProcessImageNameW`
-gives the advisory `app`. The client, in turn, checks the server
-(`GetNamedPipeServerProcessId`, then its token must carry the service
-SID) before it sends anything.
+- **owner:** the agent's own account (`NT SERVICE\vault-agent` as a
+  service);
+- **DACL (protected):** network logons denied; full control for `SYSTEM`
+  and the agent's account; for `vault-clients` only read data, write
+  data, read attributes, read control and synchronize (`0x120083`). Not
+  `FILE_APPEND_DATA`, which on a pipe is the right to create an instance,
+  so clients can't add instances of their own;
+- `PIPE_REJECT_REMOTE_CLIENTS`;
+- `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance: the agent fails
+  at start if anyone already holds the name. After that it always keeps
+  one unconnected instance, creating the next before handing a connection
+  out, so the name is never free while it runs.
+
+Each request's caller: the client's token, through
+`ImpersonateNamedPipeClient` (identification level is enough), then
+`RevertToSelf`; the process aborts if reverting fails. The token's user
+is the policy's `account` (`DOMAIN\name`). `GetNamedPipeClientProcessId`
+and `QueryFullProcessImageNameW` give the advisory `exe` and `app`, empty
+if Windows won't say.
+
+The client opens the pipe at identification level only (so the server
+can't act as the client) and, before sending anything, checks that the
+pipe object's **owner** is the agent's account
+(`$OPENVAULT_AGENT_ACCOUNT`, default `NT SERVICE\vault-agent`). A process
+that creates the name first can only make itself the owner, so a squatter
+fails the check. This replaces the earlier plan to open the server's
+process with `GetNamedPipeServerProcessId`: an ordinary account can't
+open a service's process, but can read the owner of a pipe it may use
+(the DACL grants read control).
+
+Known gap: synchronous pipe I/O has no timeout. A hung agent blocks the
+client, and a silent client holds one of the agent's 256 connection
+slots (only members of `vault-clients` can connect). Fix with overlapped
+I/O when the Windows host can test it.
 
 ## Open points for the Windows host
 
 - Whether a restricted service SID can use machine keys whose
   security descriptor names that SID (expected yes; W2 checks it).
+- Whether `ImpersonateNamedPipeClient` gives a queryable token when the
+  service's token lacks `SeImpersonatePrivilege` (expected yes, at
+  identification level).
 - Whether `ProcessSignaturePolicy` (Microsoft-signed DLLs only) blocks
   anything the PCP loads into our process.
 - The exact sizes of a real Windows boot log against the 120 KiB limit

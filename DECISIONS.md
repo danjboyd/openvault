@@ -869,3 +869,21 @@ behind its seam until the owner decides otherwise.
     service work), and wiring the event log into the evidence message.
   - `windows-sys` 0.61.2 becomes a direct, Windows-only dependency
     (DEPENDENCIES.md); no new crate.
+
+- **N36. Named-pipe transport (M5 step 3, 2026-12-10).**
+  docs/m5-service.md, "The pipe".
+  - The client verifies the server by the pipe object's owner, not by
+    opening the server's process: an ordinary account can't open a
+    service's process, and only the agent's own account can make itself
+    the owner. Clients open at identification level only.
+  - Clients get no `FILE_APPEND_DATA` (create instance), the first
+    instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE`, and the server always
+    holds one unconnected instance, so the name can't be taken while the
+    agent runs.
+  - The caller's account comes from its token (impersonation, then
+    `RevertToSelf`, with an abort if that fails); exe and app from its
+    PID, advisory as on Linux.
+  - Known gap: no I/O timeouts on synchronous pipe I/O; overlapped I/O
+    once the Windows host can test it.
+  - The client library and `vault-fake-agent` depend on `platform-win` on
+    Windows only; no new crate (`windows-sys` features only).

@@ -32,6 +32,10 @@ path = "src/main.rs"
 [dependencies]
 openvault-proto = { path = "../proto" }
 
+[target.'cfg(windows)'.dependencies]
+# The agent's own pipe server, so Windows runs test the real transport.
+openvault-platform-win = { path = "../platform-win" }
+
 [dev-dependencies]
 openvault-client = { path = "../client" }
 openvault-client-ffi = { path = "../client-ffi" }

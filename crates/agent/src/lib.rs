@@ -7,12 +7,12 @@
 //! caller it was released to.
 
 pub mod cache;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod caller;
 pub mod identity;
 pub mod link;
-/// The Unix socket. Windows gets the named pipe (docs/m5-plan.md step 3).
-#[cfg(unix)]
+/// The local transport: a Unix socket, or the named pipe on Windows.
+#[cfg(any(unix, windows))]
 pub mod local;
 
 use cache::{Cache, Caller, Lookup};

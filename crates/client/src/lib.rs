@@ -43,7 +43,15 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Where the agent listens on Linux (spec § Local protocol).
+#[cfg(not(windows))]
 pub const DEFAULT_SOCKET: &str = "/run/vault-agent/agent.sock";
+/// The agent's named pipe.
+#[cfg(windows)]
+pub const DEFAULT_SOCKET: &str = r"\\.\pipe\vault-agent";
+/// Environment variable naming the account the agent runs as (Windows):
+/// the pipe must be owned by it. Default `NT SERVICE\vault-agent`.
+#[cfg(windows)]
+pub const AGENT_ACCOUNT_ENV: &str = "OPENVAULT_AGENT_ACCOUNT";
 /// Environment variable that overrides [`DEFAULT_SOCKET`].
 pub const SOCKET_ENV: &str = "OPENVAULT_AGENT_SOCKET";
 /// How long to wait for the agent (a cache miss costs one vault round trip).
@@ -222,12 +230,33 @@ impl Client {
     ///
     /// # Errors
     /// [`Error::Agent`].
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn connect(path: &Path) -> Result<Self, Error> {
         let _ = (path, TIMEOUT);
-        Err(Error::Agent(
-            "the Windows agent transport is not built yet".into(),
-        ))
+        Err(Error::Agent("no agent transport on this system".into()))
+    }
+
+    /// Connect to the agent's named pipe, refusing a pipe that isn't owned
+    /// by the agent's account (`$OPENVAULT_AGENT_ACCOUNT`, else
+    /// `NT SERVICE\vault-agent`): another process that created the name
+    /// first can't serve us. No I/O timeout yet on Windows (docs/m5-plan.md).
+    ///
+    /// # Errors
+    /// [`Error::Agent`].
+    #[cfg(windows)]
+    pub fn connect(path: &Path) -> Result<Self, Error> {
+        let _ = TIMEOUT;
+        let name = path
+            .to_str()
+            .ok_or_else(|| Error::Agent("pipe name is not UTF-8".into()))?;
+        let account = std::env::var(AGENT_ACCOUNT_ENV)
+            .unwrap_or_else(|_| platform_win::pipe::DEFAULT_AGENT_ACCOUNT.to_owned());
+        let stream = platform_win::pipe::connect(name, &account)
+            .map_err(|e| Error::Agent(format!("{name}: {e}")))?;
+        Ok(Self {
+            stream: Mutex::new(stream),
+            broken: AtomicBool::new(false),
+        })
     }
 
     /// Connect to the agent's socket.

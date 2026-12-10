@@ -14,6 +14,9 @@
 //! | `seed.public` | the seed key's PCP name |
 //! | `seed.private` | the X-Wing seed, RSA-OAEP-SHA256 encrypted to the seed key |
 //!
+//! [`pipe`] is the local protocol's transport (`\\.\pipe\vault-agent`),
+//! used by the agent and by the client library.
+//!
 //! [`blob`] parses the byte layouts the PCP returns and builds without
 //! Windows, so its tests run everywhere.
 
@@ -21,5 +24,7 @@ pub mod blob;
 
 #[cfg(windows)]
 mod pcp;
+#[cfg(windows)]
+pub mod pipe;
 #[cfg(windows)]
 pub use pcp::Pcp;
