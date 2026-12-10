@@ -106,6 +106,14 @@ fn pcp_back_end_end_to_end() {
     *forged.last_mut().unwrap() ^= 1;
     assert!(!ak_verify(&ak, &forged, &claim.quote.signature));
 
+    // Public data: kept as a parser fixture when asked.
+    if let Ok(dir) = std::env::var("OV_SAVE_TCGLOG") {
+        std::fs::write(
+            std::path::Path::new(&dir).join("windows-tcglog.bin"),
+            &claim.log,
+        )
+        .unwrap();
+    }
     let log = EventLog::decode(&claim.log).unwrap();
     let replayed = replay(
         log.startup_locality,
@@ -127,14 +135,6 @@ fn pcp_back_end_end_to_end() {
         digest,
         "TBS log replay != quoted PCRs"
     );
-    // Public data: kept as a parser fixture when asked.
-    if let Ok(dir) = std::env::var("OV_SAVE_TCGLOG") {
-        std::fs::write(
-            std::path::Path::new(&dir).join("windows-tcglog.bin"),
-            &claim.log,
-        )
-        .unwrap();
-    }
 
     // The AK certifies the identity key: same TPM.
     let c = t.0.certify_ident(&nonce).unwrap();
