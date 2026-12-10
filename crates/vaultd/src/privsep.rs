@@ -20,6 +20,7 @@
 //! Policy, attest and logger children arrive in M2/M3.
 
 use crate::admin::State;
+use crate::agents::Agents;
 use crate::ipc::{Channel, KeeperClient, StoreClient, serve_keeper, serve_store};
 use crate::service::{CA_CERT, ROOT_PUB, SealedVault, TLS_CERT, TLS_KEY};
 use crate::store::Store;
@@ -162,19 +163,23 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
     serve_store(&mut chan, &mut store).map_err(|e| format!("store channel: {e}"))
 }
 
-/// The keeper child: no filesystem, no network, ever.
+/// The keeper child: no filesystem, no network, ever. Standard input is
+/// the frontend, standard output the store, descriptor 3 the attest
+/// process.
 ///
 /// # Errors
 /// Startup, sandbox or channel failures.
 pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
     harden("keeper", dev)?;
     die_with_parent("keeper")?;
+    let attest = sandbox::take_fd3().map_err(|e| format!("keeper: attest channel: {e}"))?;
     restrict("keeper", dev, sandbox::pledge("stdio"))?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
     let sealed = SealedVault::with_storage(store)
         .map_err(|e| format!("keeper: {e}"))?
         .allow_admin_get(admin_get);
-    let mut state = State::Sealed(sealed);
+    let checker = crate::tpm_attest::AttestClient::new(UnixStream::from(attest));
+    let mut state = State::Sealed(sealed, Agents::with_checker(Box::new(checker)));
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     serve_keeper(&mut chan, &mut state, now).map_err(|e| format!("keeper channel: {e}"))?;
     if state.is_halted() {
@@ -182,6 +187,21 @@ pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
         std::process::abort();
     }
     Ok(())
+}
+
+/// The attest child: parses and checks TPM evidence and EK certificates
+/// for the keeper (docs/m3-plan.md step 3). It holds nothing secret and
+/// gets only `stdio`, so a parser bug reaches neither the master key nor
+/// the network.
+///
+/// # Errors
+/// Startup, sandbox or channel failures.
+pub fn run_attest(dev: bool) -> Res {
+    harden("attest", dev)?;
+    die_with_parent("attest")?;
+    restrict("attest", dev, sandbox::pledge("stdio"))?;
+    let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
+    crate::tpm_attest::serve_attest(&mut chan).map_err(|e| format!("attest channel: {e}"))
 }
 
 /// The frontend child: TLS and framing only.
@@ -238,13 +258,19 @@ fn connection(
     }
 }
 
-fn spawn(exe: &Path, args: &[String], stdin: OwnedFd, stdout: Stdio) -> Result<Child, String> {
-    Command::new(exe)
-        .args(args)
-        .stdin(Stdio::from(stdin))
-        .stdout(stdout)
-        .spawn()
-        .map_err(|e| format!("spawn {args:?}: {e}"))
+fn spawn(
+    exe: &Path,
+    args: &[String],
+    stdin: OwnedFd,
+    stdout: Stdio,
+    fd3: Option<OwnedFd>,
+) -> Result<Child, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::from(stdin)).stdout(stdout);
+    if let Some(fd) = fd3 {
+        sandbox::pass_as_fd3(&mut cmd, fd);
+    }
+    cmd.spawn().map_err(|e| format!("spawn {args:?}: {e}"))
 }
 
 fn start_set(
@@ -258,6 +284,7 @@ fn start_set(
     let io = |e: std::io::Error| e.to_string();
     let (front_k, keeper_f) = UnixStream::pair().map_err(io)?;
     let (keeper_s, store_k) = UnixStream::pair().map_err(io)?;
+    let (keeper_a, attest_k) = UnixStream::pair().map_err(io)?;
     let dev_flag: &[&str] = if dev { &["-D"] } else { &[] };
     let with = |base: &[&str]| -> Vec<String> {
         base.iter()
@@ -271,17 +298,27 @@ fn start_set(
         k.push("-g".to_owned());
     }
     let f = with(&["role", "frontend", "-d", dir]);
+    let a = with(&["role", "attest"]);
     let mut kids = Vec::new();
     let null = Stdio::from(devnull.try_clone().map_err(io)?);
-    kids.push(spawn(exe, &s, OwnedFd::from(store_k), null)?);
+    let null2 = Stdio::from(devnull.try_clone().map_err(io)?);
+    kids.push(spawn(exe, &s, OwnedFd::from(store_k), null, None)?);
+    kids.push(spawn(exe, &a, OwnedFd::from(attest_k), null2, None)?);
     kids.push(spawn(
         exe,
         &k,
         OwnedFd::from(keeper_f),
         Stdio::from(OwnedFd::from(keeper_s)),
+        Some(OwnedFd::from(keeper_a)),
     )?);
     let lfd = OwnedFd::from(listener.try_clone().map_err(io)?);
-    kids.push(spawn(exe, &f, lfd, Stdio::from(OwnedFd::from(front_k)))?);
+    kids.push(spawn(
+        exe,
+        &f,
+        lfd,
+        Stdio::from(OwnedFd::from(front_k)),
+        None,
+    )?);
     Ok(kids)
 }
 
@@ -310,7 +347,7 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
         .open("/dev/null")
         .map_err(|e| format!("/dev/null: {e}"))?;
     restrict("parent", dev, sandbox::pledge("stdio rpath proc exec"))?;
-    eprintln!("vaultd: listening on {listen}; starting store, keeper, frontend (sealed)");
+    eprintln!("vaultd: listening on {listen}; starting store, attest, keeper, frontend (sealed)");
     loop {
         let mut kids = start_set(&exe, dir_s, &listener, &devnull, dev, admin_get)?;
         loop {

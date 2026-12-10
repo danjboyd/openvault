@@ -1,6 +1,8 @@
-//! Checking TPM evidence (docs/m3-plan.md, steps 2 and 4). Pure functions
-//! over bytes: no store, no keys, so the attest process can run them under
-//! `pledge("stdio")` (step 3).
+//! Checking TPM evidence (docs/m3-plan.md, steps 2–4). Pure functions over
+//! bytes: no store, no keys. The keeper reaches them through [`Checker`]:
+//! in production [`AttestClient`], which asks the attest process (a privsep
+//! child under `pledge("stdio")`, [`serve_attest`]), so TPM structures and
+//! X.509 are never parsed where the master key lives; in tests, [`Local`].
 
 use crypto::tpm::{EkPublic, object_name, verify_attest};
 use proto::tpm::{
@@ -36,6 +38,100 @@ pub enum Reject {
     Quote,
     /// An AK signature did not verify.
     Signature,
+    /// The attest process could not answer. Not the host's fault: never
+    /// grounds for suspending it.
+    Unavailable,
+}
+
+impl Reject {
+    fn code(self) -> u8 {
+        match self {
+            Self::Format => 1,
+            Self::Key => 2,
+            Self::IdentityMismatch => 3,
+            Self::Certify => 4,
+            Self::Quote => 5,
+            Self::Signature => 6,
+            Self::Unavailable => 7,
+        }
+    }
+
+    fn from_code(c: u8) -> Self {
+        match c {
+            1 => Self::Format,
+            2 => Self::Key,
+            3 => Self::IdentityMismatch,
+            4 => Self::Certify,
+            5 => Self::Quote,
+            6 => Self::Signature,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// The TPM checks, wherever they run.
+pub trait Checker: Send {
+    /// [`verify_enrollment`].
+    ///
+    /// # Errors
+    /// [`Reject`].
+    fn enrollment(
+        &mut self,
+        nonce: &[u8; 32],
+        identity_point: &[u8],
+        t: &TpmEnrollment,
+        ev: &TpmEvidence,
+    ) -> Result<Enrolled, Reject>;
+
+    /// [`verify_quote`].
+    ///
+    /// # Errors
+    /// [`Reject`].
+    fn quote(
+        &mut self,
+        nonce: &[u8; 32],
+        ak_public: &[u8],
+        ev: &TpmEvidence,
+    ) -> Result<Quoted, Reject>;
+
+    /// [`ek_trusted`]; false if it can't be checked.
+    fn ek_trusted(&mut self, ek_cert: &[u8], ek_public: &[u8], bundle_pem: &[u8], now: u64)
+    -> bool;
+}
+
+/// The checks in this process (tests, and tools that don't fork).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Local;
+
+impl Checker for Local {
+    fn enrollment(
+        &mut self,
+        nonce: &[u8; 32],
+        identity_point: &[u8],
+        t: &TpmEnrollment,
+        ev: &TpmEvidence,
+    ) -> Result<Enrolled, Reject> {
+        verify_enrollment(nonce, identity_point, t, ev)
+    }
+
+    fn quote(
+        &mut self,
+        nonce: &[u8; 32],
+        ak_public: &[u8],
+        ev: &TpmEvidence,
+    ) -> Result<Quoted, Reject> {
+        verify_quote(nonce, ak_public, ev)
+    }
+
+    fn ek_trusted(
+        &mut self,
+        ek_cert: &[u8],
+        ek_public: &[u8],
+        bundle_pem: &[u8],
+        now: u64,
+    ) -> bool {
+        ek_trusted(ek_cert, ek_public, bundle_pem, now)
+    }
 }
 
 fn point(p: &Public) -> Result<[u8; 65], Reject> {
@@ -200,6 +296,207 @@ pub fn ek_trusted(ek_cert: &[u8], ek_public: &[u8], bundle_pem: &[u8], now: u64)
         None,
     )
     .is_ok()
+}
+
+// ---- keeper ↔ attest process ----
+//
+// Requests: op, then u32-length fields. Replies: `R_OK` and the result, or
+// `R_ERR` and a one-byte [`Reject`] code. Everything the attest process
+// returns is plain values the keeper can check the shape of.
+
+const A_ENROLL: u8 = 1;
+const A_QUOTE: u8 = 2;
+const A_EK: u8 = 3;
+const R_OK: u8 = 0;
+const R_ERR: u8 = 1;
+/// Largest request field (an EK CA bundle).
+const MAX_FIELD: usize = 1 << 20;
+
+fn put(out: &mut Vec<u8>, b: &[u8]) -> Result<(), Reject> {
+    proto::codec::put_blob(out, b, MAX_FIELD).map_err(|_| Reject::Format)
+}
+
+fn put_quoted(out: &mut Vec<u8>, q: &Quoted) {
+    out.extend_from_slice(&q.mask.to_be_bytes());
+    out.extend_from_slice(&q.digest);
+}
+
+fn read_quoted(r: &mut proto::Reader<'_>) -> Result<Quoted, proto::ProtoError> {
+    Ok(Quoted {
+        mask: r.u32()?,
+        digest: r.array()?,
+    })
+}
+
+fn put_ek(out: &mut Vec<u8>, ek: &EkPublic) {
+    match ek {
+        EkPublic::Rsa2048(m) => {
+            out.push(1);
+            out.extend_from_slice(m);
+        }
+        EkPublic::EccP256 { x, y } => {
+            out.push(2);
+            out.extend_from_slice(x);
+            out.extend_from_slice(y);
+        }
+    }
+}
+
+fn read_ek(r: &mut proto::Reader<'_>) -> Result<EkPublic, proto::ProtoError> {
+    Ok(match r.u8()? {
+        1 => EkPublic::Rsa2048(r.take(256)?.to_vec()),
+        2 => EkPublic::EccP256 {
+            x: r.array()?,
+            y: r.array()?,
+        },
+        _ => return Err(proto::ProtoError::BadValue),
+    })
+}
+
+fn evidence_fields(out: &mut Vec<u8>, ev: &TpmEvidence) -> Result<(), Reject> {
+    put(out, &ev.encode().map_err(|_| Reject::Format)?)
+}
+
+/// The keeper's handle on the attest process. Any channel failure is
+/// [`Reject::Unavailable`] (and `ek_trusted` false): fail closed, never
+/// blame the host.
+#[derive(Debug)]
+pub struct AttestClient<T> {
+    chan: crate::ipc::Channel<T>,
+}
+
+impl<T: std::io::Read + std::io::Write> AttestClient<T> {
+    /// Wrap the keeper's end of the attest channel.
+    pub fn new(io: T) -> Self {
+        Self {
+            chan: crate::ipc::Channel::new(io),
+        }
+    }
+
+    fn call(&mut self, op: u8, body: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, Reject> {
+        self.chan.send(op, body).map_err(|_| Reject::Unavailable)?;
+        match self.chan.recv() {
+            Ok(Some((R_OK, out))) => Ok(out),
+            Ok(Some((R_ERR, out))) if out.len() == 1 => {
+                Err(Reject::from_code(out.first().copied().unwrap_or(0)))
+            }
+            _ => Err(Reject::Unavailable),
+        }
+    }
+}
+
+impl<T: std::io::Read + std::io::Write + Send> Checker for AttestClient<T> {
+    fn enrollment(
+        &mut self,
+        nonce: &[u8; 32],
+        identity_point: &[u8],
+        t: &TpmEnrollment,
+        ev: &TpmEvidence,
+    ) -> Result<Enrolled, Reject> {
+        let mut b = nonce.to_vec();
+        put(&mut b, identity_point)?;
+        put(&mut b, &t.encode().map_err(|_| Reject::Format)?)?;
+        evidence_fields(&mut b, ev)?;
+        let out = self.call(A_ENROLL, &b)?;
+        let mut r = proto::Reader::new(&out);
+        let e = (|| {
+            Ok::<_, proto::ProtoError>(Enrolled {
+                ek: read_ek(&mut r)?,
+                ak_name: r.array()?,
+                golden: read_quoted(&mut r)?,
+            })
+        })()
+        .map_err(|_| Reject::Unavailable)?;
+        r.finish().map_err(|_| Reject::Unavailable)?;
+        Ok(e)
+    }
+
+    fn quote(
+        &mut self,
+        nonce: &[u8; 32],
+        ak_public: &[u8],
+        ev: &TpmEvidence,
+    ) -> Result<Quoted, Reject> {
+        let mut b = nonce.to_vec();
+        put(&mut b, ak_public)?;
+        evidence_fields(&mut b, ev)?;
+        let out = self.call(A_QUOTE, &b)?;
+        let mut r = proto::Reader::new(&out);
+        let q = read_quoted(&mut r).map_err(|_| Reject::Unavailable)?;
+        r.finish().map_err(|_| Reject::Unavailable)?;
+        Ok(q)
+    }
+
+    fn ek_trusted(
+        &mut self,
+        ek_cert: &[u8],
+        ek_public: &[u8],
+        bundle_pem: &[u8],
+        now: u64,
+    ) -> bool {
+        let mut b = Vec::new();
+        let built = put(&mut b, ek_cert)
+            .and_then(|()| put(&mut b, ek_public))
+            .and_then(|()| put(&mut b, bundle_pem));
+        if built.is_err() {
+            return false;
+        }
+        b.extend_from_slice(&now.to_be_bytes());
+        matches!(self.call(A_EK, &b).as_deref().map(Vec::as_slice), Ok([1]))
+    }
+}
+
+/// One request to the attest process.
+fn handle(op: u8, body: &[u8]) -> Result<Vec<u8>, Reject> {
+    let mut r = proto::Reader::new(body);
+    let bad = |_| Reject::Format;
+    let mut out = Vec::new();
+    match op {
+        A_ENROLL => {
+            let nonce: [u8; 32] = r.array().map_err(bad)?;
+            let point = r.blob(MAX_FIELD).map_err(bad)?;
+            let t = TpmEnrollment::decode(r.blob(MAX_FIELD).map_err(bad)?).map_err(bad)?;
+            let ev = TpmEvidence::decode(r.blob(MAX_FIELD).map_err(bad)?).map_err(bad)?;
+            r.finish().map_err(bad)?;
+            let e = verify_enrollment(&nonce, point, &t, &ev)?;
+            put_ek(&mut out, &e.ek);
+            out.extend_from_slice(&e.ak_name);
+            put_quoted(&mut out, &e.golden);
+        }
+        A_QUOTE => {
+            let nonce: [u8; 32] = r.array().map_err(bad)?;
+            let ak = r.blob(MAX_FIELD).map_err(bad)?;
+            let ev = TpmEvidence::decode(r.blob(MAX_FIELD).map_err(bad)?).map_err(bad)?;
+            r.finish().map_err(bad)?;
+            put_quoted(&mut out, &verify_quote(&nonce, ak, &ev)?);
+        }
+        A_EK => {
+            let cert = r.blob(MAX_FIELD).map_err(bad)?;
+            let ek = r.blob(MAX_FIELD).map_err(bad)?;
+            let bundle = r.blob(MAX_FIELD).map_err(bad)?;
+            let now = r.u64().map_err(bad)?;
+            r.finish().map_err(bad)?;
+            out.push(u8::from(ek_trusted(cert, ek, bundle, now)));
+        }
+        _ => return Err(Reject::Format),
+    }
+    Ok(out)
+}
+
+/// The attest process's loop: answer until the keeper closes the channel.
+///
+/// # Errors
+/// Channel failures.
+pub fn serve_attest<T: std::io::Read + std::io::Write>(
+    chan: &mut crate::ipc::Channel<T>,
+) -> Result<(), crate::ipc::IpcError> {
+    while let Some((op, body)) = chan.recv()? {
+        match handle(op, &body) {
+            Ok(out) => chan.send(R_OK, &out)?,
+            Err(e) => chan.send(R_ERR, &[e.code()])?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

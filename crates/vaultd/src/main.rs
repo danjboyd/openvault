@@ -143,6 +143,7 @@ fn role(name: &str, o: &Opts) -> Result<(), String> {
     match (name, &o.dir) {
         ("store", Some(dir)) => privsep::run_store(dir, o.dev),
         ("keeper", _) => privsep::run_keeper(o.dev, o.admin_get),
+        ("attest", _) => privsep::run_attest(o.dev),
         ("frontend", Some(dir)) => privsep::run_frontend(dir, o.dev),
         _ => Err(format!("unknown role {name}")),
     }

@@ -14,7 +14,7 @@
 //! place, and the caller must not continue as if it were.
 #![allow(
     unsafe_code,
-    reason = "FFI to setrlimit, prctl, mlockall, pledge, unveil, SO_PEERCRED, getpwuid_r"
+    reason = "FFI to setrlimit, prctl, mlockall, pledge, unveil, SO_PEERCRED, getpwuid_r, dup2, fcntl"
 )]
 
 use core::fmt;
@@ -39,6 +39,8 @@ pub enum Error {
     /// The kernel would not report a socket peer's credentials, or a user
     /// ID has no account name.
     PeerCred,
+    /// Descriptor 3 is not open, or was already taken.
+    NoFd3,
 }
 
 impl fmt::Display for Error {
@@ -52,6 +54,7 @@ impl fmt::Display for Error {
             Self::BadArgument => "argument contains NUL",
             Self::Unsupported => "not supported on this system",
             Self::PeerCred => "cannot identify the socket peer",
+            Self::NoFd3 => "descriptor 3 is not open or already taken",
         })
     }
 }
@@ -276,6 +279,56 @@ pub fn user_name(uid: u32) -> Result<String, Error> {
     name.to_str()
         .map(str::to_owned)
         .map_err(|_| Error::PeerCred)
+}
+
+/// Arrange for `fd` to be descriptor 3 in the process `cmd` starts (a third
+/// privsep channel, after standard input and output). The parent's copy
+/// closes when `cmd` is dropped.
+pub fn pass_as_fd3(cmd: &mut std::process::Command, fd: std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let raw = fd.as_raw_fd();
+    // SAFETY: the hook runs in the child between fork and exec and calls
+    // only async-signal-safe functions (dup2, fcntl). `fd` is moved into
+    // the hook so `raw` stays open until then.
+    unsafe {
+        cmd.pre_exec(move || {
+            let _keep = &fd;
+            let ok = if raw == 3 {
+                // dup2 onto itself would keep close-on-exec set.
+                let fl = libc::fcntl(3, libc::F_GETFD);
+                fl >= 0 && libc::fcntl(3, libc::F_SETFD, fl & !libc::FD_CLOEXEC) >= 0
+            } else {
+                libc::dup2(raw, 3) == 3
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+}
+
+/// Take ownership of descriptor 3 (see [`pass_as_fd3`]); marks it
+/// close-on-exec. Succeeds once per process.
+///
+/// # Errors
+/// [`Error::NoFd3`] if it is not open or was already taken.
+pub fn take_fd3() -> Result<std::os::fd::OwnedFd, Error> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::os::fd::FromRawFd as _;
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::SeqCst) {
+        return Err(Error::NoFd3);
+    }
+    // SAFETY: fcntl on a descriptor number has no memory effects.
+    if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(Error::NoFd3);
+    }
+    // SAFETY: descriptor 3 is open (fcntl succeeded), and TAKEN ensures
+    // nothing else in this process owns it.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(3) })
 }
 
 #[cfg(test)]

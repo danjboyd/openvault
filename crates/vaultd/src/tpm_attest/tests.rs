@@ -68,3 +68,53 @@ fn ek_certificate_chain() {
     // with the RSA EK.
     assert!(!ek_trusted(&fx("ek_ecc_cert.der"), &ek, &bundle, NOW));
 }
+
+#[test]
+fn attest_process_answers_like_local_and_fails_closed() {
+    use std::os::unix::net::UnixStream;
+    let (k, a) = UnixStream::pair().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut chan = crate::ipc::Channel::new(a);
+        serve_attest(&mut chan).unwrap();
+    });
+    let mut remote = AttestClient::new(k);
+    let ak = tpmt(&fx("ak.pub"));
+    let ok = remote.quote(&nonce(), &ak, &quote_evidence());
+    assert_eq!(ok, Local.quote(&nonce(), &ak, &quote_evidence()));
+    assert!(ok.is_ok());
+    let mut n = nonce();
+    n[0] ^= 1;
+    assert_eq!(remote.quote(&n, &ak, &quote_evidence()), Err(Reject::Quote));
+    let ek = tpmt(&fx("ek_rsa_pub.tss"));
+    let mut bundle = fx("swtpm-localca-rootca-cert.pem");
+    bundle.extend_from_slice(&fx("issuercert.pem"));
+    assert!(remote.ek_trusted(&fx("ek_rsa_cert.der"), &ek, &bundle, NOW));
+    assert!(!remote.ek_trusted(&fx("ek_rsa_cert.der"), &ek, b"", NOW));
+    // Enrollment evidence that fails a check comes back as that reject.
+    let t = TpmEnrollment {
+        ek_public: ek.clone(),
+        ak_public: ak.clone(),
+        ident_public: ak.clone(),
+        ek_cert: Vec::new(),
+    };
+    assert_eq!(
+        remote
+            .enrollment(&nonce(), &[4; 65], &t, &quote_evidence())
+            .err(),
+        Local
+            .enrollment(&nonce(), &[4; 65], &t, &quote_evidence())
+            .err()
+    );
+    drop(remote);
+    server.join().unwrap();
+
+    // A dead attest process: Unavailable, never the host's fault.
+    let (k, a) = UnixStream::pair().unwrap();
+    drop(a);
+    let mut dead = AttestClient::new(k);
+    assert_eq!(
+        dead.quote(&nonce(), &ak, &quote_evidence()),
+        Err(Reject::Unavailable)
+    );
+    assert!(!dead.ek_trusted(&fx("ek_rsa_cert.der"), &ek, &bundle, NOW));
+}

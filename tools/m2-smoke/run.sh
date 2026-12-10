@@ -15,12 +15,15 @@ cd "$W"
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 AGENT=
 cleanup() {
-    [ -s "$W/agent.log" ] && { echo "--- agent.log"; cat "$W/agent.log"; }
-    [ -n "$AGENT" ] && kill "$AGENT" 2>/dev/null
-    $SUDO pkill -TERM -f "vault-agent -d $W/agent" 2>/dev/null
+    rc=$?
+    set +e
+    if [ -s "$W/agent.log" ]; then echo "--- agent.log"; cat "$W/agent.log"; fi
+    if [ -n "$AGENT" ]; then kill "$AGENT" 2>/dev/null; fi
+    $SUDO pkill -TERM -f "vault-agent .*-d $W/agent" 2>/dev/null
     $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
     sleep 1
     $SUDO rm -rf "$W"
+    exit $rc
 }
 trap cleanup EXIT
 

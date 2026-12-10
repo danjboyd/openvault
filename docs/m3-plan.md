@@ -83,7 +83,7 @@ report instead of writing it myself.
   through it the identity key, live in the TPM holding that EK.
 - Renewal: a fresh quote over the same PCR set, nonce-bound.
 
-### 3. The attest process
+### 3. The attest process (done 2026-12-10, DECISIONS N21; seccomp waits for step 9)
 
 - A new privsep child, `pledge("stdio")` on OpenBSD and seccomp strict on
   Linux. It holds nothing secret. It takes evidence bytes and returns a

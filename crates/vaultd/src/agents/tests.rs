@@ -102,7 +102,8 @@ impl Admin {
 
 /// The review hash `pending` shows for `id` (zero if it isn't listed).
 fn review_of(v: &mut Vault, id: &[u8; 16]) -> [u8; 32] {
-    Agents::pending(v, NOW)
+    Agents::new()
+        .pending(v, NOW)
         .unwrap()
         .iter()
         .find(|p| p.enrollment_id == *id)
@@ -124,7 +125,7 @@ fn enroll(a: &mut Agents, v: &mut Vault, h: &Host, hostname: &str) -> [u8; 16] {
             .unwrap(),
         Attest::NeedsApproval
     );
-    let pend = Agents::pending(v, NOW).unwrap();
+    let pend = a.pending(v, NOW).unwrap();
     assert!(
         pend.iter()
             .any(|p| p.enrollment_id == id && p.hostname == hostname)

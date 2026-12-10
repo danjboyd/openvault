@@ -378,3 +378,23 @@ behind its seam until the owner decides otherwise.
   7. Proven by `tools/m3-tpm/run.sh` on swtpm with a private EK CA: T1
      enrollment and a T1-only fetch, then PCR 7 extended, which suspends
      the host on its next renewal, then re-approval restores it.
+
+- **N21. The attest process (M3 step 3, 2026-12-10).** A fourth privsep
+  child, `vaultd role attest`, under `pledge("stdio")` (seccomp with step
+  9). It holds nothing and answers three questions over a socketpair:
+  check enrollment evidence, check a quote, and does an EK certificate
+  chain to the bundle. The keeper reaches it through
+  `tpm_attest::Checker`; its replies are plain values (an EK key, an AK
+  name, a PCR mask and digest, a yes/no) whose shape the keeper checks.
+  TPM structures and X.509 are no longer parsed in the keeper. Decisions:
+  1. The channel is descriptor 3 in the keeper, set up with
+     `sandbox::pass_as_fd3` (a `pre_exec` `dup2`, the crate's only new
+     `unsafe`) and claimed once with `sandbox::take_fd3`.
+  2. If the attest process can't answer, the result is `Unavailable`:
+     the request is refused and the host's state doesn't change. A dead
+     attest process never suspends a host.
+  3. Like any child, if it dies the parent restarts the set, sealed. To
+     keep that from being an anonymous denial of service, evidence reaches
+     the attest process only after the keeper has checked the enrollment
+     code (first enrollment) or the host's own identity signature
+     (renewal). Restarting only the attest child is a possible refinement.

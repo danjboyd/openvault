@@ -17,12 +17,15 @@ cd "$W"
 SUDO=sudo
 AGENT=
 cleanup() {
-    [ -s "$W/agent.log" ] && { echo "--- agent.log"; cat "$W/agent.log"; }
-    [ -n "$AGENT" ] && kill "$AGENT" 2>/dev/null
+    rc=$?
+    set +e
+    if [ -s "$W/agent.log" ]; then echo "--- agent.log"; cat "$W/agent.log"; fi
+    if [ -n "$AGENT" ]; then kill "$AGENT" 2>/dev/null; fi
     $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
-    [ -f "$W/tpm.pid" ] && kill "$(cat "$W/tpm.pid")" 2>/dev/null
+    if [ -f "$W/tpm.pid" ]; then kill "$(cat "$W/tpm.pid")" 2>/dev/null; fi
     sleep 1
     $SUDO rm -rf "$W"
+    exit $rc
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*"; exit 1; }

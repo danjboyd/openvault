@@ -34,8 +34,9 @@ pub const NO_POLICY: [u8; 32] = [0u8; 32];
 )]
 #[derive(Debug)]
 pub enum State<S: Storage = Store> {
-    /// Waiting for unseal shares.
-    Sealed(SealedVault<S>),
+    /// Waiting for unseal shares; the agent state waits too, so the keeper
+    /// can wire its attest process in at start.
+    Sealed(SealedVault<S>, Agents),
     /// Serving, with the keeper's agent state.
     Unsealed(Vault<S>, Agents),
     /// Transitional placeholder while ownership moves; never observed.
@@ -192,8 +193,8 @@ impl<S: Storage> State<S> {
                     })
                 })
             }),
-            VaultMsg::AdminEnrollPending(_) => self.with_vault(rid, |v, _| {
-                Agents::pending(v, now).map(|entries| {
+            VaultMsg::AdminEnrollPending(_) => self.with_vault(rid, |v, a| {
+                a.pending(v, now).map(|entries| {
                     VaultMsg::AdminEnrollList(AdminEnrollList {
                         request_id: rid,
                         entries,
@@ -350,7 +351,7 @@ impl<S: Storage> State<S> {
             // HSM unseal is decision 2's alternative; not built.
             return err(rid, ErrorCode::UNAVAILABLE);
         }
-        let Self::Sealed(sv) = self else {
+        let Self::Sealed(sv, _) = self else {
             return VaultMsg::AdminOk(AdminOk { request_id: rid });
         };
         match sv.submit(material) {
@@ -358,17 +359,17 @@ impl<S: Storage> State<S> {
             Ok(Progress::NeedMore { .. }) => return self.status(rid),
             Ok(Progress::Ready) => {}
         }
-        let Self::Sealed(sv) = core::mem::replace(self, Self::Poisoned) else {
+        let Self::Sealed(sv, agents) = core::mem::replace(self, Self::Poisoned) else {
             return err(rid, ErrorCode::INTERNAL);
         };
         match sv.unseal() {
             Ok(v) => {
-                *self = Self::Unsealed(v, Agents::new());
+                *self = Self::Unsealed(v, agents);
                 self.status(rid)
             }
             Err(b) => {
                 let (sv, e) = *b;
-                *self = Self::Sealed(sv);
+                *self = Self::Sealed(sv, agents);
                 err(rid, code_for(e))
             }
         }
@@ -479,7 +480,7 @@ mod tests {
         let dir = tmp();
         let (shares, v) = service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
         drop(v);
-        let mut st = State::Sealed(SealedVault::open(&dir).unwrap());
+        let mut st = State::Sealed(SealedVault::open(&dir).unwrap(), Agents::new());
         let name = SecretName::new("a/b").unwrap();
         let put = || {
             VaultMsg::AdminPut(AdminPut {

@@ -428,6 +428,8 @@ pub struct Agents {
     nonce_key: Zeroizing<[u8; 32]>,
     /// Parsed policy, its record version and its signed issue time.
     policy: Option<(u64, u64, Policy)>,
+    /// Where TPM evidence is checked (the attest process in production).
+    checker: Box<dyn tpm_attest::Checker>,
 }
 
 impl core::fmt::Debug for Agents {
@@ -443,12 +445,20 @@ impl Default for Agents {
 }
 
 impl Agents {
-    /// Fresh state with a new nonce key.
+    /// Fresh state with a new nonce key, checking TPM evidence in this
+    /// process ([`tpm_attest::Local`]).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_checker(Box::new(tpm_attest::Local))
+    }
+
+    /// Fresh state checking TPM evidence with `checker`.
+    #[must_use]
+    pub fn with_checker(checker: Box<dyn tpm_attest::Checker>) -> Self {
         Self {
             nonce_key: Zeroizing::new(crypto::rng::array()),
             policy: None,
+            checker,
         }
     }
 
@@ -527,6 +537,7 @@ impl Agents {
     /// # Errors
     /// Vault errors.
     pub fn pending<S: Storage>(
+        &mut self,
         v: &mut Vault<S>,
         now: u64,
     ) -> Result<Vec<PendingEnrollment>, ServiceError> {
@@ -535,7 +546,8 @@ impl Agents {
         for e in all(v)? {
             if matches!(e.state, State::Pending | State::Suspended) {
                 let trusted = e.tpm.as_ref().is_some_and(|t| {
-                    tpm_attest::ek_trusted(&t.ek_cert, &t.ek_public, &bundle, now)
+                    self.checker
+                        .ek_trusted(&t.ek_cert, &t.ek_public, &bundle, now)
                 });
                 out.push(PendingEnrollment {
                     enrollment_id: e.id,
@@ -650,20 +662,17 @@ impl Agents {
         let signed_by = |key: &[u8]| ident::verify(key, ATTEST_LABEL, &transcript, sig).is_ok();
         match e.state {
             State::Revoked => Ok(Attest::Revoked),
-            State::Pending => {
+            State::Pending | State::Suspended => {
                 // Only the key that enrolled learns the state; anyone else
                 // racing the same code gets nothing.
-                Ok(if signed_by(&e.identity) {
+                Ok(if !signed_by(&e.identity) {
+                    Attest::Denied
+                } else if e.state == State::Pending {
                     Attest::NeedsApproval
                 } else {
-                    Attest::Denied
+                    Attest::Suspended
                 })
             }
-            State::Suspended => Ok(if signed_by(&e.identity) {
-                Attest::Suspended
-            } else {
-                Attest::Denied
-            }),
             State::Waiting => {
                 // evidence = code(32) | identity(65) | kem(1216) | TPM part
                 let kem_end = CODE_LEN + ident::PUBLIC_LEN + e2e::PUBLIC_KEY_LEN;
@@ -716,16 +725,18 @@ impl Agents {
                 let Some(ev) = tpm_ev.as_ref() else {
                     return Ok(Attest::Denied);
                 };
-                let ok = renew_tpm(v, t, nonce, ev, now)?;
-                if !ok {
-                    e.state = State::Suspended;
-                    e.review_nonce = crypto::rng::array();
-                }
-                save(v, &e, now)?;
-                if ok {
-                    Ok(Attest::Cert(v.issue_agent(&e.id, &e.identity, now)?))
-                } else {
-                    Ok(Attest::Suspended)
+                match self.renew_tpm(v, t, nonce, ev, now)? {
+                    Renewal::Unavailable => Ok(Attest::Denied),
+                    Renewal::Passed => {
+                        save(v, &e, now)?;
+                        Ok(Attest::Cert(v.issue_agent(&e.id, &e.identity, now)?))
+                    }
+                    Renewal::Failed => {
+                        e.state = State::Suspended;
+                        e.review_nonce = crypto::rng::array();
+                        save(v, &e, now)?;
+                        Ok(Attest::Suspended)
+                    }
                 }
             }
         }
@@ -736,7 +747,7 @@ impl Agents {
     /// to send instead of recording the host.
     #[allow(clippy::too_many_arguments)]
     fn tpm_enroll<S: Storage>(
-        &self,
+        &mut self,
         v: &mut Vault<S>,
         nonce: &[u8; 32],
         identity: &[u8],
@@ -749,7 +760,7 @@ impl Agents {
         let Ok(part) = TpmEnrollment::decode(tpm_part) else {
             return Ok(Err(Attest::Denied));
         };
-        let Ok(checked) = tpm_attest::verify_enrollment(nonce, identity, &part, ev) else {
+        let Ok(checked) = self.checker.enrollment(nonce, identity, &part, ev) else {
             return Ok(Err(Attest::Denied));
         };
         // Credential activation proves the AK lives in the TPM that holds
@@ -773,7 +784,10 @@ impl Agents {
         if !crypto::ct_eq(activation, &cred) {
             return Ok(Err(Attest::Denied));
         }
-        let trusted = tpm_attest::ek_trusted(&part.ek_cert, &part.ek_public, &ekca(v)?, now);
+        let bundle = ekca(v)?;
+        let trusted = self
+            .checker
+            .ek_trusted(&part.ek_cert, &part.ek_public, &bundle, now);
         Ok(Ok(TpmRecord {
             ek_public: part.ek_public,
             ak_public: part.ak_public,
@@ -783,6 +797,36 @@ impl Agents {
             checked: if trusted { Tier::T1 } else { Tier::T3 },
             seen: None,
         }))
+    }
+
+    /// A TPM host's renewal quote: it must match the golden PCRs. The
+    /// identity key signed the response, so a failure is the host itself
+    /// (changed boot state, or its key used without its TPM): records what
+    /// was quoted for the admin. On success, re-checks the EK certificate
+    /// (the trusted bundle may have changed).
+    fn renew_tpm<S: Storage>(
+        &mut self,
+        v: &mut Vault<S>,
+        rec: &mut TpmRecord,
+        nonce: &[u8; 32],
+        ev: &TpmEvidence,
+        now: u64,
+    ) -> Result<Renewal, ServiceError> {
+        match self.checker.quote(nonce, &rec.ak_public, ev) {
+            Err(tpm_attest::Reject::Unavailable) => Ok(Renewal::Unavailable),
+            Ok(q) if q.mask == rec.golden_mask && crypto::ct_eq(&q.digest, &rec.golden) => {
+                let bundle = ekca(v)?;
+                let trusted = self
+                    .checker
+                    .ek_trusted(&rec.ek_cert, &rec.ek_public, &bundle, now);
+                rec.checked = if trusted { Tier::T1 } else { Tier::T3 };
+                Ok(Renewal::Passed)
+            }
+            other => {
+                rec.seen = Some(other.map_or([0; 32], |q| q.digest));
+                Ok(Renewal::Failed)
+            }
+        }
     }
 
     /// The credential a TPM enrollment must recover.
@@ -1027,29 +1071,14 @@ fn load<S: Storage>(v: &mut Vault<S>, id: &[u8; 16]) -> Result<Option<Enrollment
     }
 }
 
-/// A TPM host's renewal quote: it must match the golden PCRs. The identity
-/// key signed the response, so a failure is the host itself (changed boot
-/// state, or its key used without its TPM): returns false and records what
-/// was quoted for the admin. On success, re-checks the EK certificate (the
-/// trusted bundle may have changed).
-fn renew_tpm<S: Storage>(
-    v: &mut Vault<S>,
-    rec: &mut TpmRecord,
-    nonce: &[u8; 32],
-    ev: &TpmEvidence,
-    now: u64,
-) -> Result<bool, ServiceError> {
-    match tpm_attest::verify_quote(nonce, &rec.ak_public, ev) {
-        Ok(q) if q.mask == rec.golden_mask && crypto::ct_eq(&q.digest, &rec.golden) => {
-            let trusted = tpm_attest::ek_trusted(&rec.ek_cert, &rec.ek_public, &ekca(v)?, now);
-            rec.checked = if trusted { Tier::T1 } else { Tier::T3 };
-            Ok(true)
-        }
-        other => {
-            rec.seen = Some(other.map_or([0; 32], |q| q.digest));
-            Ok(false)
-        }
-    }
+/// How a TPM host's renewal check came out.
+enum Renewal {
+    /// The quote matches the golden PCRs.
+    Passed,
+    /// It doesn't: suspend.
+    Failed,
+    /// The attest process couldn't answer: refuse, change nothing.
+    Unavailable,
 }
 
 /// The trusted EK CA bundle (PEM), or empty.
