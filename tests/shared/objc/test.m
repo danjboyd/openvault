@@ -149,6 +149,27 @@ main(void)
 		check([[s exposeAsStringUnsafe] isEqualToString:@"hunter2"],
 		    @"escape hatch, still usable after the exception");
 
+		threw = NO;
+		@try {
+			[s withBytes:^(const uint8_t *p, size_t len) {
+				(void)[s exposeAsStringUnsafe];
+			}];
+		} @catch (NSException *x) {
+			threw = [[x name] isEqualToString:NSInternalInconsistencyException];
+		}
+		check(threw, @"nested withBytes: raises instead of deadlocking");
+
+		/* The block drops the last reference: the secret must outlive it. */
+		{
+			__block VSecret *only = [VClient fetch:@"app/simple" error:NULL];
+			__block BOOL saw = NO;
+			[only withBytes:^(const uint8_t *p, size_t len) {
+				only = nil;
+				saw = len == 7 && memcmp(p, "hunter2", 7) == 0;
+			}];
+			check(saw && only == nil, @"last reference dropped inside the block");
+		}
+
 		__block BOOL inside = NO;
 		[s withBytes:^(const uint8_t *p, size_t len) {
 			[s wipe];

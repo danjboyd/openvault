@@ -38,7 +38,11 @@ extern NSString *const VClientErrorDomain;
 
 /* Call BLOCK with the bytes; they are valid only during the call. Returns
  * NO without calling BLOCK if the secret was wiped or was fetched by
- * another process (fork). An exception thrown by BLOCK propagates. */
+ * another process (fork). An Objective-C exception thrown by BLOCK
+ * propagates once the library has let go of the bytes; a C++ exception
+ * (Objective-C++) aborts the process. Calling -withBytes: (or
+ * -exposeAsStringUnsafe) on the same secret from inside BLOCK raises
+ * NSInternalInconsistencyException. */
 - (BOOL)withBytes:(void (NS_NOESCAPE ^)(const uint8_t *bytes, size_t len))block;
 
 /* Wipe and release now; from inside -withBytes:, when it returns. Safe to

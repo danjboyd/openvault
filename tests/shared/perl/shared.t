@@ -105,6 +105,30 @@ for my $c (@cases) {
     $s->wipe;
 }
 
+# exit inside the callback: the jump is held until the library has let go,
+# the kept alias is already detached when END runs, and the process exits
+# with the callback's code instead of hanging on the secret's lock.
+{
+    my $pid = fork // die "fork: $!";
+    if ($pid == 0) {
+        alarm 10;
+        my $s = Vault::Client->fetch('app/simple');
+        our $kept;
+        eval q{ END { $? = 9 if !defined $kept || $$kept ne '' } 1 } or POSIX::_exit(8);
+        $s->with_bytes(sub { $kept = $_[0]; exit 3 });
+        require POSIX;
+        POSIX::_exit(7);    # not reached
+    }
+    waitpid $pid, 0;
+    is($?, 3 << 8, 'exit in the callback exits cleanly, alias detached');
+}
+
+# A name with a NUL is refused, never truncated to "app/simple".
+{
+    my $ok = eval { Vault::Client->fetch("app/simple\0x"); 1 };
+    ok(!$ok && ref $@ && $@->code == -1, 'NUL in a name is refused');
+}
+
 # Memory scan (Linux /proc). The marker is held inverted only; chunks are
 # read into one buffer and inverted in place, so the scan leaves no copies.
 SKIP: {

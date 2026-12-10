@@ -809,3 +809,31 @@ behind its seam until the owner decides otherwise.
     runner is a plain TAP executable, not XCTest, so it builds the same
     way against Apple's Foundation later (open decision 9, M7).
   - Nothing GNUstep-only is used.
+- **N34. Independent review of the Perl and Objective-C bindings
+  (2026-12-10).** The C ABI was found sound. Fixes:
+  - **Perl (important).** `G_EVAL` catches only `die`. An `exit` in the
+    callback (or a die from an exception's overloaded bool) longjmp'd
+    through the Rust frames. Worse, Perl's unwinder dropped the last
+    reference to the secret, and its DESTROY called
+    `vault_secret_free` on the lock this thread held: a hang, reproduced.
+    Now a JMPENV frame in the C callback catches every non-local exit,
+    detaches the alias, and lets the library call return; then the jump
+    resumes. The XS call holds its own reference to the secret object
+    and leaves it for global destruction on that path. The error check
+    no longer calls overloads.
+  - **Perl (minor).** If the callback forced a private buffer onto the
+    alias, that copy is wiped and freed at detach. A name with a NUL is
+    refused instead of being truncated (Objective-C goes through
+    `UTF8String`, which stops at the NUL, and is left as is).
+  - **Objective-C (important).** `self` is held with
+    `objc_precise_lifetime` during `-withBytes:`, so a block that drops
+    the last reference can't run `-dealloc` (and a deadlocking free)
+    inside the call. A nested `-withBytes:` on the same secret on the
+    same thread raises `NSInternalInconsistencyException` instead of
+    deadlocking on the library's non-recursive lock.
+  - **Objective-C (nits).** `+accessInstanceVariablesDirectly` returns
+    NO, so KVC can't reach the handle. The header says a C++ exception
+    from an Objective-C++ block aborts the process (fail closed).
+  - New tests: Perl `exit` in the callback (exit code kept, alias
+    detached before END), the NUL name, a nested `withBytes:`, and the
+    last reference dropped inside the block.

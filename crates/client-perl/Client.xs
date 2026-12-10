@@ -6,8 +6,11 @@
  * buffer IS the library's locked memory (SvLEN 0: Perl never frees or
  * reallocates it, and won't share it copy-on-write). After the callback
  * the scalar is pointed at an empty string, so a kept reference sees
- * nothing. A die in the callback is caught here (G_EVAL) and rethrown
- * after the library call returns: a Perl longjmp never crosses Rust frames.
+ * nothing. A die in the callback is caught here (G_EVAL), and so is any
+ * other non-local exit (exit, a die from an overloaded bool, loop control):
+ * a JMPENV frame around the call catches the longjmp, the scalar is
+ * detached, the library call returns normally, and only then is the die
+ * rethrown or the jump resumed. A Perl longjmp never crosses Rust frames.
  */
 #define PERL_NO_GET_CONTEXT
 #include "EXTERN.h"
@@ -22,6 +25,7 @@ struct cb_ctx {
 	SV		*ret;
 	SV		*err;
 	int		 called;
+	int		 jump;	/* JMPENV code to resume after the library call */
 };
 
 static char empty[] = "";
@@ -32,8 +36,9 @@ call_cb(const uint8_t *p, size_t len, void *vctx)
 	struct cb_ctx *c = vctx;
 	dTHXa(c->perl);
 	dSP;
-	SV *sv, *rv, *got;
-	int n;
+	SV *sv, *rv;
+	int ret;
+	dJMPENV;
 
 	c->called = 1;
 	sv = newSV_type(SVt_PV);
@@ -45,23 +50,40 @@ call_cb(const uint8_t *p, size_t len, void *vctx)
 	SvREADONLY_on(sv);
 	rv = newRV_inc(sv);	/* we keep our own reference, to detach */
 
-	ENTER;
-	SAVETMPS;
-	PUSHMARK(SP);
-	XPUSHs(sv_2mortal(rv));
-	PUTBACK;
-	n = call_sv(c->code, G_SCALAR | G_EVAL);
-	SPAGAIN;
-	got = n == 1 ? POPs : &PL_sv_undef;
-	if (SvTRUE(ERRSV))
-		c->err = newSVsv(ERRSV);
-	else
-		c->ret = newSVsv(got);	/* a real copy: SvLEN 0 can't be shared */
-	PUTBACK;
-	FREETMPS;
-	LEAVE;
+	JMPENV_PUSH(ret);
+	if (ret == 0) {
+		SV *got, *e;
+		int n;
 
-	/* Detach: anything that kept the reference now sees "". */
+		ENTER;
+		SAVETMPS;
+		PUSHMARK(SP);
+		XPUSHs(sv_2mortal(rv));
+		PUTBACK;
+		n = call_sv(c->code, G_SCALAR | G_EVAL);
+		SPAGAIN;
+		got = n == 1 ? POPs : &PL_sv_undef;
+		/* No overloaded bool on an exception object: test it plainly. */
+		e = ERRSV;
+		if (SvROK(e) || (SvPOK(e) && SvCUR(e) > 0) || SvNIOK(e))
+			c->err = newSVsv(e);
+		else
+			c->ret = newSVsv(got);	/* a real copy: SvLEN 0 can't be shared */
+		PUTBACK;
+		FREETMPS;
+		LEAVE;
+	} else
+		c->jump = ret;	/* the unwinder already left our scopes */
+	JMPENV_POP;
+
+	/* Detach: anything that kept the reference now sees "". If the
+	 * callback made Perl give the scalar a buffer of its own (it can't
+	 * without first clearing READONLY), that buffer holds a copy: wipe
+	 * and free it. */
+	if (SvLEN(sv) != 0 && SvPVX(sv) != NULL) {
+		explicit_bzero(SvPVX(sv), SvLEN(sv));
+		Safefree(SvPVX(sv));
+	}
 	SvREADONLY_off(sv);
 	SvPV_set(sv, empty);
 	SvCUR_set(sv, 0);
@@ -76,14 +98,25 @@ MODULE = Vault::Client		PACKAGE = Vault::Client
 PROTOTYPES: DISABLE
 
 void
-_fetch(name)
-	const char *name
+_fetch(namesv)
+	SV *namesv
     PREINIT:
 	vault_secret *s = NULL;
 	char err[256];
+	const char *name;
+	STRLEN nlen;
 	int rc;
     PPCODE:
 	err[0] = '\0';
+	name = SvPVbyte(namesv, nlen);
+	if (memchr(name, '\0', nlen) != NULL) {
+		/* Refuse rather than fetch a truncated name. */
+		EXTEND(SP, 3);
+		mPUSHu(0);
+		mPUSHi(-1);
+		mPUSHp("bad secret name", 15);
+		XSRETURN(3);
+	}
 	rc = vault_fetch(name, &s, err, sizeof err);
 	EXTEND(SP, 3);
 	if (rc == 0 && s != NULL) {
@@ -97,9 +130,10 @@ _fetch(name)
 	}
 
 SV *
-_with_bytes(ptr, code)
+_with_bytes(ptr, code, owner)
 	UV ptr
 	SV *code
+	SV *owner
     PREINIT:
 	struct cb_ctx c;
 	int rc;
@@ -109,7 +143,25 @@ _with_bytes(ptr, code)
 	c.ret = NULL;
 	c.err = NULL;
 	c.called = 0;
+	c.jump = 0;
+	/* Our own reference to the secret object for the whole call. An exit
+	 * in the callback unwinds every Perl scope, which would otherwise drop
+	 * the last reference and run DESTROY (and vault_secret_free, on the
+	 * lock this thread holds) inside the callback. */
+	SvREFCNT_inc_simple_void_NN(owner);
 	rc = vault_with_bytes(INT2PTR(vault_secret *, ptr), call_cb, &c);
+	if (c.jump != 0) {
+		/* exit or another non-local exit in the callback: the library
+		 * has let go of the bytes, so resume it now. The reference to
+		 * OWNER is left for global destruction to drop: running DESTROY
+		 * here, with Perl's stacks already unwound, isn't safe. */
+		if (c.ret != NULL)
+			SvREFCNT_dec(c.ret);
+		if (c.err != NULL)
+			SvREFCNT_dec(c.err);
+		JMPENV_JUMP(c.jump);
+	}
+	SvREFCNT_dec(owner);
 	if (c.err != NULL) {
 		if (c.ret != NULL)
 			SvREFCNT_dec(c.ret);

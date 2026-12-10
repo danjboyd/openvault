@@ -66,7 +66,7 @@ sub with_bytes {
     my ($ret, $ok, $err);
     {
         local $@;
-        $ok = eval { $ret = Vault::Client::_with_bytes($ptr, $cb); 1 };
+        $ok = eval { $ret = Vault::Client::_with_bytes($ptr, $cb, $self); 1 };
         $err = $@;
     }
     delete $BUSY{$ptr};
