@@ -70,15 +70,25 @@ fn to_py(py: Python<'_>, e: &Error) -> PyErr {
         Error::BadName => BadName::new_err(msg),
         Error::Agent(_) => AgentError::new_err(msg),
         Error::Protocol => ProtocolError::new_err(msg),
-        Error::Memory => VaultError::new_err(msg),
+        Error::Memory | Error::Cleared => VaultError::new_err(msg),
     }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of one small state machine"
+)]
 struct State {
     /// `None` once released.
     secret: Option<Secret>,
-    /// Inside `use()`: only then are views handed out.
+    /// Inside `use()`.
     in_use: bool,
+    /// One view may be granted: the one `use()` itself asks for. The
+    /// callback's slices reuse it, so no other code (another thread while
+    /// the callback has released the GIL) can get a view of its own.
+    grant: bool,
+    /// `close()` was called during `use()`: release when it returns.
+    close_pending: bool,
     /// Live buffer-protocol exports.
     exports: usize,
     closed: bool,
@@ -162,6 +172,7 @@ impl PySecret {
                 return Err(VaultError::new_err("use() is already running"));
             }
             st.in_use = true;
+            st.grant = true;
         }
         let res = PyMemoryView::from(slf.as_any()).and_then(|mv| {
             let r = f.call1((mv.clone(),));
@@ -172,18 +183,28 @@ impl PySecret {
         });
         let mut st = me.lock();
         st.in_use = false;
+        st.grant = false;
         if st.exports > 0 {
             Self::release(&mut st);
             return Err(VaultError::new_err(
                 "a view of the secret outlived use(); the secret has been wiped",
             ));
         }
+        if st.close_pending {
+            Self::release(&mut st);
+        }
         res.map(Bound::unbind)
     }
 
-    /// Wipe and release now. Safe to call more than once.
+    /// Wipe and release now; during `use()` (from the callback or another
+    /// thread), as soon as it returns. Safe to call more than once.
     fn close(&self) {
-        Self::release(&mut self.lock());
+        let mut st = self.lock();
+        if st.in_use {
+            st.close_pending = true;
+        } else {
+            Self::release(&mut st);
+        }
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -207,6 +228,7 @@ impl PySecret {
         let s = st
             .secret
             .as_ref()
+            .filter(|_| !st.closed && !st.close_pending)
             .ok_or_else(|| VaultError::new_err("secret is closed"))?;
         s.expose(|b| {
             core::str::from_utf8(b)
@@ -267,17 +289,20 @@ impl PySecret {
         }
         let (ptr, len) = {
             let mut st = me.lock();
-            let open = st.in_use && !st.closed;
+            let open = st.in_use && st.grant && !st.closed;
             let Some(s) = st.secret.as_ref().filter(|_| open) else {
                 return Err(PyBufferError::new_err(
                     "the bytes are only available inside Secret.use()",
                 ));
             };
-            let pl = s.expose(|b| (b.as_ptr(), b.len()));
+            let (p, n) = s.expose(|b| (b.as_ptr(), b.len()));
+            let n = isize::try_from(n).map_err(|_| PyBufferError::new_err("too large"))?;
+            // Nothing can fail after this point: the export is counted only
+            // for a view that is filled.
+            st.grant = false;
             st.exports = st.exports.saturating_add(1);
-            pl
+            (p, n)
         };
-        let len = isize::try_from(len).map_err(|_| PyBufferError::new_err("too large"))?;
         // SAFETY: `view` is non-null and the interpreter's to fill. The
         // bytes live in the locked mapping owned by `slf`'s Secret, which
         // is not unmapped while `exports` > 0 (see `release` and
@@ -339,6 +364,8 @@ fn fetch(py: Python<'_>, name: &str) -> PyResult<PySecret> {
         state: Mutex::new(State {
             secret: Some(secret),
             in_use: false,
+            grant: false,
+            close_pending: false,
             exports: 0,
             closed: false,
         }),

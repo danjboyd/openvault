@@ -63,6 +63,9 @@ fn scan(inv: &[u8]) -> usize {
         }
     }
     buf.fill(0);
+    // Keep the wipe: a dead store before the free could be optimised out,
+    // leaving a marker copy in freed heap for the next scan to count.
+    std::hint::black_box(&buf);
     found
 }
 

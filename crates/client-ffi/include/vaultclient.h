@@ -47,7 +47,12 @@ int  vault_with_bytes(vault_secret *s,
                       void (*fn)(const uint8_t *p, size_t len, void *ctx), void *ctx);
 
 /* Wipe, unlock and free S. Waits for a vault_with_bytes() in progress on
- * another thread. S must not be used after this returns. NULL is ignored. */
+ * another thread, so FN must not free its own S (that deadlocks). S must not
+ * be used after this returns. NULL is ignored.
+ *
+ * Fork: the guard compares process IDs. Don't fork while another thread
+ * is inside vault_with_bytes() (the child would inherit its lock), and
+ * don't rely on the guard across PID namespaces; fetch again in the child. */
 void vault_secret_free(vault_secret *s);    /* wipes, unlocks, frees */
 
 #ifdef __cplusplus

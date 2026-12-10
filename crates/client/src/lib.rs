@@ -28,6 +28,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -51,6 +52,8 @@ pub enum Error {
     Protocol,
     /// Locked memory or randomness was unavailable.
     Memory,
+    /// The secret was wiped in place ([`Secret::clear`]).
+    Cleared,
 }
 
 impl core::fmt::Display for Error {
@@ -61,6 +64,7 @@ impl core::fmt::Display for Error {
             Self::Refused(c) => write!(f, "refused ({})", describe(*c)),
             Self::Protocol => f.write_str("malformed reply from vault-agent"),
             Self::Memory => f.write_str("cannot allocate locked memory"),
+            Self::Cleared => f.write_str("the secret was wiped"),
         }
     }
 }
@@ -107,6 +111,8 @@ pub fn describe(code: u16) -> &'static str {
 pub struct Secret {
     version: u64,
     buf: LockedBuf,
+    /// Wiped in place by [`Secret::clear`].
+    cleared: bool,
 }
 
 impl core::fmt::Debug for Secret {
@@ -147,8 +153,12 @@ impl Secret {
     /// swapped, dumped or kept after free. Prefer [`Secret::expose`].
     ///
     /// # Errors
-    /// [`Error::Protocol`] if the secret is not UTF-8.
+    /// [`Error::Protocol`] if the secret is not UTF-8; [`Error::Cleared`]
+    /// after [`Secret::clear`].
     pub fn expose_as_str_unsafe(&self) -> Result<String, Error> {
+        if self.cleared {
+            return Err(Error::Cleared);
+        }
         core::str::from_utf8(self.buf.as_slice())
             .map(str::to_owned)
             .map_err(|_| Error::Protocol)
@@ -157,8 +167,14 @@ impl Secret {
     /// Zero the bytes in place, keeping the buffer mapped. For a binding
     /// whose views may outlive the secret's scope: they then read zeros,
     /// and the buffer is released later, when the last view is gone.
+    ///
+    /// Afterwards [`Secret::expose`] sees zeros and
+    /// [`Secret::expose_as_str_unsafe`] fails with [`Error::Cleared`]. Not
+    /// for ordinary callers: drop the secret instead.
+    #[doc(hidden)]
     pub fn clear(&mut self) {
         zeroize::Zeroize::zeroize(self.buf.as_mut_slice());
+        self.cleared = true;
     }
 
     /// Wipe and release now (dropping does the same).
@@ -186,6 +202,9 @@ pub fn fetch(name: &str) -> Result<Secret, Error> {
 #[derive(Debug)]
 pub struct Client {
     stream: Mutex<UnixStream>,
+    /// Set after an I/O or protocol error: the stream may be mid-frame, so
+    /// every later call on this client fails fast (connect again).
+    broken: AtomicBool,
 }
 
 impl Client {
@@ -202,22 +221,36 @@ impl Client {
             .map_err(|e| Error::Agent(e.to_string()))?;
         Ok(Self {
             stream: Mutex::new(stream),
+            broken: AtomicBool::new(false),
         })
     }
 
-    fn stream(&self) -> std::sync::MutexGuard<'_, UnixStream> {
-        // A poisoned lock means a fetch panicked mid-frame; the next read
-        // then fails its request-ID check and errors (fail closed).
-        self.stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn stream(&self) -> Result<std::sync::MutexGuard<'_, UnixStream>, Error> {
+        // A poisoned lock means a fetch panicked mid-frame: treat the
+        // connection as broken.
+        let g = self.stream.lock().map_err(|_| {
+            self.broken.store(true, Ordering::SeqCst);
+            Error::Agent("connection broken; connect again".into())
+        })?;
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(Error::Agent("connection broken; connect again".into()));
+        }
+        Ok(g)
+    }
+
+    /// Mark the connection broken after an I/O or protocol error.
+    fn check<T>(&self, r: Result<T, Error>) -> Result<T, Error> {
+        if matches!(r, Err(Error::Agent(_) | Error::Protocol)) {
+            self.broken.store(true, Ordering::SeqCst);
+        }
+        r
     }
 
     /// Fetch `name`.
     ///
     /// # Errors
-    /// [`Error`]. After an I/O or protocol error, drop this client and
-    /// connect again.
+    /// [`Error`]. After an I/O or protocol error the connection is broken:
+    /// every later call on this client fails; connect again.
     pub fn fetch(&self, name: &str) -> Result<Secret, Error> {
         let name = SecretName::new(name).map_err(|_| Error::BadName)?;
         let mut rid = [0u8; 16];
@@ -229,9 +262,12 @@ impl Client {
         .encode_frame()
         .map_err(|_| Error::BadName)?;
         let io = |e: std::io::Error| Error::Agent(e.to_string());
-        let mut stream = self.stream();
-        stream.write_all(&req).map_err(io)?;
-        read_reply(&mut stream, &rid)
+        let mut stream = self.stream()?;
+        let r = stream
+            .write_all(&req)
+            .map_err(io)
+            .and_then(|()| read_reply(&mut stream, &rid));
+        self.check(r)
     }
 
     /// Check that the agent answers.
@@ -239,18 +275,23 @@ impl Client {
     /// # Errors
     /// [`Error`].
     pub fn ping(&self) -> Result<(), Error> {
+        let mut stream = self.stream()?;
+        let r = Self::ping_on(&mut stream);
+        self.check(r)
+    }
+
+    fn ping_on(stream: &mut UnixStream) -> Result<(), Error> {
         let mut rid = [0u8; 16];
         getrandom::fill(&mut rid).map_err(|_| Error::Memory)?;
         let req = LocalMsg::Ping(proto::local::LocalPing { request_id: rid })
             .encode_frame()
             .map_err(|_| Error::Protocol)?;
         let io = |e: std::io::Error| Error::Agent(e.to_string());
-        let mut stream = self.stream();
         stream.write_all(&req).map_err(io)?;
         let mut header = [0u8; HEADER_LEN];
         stream.read_exact(&mut header).map_err(io)?;
         let (_, _, len) = frame::decode_header(&header).map_err(|_| Error::Protocol)?;
-        let mut whole = vec![0u8; HEADER_LEN.saturating_add(len)];
+        let mut whole = Zeroizing::new(vec![0u8; HEADER_LEN.saturating_add(len)]);
         let (h, body) = whole.split_at_mut(HEADER_LEN);
         h.copy_from_slice(&header);
         stream.read_exact(body).map_err(io)?;
@@ -283,7 +324,11 @@ fn read_reply(stream: &mut UnixStream, rid: &[u8; 16]) -> Result<Secret, Error> 
         // Straight from the socket into locked memory.
         let mut buf = LockedBuf::new(n).map_err(|_| Error::Memory)?;
         stream.read_exact(buf.as_mut_slice()).map_err(io)?;
-        return Ok(Secret { version, buf });
+        return Ok(Secret {
+            version,
+            buf,
+            cleared: false,
+        });
     }
     let mut whole = Zeroizing::new(vec![0u8; HEADER_LEN.saturating_add(len)]);
     let (h, body) = whole.split_at_mut(HEADER_LEN);
@@ -400,6 +445,7 @@ mod tests {
         let s = Secret {
             version: 1,
             buf: LockedBuf::from_slice(&[0xff, 0x53, 0x45, 0x4b]).unwrap(),
+            cleared: false,
         };
         let e = s.expose_as_str_unsafe().unwrap_err();
         assert!(!format!("{e} {e:?}").contains("SEK"));
@@ -410,9 +456,11 @@ mod tests {
         let mut s = Secret {
             version: 1,
             buf: LockedBuf::from_slice(b"hunter2").unwrap(),
+            cleared: false,
         };
         let p = s.expose(<[u8]>::as_ptr);
         s.clear();
+        assert_eq!(s.expose_as_str_unsafe(), Err(Error::Cleared));
         assert!(s.expose(|b| b.len() == 7 && b.iter().all(|x| *x == 0)));
         assert_eq!(s.expose(<[u8]>::as_ptr), p, "same buffer");
     }

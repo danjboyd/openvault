@@ -130,6 +130,38 @@ class LeakRules(unittest.TestCase):
         del kept[:]
         gc.collect()
 
+    def test_escaped_slice_then_escape_hatch_refuses(self):
+        kept = []
+        with self.assertRaises(vaultclient.VaultError):
+            self.s.use(lambda mv: kept.append(mv[:]))
+        with self.assertRaises(vaultclient.VaultError):
+            self.s.expose_as_str_unsafe()  # never zeros posing as a secret
+        del kept[:]
+        gc.collect()
+
+    def test_one_view_per_use(self):
+        # Nothing else (another thread, in real life) gets its own view
+        # while the callback runs.
+        def cb(mv):
+            with self.assertRaises(BufferError):
+                memoryview(self.s)
+            with self.assertRaises(BufferError):
+                bytes(self.s)
+            return mv[2:4].tobytes()  # the callback's own slices are fine
+
+        self.assertEqual(self.s.use(cb), b"nt")
+
+    def test_close_inside_use_waits(self):
+        def cb(mv):
+            self.s.close()
+            self.assertFalse(self.s.closed)
+            with self.assertRaises(vaultclient.VaultError):
+                self.s.expose_as_str_unsafe()
+            return mv.tobytes()
+
+        self.assertEqual(self.s.use(cb), b"hunter2")
+        self.assertTrue(self.s.closed)
+
     def test_close_and_context_manager(self):
         with vaultclient.fetch("app/simple") as s:
             self.assertEqual(s.use(len), 7)
@@ -215,6 +247,15 @@ class MemoryScan(unittest.TestCase):
         s.close()
         gc.collect()
         self.assertEqual(scan(), 0, "marker left in memory after close")
+        # The escaped-view path: zeroed at once, unmapped when the view dies.
+        s = vaultclient.fetch("scan/marker")
+        kept = []
+        with self.assertRaises(vaultclient.VaultError):
+            s.use(lambda mv: kept.append(mv[1:]))
+        self.assertEqual(scan(), 0, "marker left after an escaped view")
+        del kept[:]
+        gc.collect()
+        self.assertEqual(scan(), 0, "marker left after the view died")
         s = vaultclient.fetch("scan/marker")
         leaked = s.expose_as_str_unsafe()
         s.close()

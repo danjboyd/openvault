@@ -766,3 +766,25 @@ behind its seam until the owner decides otherwise.
     in place, so it leaves no copies of its own.
   - Known, documented limits: copying `$$ref`, or matching a regex with
     captures against it, makes unwipeable copies.
+- **N32. Independent review of M4 steps 0–4 (2026-12-10).** It found no
+  memory-safety bug in the buffer protocol. Fixes:
+  - (1) `expose_as_str_unsafe` could return zeros after a close or an
+    escaped view. It now refuses then, and the core marks a cleared
+    secret (`Error::Cleared`; `Secret::clear` is hidden from the docs).
+  - (2) Any code could get a view during another thread's `use()`
+    window. A view is now granted once per `use()`, to `use()` itself.
+    The callback's slices still work; `memoryview(s)` or `bytes(s)` from
+    elsewhere raises.
+  - (3) The export count is incremented only for a view that is filled.
+  - (4) `close()` during `use()`, from the callback or another thread, now
+    waits for `use()` to return instead of zeroing mid-callback.
+  - (5) After an I/O or protocol error, a `Client` is marked broken and
+    later calls fail at once (threads share it now). `ping` reads into
+    zeroizing memory.
+  - (6) Documented in vaultclient.h: a callback must not free its own
+    secret; the fork guard compares PIDs, so don't rely on it across PID
+    namespaces or fork mid-`with_bytes`. Perl defers a wipe from inside
+    the callback (N31).
+  - (7) and (8): the smaps test now fails if it checked nothing, and the
+    Rust scanner's wipe can't be optimised away. The Python scan also
+    covers the escaped-view path.

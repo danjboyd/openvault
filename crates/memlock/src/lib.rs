@@ -368,6 +368,7 @@ mod tests {
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut lines = smaps.lines();
         let mut found = false;
+        let mut checked = false;
         while let Some(l) = lines.next() {
             let Some((range, _)) = l.split_once(' ') else {
                 continue;
@@ -399,12 +400,14 @@ mod tests {
                         assert!(flags.contains(&"lo"), "not locked: {flags:?}");
                         assert!(locked.unwrap_or(0) >= 4, "Locked: {locked:?} kB");
                     }
+                    checked = true;
                     break;
                 }
             }
             break;
         }
         assert!(found, "mapping not in smaps");
+        assert!(checked, "no VmFlags line for the mapping");
     }
 
     /// Rule 1: a forked child sees zeros where the parent's secret is.
