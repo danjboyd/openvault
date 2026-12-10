@@ -24,7 +24,7 @@ use vaultd::service::{self, CA_CERT};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]\n       vaultd serve -d DIR -l ADDR:PORT [-g] [-D]"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT] [-g] [-D]"
     );
     ExitCode::from(2)
 }
@@ -49,6 +49,8 @@ struct Opts {
     admins: Vec<(String, PathBuf)>,
     out: Option<PathBuf>,
     listen: Option<String>,
+    collector: Option<String>,
+    collector_names: Vec<String>,
     dev: bool,
     admin_get: bool,
 }
@@ -79,10 +81,29 @@ fn parse(args: &[String]) -> Option<Opts> {
             }
             "-o" => o.out = Some(PathBuf::from(val)),
             "-l" => o.listen = Some(val.clone()),
+            "-L" => o.collector = Some(val.clone()),
+            "-C" => o
+                .collector_names
+                .extend(val.split(',').filter(|s| !s.is_empty()).map(str::to_owned)),
             _ => return None,
         }
     }
     Some(o)
+}
+
+/// Write a new file readable by its owner only.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn init(o: &Opts) -> Result<(), String> {
@@ -122,13 +143,29 @@ fn init(o: &Opts) -> Result<(), String> {
     // The ceremony holds RK, MK and the shares: no core dumps, no swap.
     privsep::harden("init", o.dev)?;
     let t = now();
+    if !o.collector_names.is_empty() && o.out.is_none() {
+        return Err("init -C needs -o: the collector's key and certificate go there".into());
+    }
     let (shares, mut vault) =
         service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string())?;
+    // The logger's client certificate, for shipping to a collector (N45).
+    let lk = vault
+        .issue_logger(t)
+        .map_err(|e| format!("logger certificate: {e}"))?;
+    write_private(&dir.join(service::LOGGER_KEY), &lk.key_pkcs8)?;
+    write_private(&dir.join(service::LOGGER_CERT), &lk.cert_der)?;
     if let Some(out) = &o.out {
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;
         for f in [vaultd::adminseal::KEEPER_PUB, vaultd::audit::AUDIT_PUB] {
             std::fs::copy(dir.join(f), out.join(f)).map_err(|e| e.to_string())?;
+        }
+        if !o.collector_names.is_empty() {
+            let ck = vault
+                .issue_collector(&o.collector_names, t)
+                .map_err(|e| format!("collector certificate: {e}"))?;
+            write_private(&out.join(service::COLLECT_KEY), &ck.key_pkcs8)?;
+            write_private(&out.join(service::COLLECT_CERT), &ck.cert_der)?;
         }
         let mut listed = Vec::new();
         for (name, spki) in &spkis {
@@ -159,7 +196,7 @@ fn serve(o: &Opts) -> Result<(), String> {
     let (Some(dir), Some(listen)) = (&o.dir, &o.listen) else {
         return Err("serve needs -d and -l".into());
     };
-    privsep::run_parent(dir, listen, o.dev, o.admin_get)
+    privsep::run_parent(dir, listen, o.dev, o.admin_get, o.collector.as_deref())
 }
 
 /// Internal: run one child role (started by the parent, not by operators).
@@ -169,7 +206,7 @@ fn role(name: &str, o: &Opts) -> Result<(), String> {
         ("keeper", _) => privsep::run_keeper(o.dev, o.admin_get),
         ("attest", _) => privsep::run_attest(o.dev),
         ("policy", _) => privsep::run_policy(o.dev),
-        ("logger", Some(dir)) => privsep::run_logger(dir, o.dev),
+        ("logger", Some(dir)) => privsep::run_logger(dir, o.dev, o.collector.as_deref()),
         ("frontend", Some(dir)) => privsep::run_frontend(dir, o.dev),
         _ => Err(format!("unknown role {name}")),
     }

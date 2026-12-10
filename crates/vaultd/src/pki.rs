@@ -28,6 +28,9 @@ pub const ADMIN_CN_PREFIX: &str = "admin:";
 pub const ADMIN_URI_PREFIX: &str = "urn:openvault:admin:";
 /// URI SAN prefix of agent certificates.
 pub const AGENT_URI_PREFIX: &str = "urn:openvault:agent:";
+/// The URI SAN of the logger's client certificate, which the collector
+/// requires (DECISIONS N45).
+pub const LOGGER_URI: &str = "urn:openvault:logger";
 const CA_CN: &str = "OpenVault internal CA";
 const CA_YEARS: u64 = 20;
 const SERVER_DAYS: u64 = 397;
@@ -253,6 +256,33 @@ impl Ca {
             })
             .collect::<Result<_, _>>()?;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.serial_number = Some(serial());
+        validity(&mut params, now, SERVER_DAYS.saturating_mul(DAY));
+        let cert = params
+            .signed_by(&key, &self.issuer())
+            .map_err(|_| PkiError::Cert)?;
+        Ok(KeyAndCert {
+            key_pkcs8: zeroize::Zeroizing::new(key.serialize_der()),
+            cert_der: cert.der().to_vec(),
+        })
+    }
+
+    /// Generate the logger's key and issue its client certificate (URI SAN
+    /// [`LOGGER_URI`]), for shipping to the collector.
+    ///
+    /// # Errors
+    /// Key or certificate errors.
+    pub fn issue_logger(&self, now: u64) -> Result<KeyAndCert, PkiError> {
+        let key = new_key()?;
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "vaultd logger");
+        params.distinguished_name = dn;
+        params.subject_alt_names = vec![SanType::URI(
+            LOGGER_URI.try_into().map_err(|_| PkiError::Invalid)?,
+        )];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.serial_number = Some(serial());
         validity(&mut params, now, SERVER_DAYS.saturating_mul(DAY));

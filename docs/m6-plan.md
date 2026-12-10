@@ -114,6 +114,16 @@ Recorded as N44-N47.
   entry that doesn't chain; answers `LATEST_ROOT` with the newest root
   entry. Holds no keys (N46).
 - Backups are bundles for a separate uploader (piece 5).
+- Status (2026-12-10): built. `vaultd init -o OUT -C NAME` issues the
+  collector's certificate; init always issues the logger's
+  (`urn:openvault:logger`). `vaultd serve -L HOST:PORT` ships;
+  `vault-collect -d DIR -l ADDR:PORT` (vault-collect(8)) admits the
+  logger's certificate only and confines itself to `DIR/audit` and
+  `inet`. Tested: catch-up, follow, resume, both divergences (unit), and
+  in the M2 smoke a sandboxed collector on loopback whose copy equals
+  the vault's log and passes `audit check`. Not yet run on OpenBSD.
+  Found on the way: the Linux filter has no `ioctl`, so the shipper uses
+  a blocking `connect` (not `connect_timeout`, which sets FIONBIO).
 
 ### 2. Rollback protection
 

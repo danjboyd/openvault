@@ -23,6 +23,7 @@ cleanup() {
     if [ -n "$AGENT" ]; then kill "$AGENT" 2>/dev/null; fi
     $SUDO pkill -TERM -f "vault-agent .*-d $W/agent" 2>/dev/null
     $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
+    $SUDO pkill -TERM -f "vault-collect -d $W/coll" 2>/dev/null
     sleep 1
     # SMOKE_KEEP=1 keeps the work directory for inspection.
     if [ -n "${SMOKE_KEEP:-}" ]; then echo "kept $W"; else $SUDO rm -rf "$W"; fi
@@ -32,13 +33,18 @@ trap cleanup EXIT
 
 "$B/vaultctl" keygen alice >/dev/null
 "$B/vaultctl" keygen bob >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" > init.out
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" -C 127.0.0.1 > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
 DEV=; [ "${SMOKE_DEV:-0}" = 1 ] && DEV=-D
 WRAP=${SMOKE_WRAP:-}
-$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
+# The off-box collector (M6 piece 1), on loopback here.
+CPORT=$((PORT + 1))
+mkdir "$W/coll"
+cp "$W/out/ca.crt" "$W/out/collect.crt" "$W/out/collect.key" "$W/coll/"
+$SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT $DEV > $W/collect.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -L 127.0.0.1:$CPORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
 grep '^share' init.out | sed -n 2p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
@@ -144,6 +150,17 @@ for c in X Y; do
 done
 if "$B/vaultctl" audit check audit.bad; then echo "FAIL: a changed byte passed audit check"; exit 1; fi
 echo "audit check refused a changed byte"
+# The collector's copy: a prefix of the vault's log (the vault keeps
+# writing), at least as long as the copy above, and sound offline.
+sleep 1
+$SUDO cat "$W/coll/audit/log" > coll.copy
+$SUDO cat "$W/data/audit/log" > audit.now
+CB=$(wc -c < coll.copy)
+[ "$CB" -ge "$(wc -c < audit.copy)" ] || { echo "FAIL: collector has $CB bytes"; cat collect.log serve.log; exit 1; }
+cmp -n "$CB" coll.copy audit.now || { echo "FAIL: collector's copy differs from the log"; exit 1; }
+"$B/vaultctl" audit check coll.copy | tee coll.out
+grep -q "^ok:" coll.out || { echo "FAIL: audit check of the collector's copy"; exit 1; }
+echo "collector holds $CB bytes, the same entries"
 echo "--- revoke"
 "$B/vaultctl" revoke "$ID"
 sleep 0.5
@@ -162,6 +179,6 @@ $BOB "$B/vaultctl" approve -y "$(awk '$1=="op"{print $2}' rm.out)"
 if $CAROL "$B/vaultctl" status; then echo "FAIL: removed admin still served"; exit 1; fi
 if "$B/vaultctl" admin remove bob; then echo "FAIL: removal below two admins accepted"; exit 1; fi
 [ -z "$("$B/vaultctl" ops)" ] || { echo "FAIL: operations left pending"; exit 1; }
-echo "--- logs"; cat agent.log; cat serve.log
+echo "--- logs"; cat agent.log; cat serve.log; cat collect.log
 echo "--- pledge/unveil violations in the kernel log (expect none):"
 $SUDO grep -iE "vault-agent.*(pledge|unveil)" /var/log/messages 2>/dev/null | tail -3 || true

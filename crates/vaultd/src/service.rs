@@ -39,6 +39,14 @@ pub const CA_CERT: &str = "ca.crt";
 pub const TLS_CERT: &str = "tls.crt";
 /// The TLS server key (PKCS#8, unencrypted, 0600): DECISIONS F4.
 pub const TLS_KEY: &str = "tls.key";
+/// The logger's client certificate for the collector (N45).
+pub const LOGGER_CERT: &str = "logger.crt";
+/// The logger's key (PKCS#8, unencrypted, 0600, like [`TLS_KEY`]).
+pub const LOGGER_KEY: &str = "logger.key";
+/// The collector's server certificate, in `vaultd init -o`'s output.
+pub const COLLECT_CERT: &str = "collect.crt";
+/// The collector's key, in `vaultd init -o`'s output.
+pub const COLLECT_KEY: &str = "collect.key";
 
 /// Service failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,18 +507,41 @@ impl<S: Storage> Vault<S> {
         self.keeper.root_public()
     }
 
-    /// Issue an admin client certificate (DER) for a P-256 public key.
-    ///
-    /// # Errors
-    /// [`ServiceError::Pki`], or a missing `ca.crt`.
-    pub fn issue_admin(&mut self, name: &str, spki_der: &[u8], now: u64) -> Result<Vec<u8>> {
+    fn ca(&mut self) -> Result<Ca> {
         self.live()?;
         let ca_cert = self
             .store
             .read_file(KeyFile::CaCert)?
             .ok_or(ServiceError::NotInitialised)?;
-        let ca = Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?;
-        Ok(ca.issue_admin(name, spki_der, now)?)
+        Ok(Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?)
+    }
+
+    /// Issue an admin client certificate (DER) for a P-256 public key.
+    ///
+    /// # Errors
+    /// [`ServiceError::Pki`], or a missing `ca.crt`.
+    pub fn issue_admin(&mut self, name: &str, spki_der: &[u8], now: u64) -> Result<Vec<u8>> {
+        Ok(self.ca()?.issue_admin(name, spki_der, now)?)
+    }
+
+    /// Issue the logger's key and client certificate (N45).
+    ///
+    /// # Errors
+    /// [`ServiceError::Pki`], or a missing `ca.crt`.
+    pub fn issue_logger(&mut self, now: u64) -> Result<crate::pki::KeyAndCert> {
+        Ok(self.ca()?.issue_logger(now)?)
+    }
+
+    /// Issue a collector's key and server certificate for `names`.
+    ///
+    /// # Errors
+    /// [`ServiceError::Pki`] for bad names, or a missing `ca.crt`.
+    pub fn issue_collector(
+        &mut self,
+        names: &[String],
+        now: u64,
+    ) -> Result<crate::pki::KeyAndCert> {
+        Ok(self.ca()?.issue_server(names, now)?)
     }
 
     /// Verify an admin's own signature (see `adminsig`). The CA certificate

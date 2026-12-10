@@ -10,7 +10,7 @@
 //! | store    | channel to keeper     | /dev/null         | unveil data dir `rwc`; `pledge("stdio rpath wpath cpath flock")` |
 //! | attest   | channel to keeper     | /dev/null         | `pledge("stdio")` |
 //! | policy   | channel to keeper     | /dev/null         | `pledge("stdio")` |
-//! | logger   | channel to keeper     | /dev/null         | unveil `audit/` in the data dir `rwc`; `pledge("stdio rpath wpath cpath")` |
+//! | logger   | channel to keeper     | /dev/null         | unveil `audit/` in the data dir `rwc`; `pledge("stdio rpath wpath cpath")`, plus `inet` when it ships to a collector (`-L`, N45) |
 //! | keeper   | channel to frontend   | channel to store  | `pledge("stdio")` before reading anything |
 //! | frontend | listening TCP socket  | channel to keeper | reads its TLS files, then `pledge("stdio inet")` |
 //! | parent   | (its own)             | (its own)         | unveil `/` `rx` and data dir `rwc`; `pledge("stdio rpath proc exec")` |
@@ -119,7 +119,10 @@ fn die_with_parent(role: &'static str) -> Res {
 /// Check a [`confine`]. Where the platform has no sandbox (not OpenBSD,
 /// and not Linux with seccomp and Landlock), refuse to run unless `-D`
 /// was given, and then say loudly that the process is unsandboxed.
-fn restrict(role: &str, dev: bool, res: Result<(), sandbox::Error>) -> Res {
+///
+/// # Errors
+/// The sandbox failure, unless excused by `dev`.
+pub fn restrict(role: &str, dev: bool, res: Result<(), sandbox::Error>) -> Res {
     match res {
         Ok(()) => Ok(()),
         Err(sandbox::Error::Unsupported) if dev => {
@@ -158,11 +161,16 @@ pub fn confine(role: &str, dir: &str) -> Result<(), sandbox::Error> {
             sandbox::unveil_lock()?;
             sandbox::pledge("stdio rpath wpath cpath flock")
         }
-        // Its own directory only (created before confinement).
-        "logger" => {
+        // Its own directory only (created before confinement); and, when
+        // shipping, connections to the collector it resolved before.
+        "logger" | "logger-ship" => {
             sandbox::unveil(dir, "rwc")?;
             sandbox::unveil_lock()?;
-            sandbox::pledge("stdio rpath wpath cpath")
+            sandbox::pledge(if role == "logger" {
+                "stdio rpath wpath cpath"
+            } else {
+                "stdio rpath wpath cpath inet"
+            })
         }
         // No filesystem, no network: their channels only.
         "keeper" | "attest" | "policy" => sandbox::pledge("stdio"),
@@ -215,8 +223,10 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
 /// # Errors
 /// Startup, sandbox, log or channel failures. A damaged log stops it, and
 /// with it the vault.
-pub fn run_logger(dir: &Path, dev: bool) -> Res {
+pub fn run_logger(dir: &Path, dev: bool, collector: Option<&str>) -> Res {
     harden("logger", dev)?;
+    // Before confinement: the TLS files and the collector's address.
+    let ship = collector.map(|c| ship_target(dir, c)).transpose()?;
     let adir = dir.join(crate::audit::file::AUDIT_DIR);
     // Landlock and unveil confine to paths that exist.
     if !adir.exists() {
@@ -224,13 +234,87 @@ pub fn run_logger(dir: &Path, dev: bool) -> Res {
             .map_err(|e| format!("{}: {e}", adir.display()))?;
     }
     let path = adir.to_str().ok_or("audit directory path is not UTF-8")?;
-    restrict("logger", dev, confine("logger", path))?;
+    let role = if ship.is_some() {
+        "logger-ship"
+    } else {
+        "logger"
+    };
+    restrict("logger", dev, confine(role, path))?;
     die_with_parent("logger")?;
-    let log = crate::audit::ship::SharedLog::new(
+    let log = Arc::new(crate::audit::ship::SharedLog::new(
         crate::audit::file::AuditFile::open(dir).map_err(|e| e.to_string())?,
-    );
+    ));
+    if let Some(t) = ship {
+        let log = log.clone();
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(move || t.run(&log))
+            .map_err(|e| format!("logger: shipping thread: {e}"))?;
+    }
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     crate::audit::chan::serve_logger(&mut chan, &log).map_err(|e| format!("logger channel: {e}"))
+}
+
+/// Where and how the logger ships (N45).
+struct ShipTarget {
+    tls: Arc<rustls::ClientConfig>,
+    addr: std::net::SocketAddr,
+    name: rustls::pki_types::ServerName<'static>,
+    shown: String,
+}
+
+/// Read the logger's TLS files and resolve `collector` (`HOST:PORT`).
+fn ship_target(dir: &Path, collector: &str) -> Result<ShipTarget, String> {
+    use std::net::ToSocketAddrs;
+    let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("logger: {f}: {e}"));
+    let key = zeroize::Zeroizing::new(read(crate::service::LOGGER_KEY)?);
+    let tls = tls::client_config(&read(CA_CERT)?, &read(crate::service::LOGGER_CERT)?, &key)
+        .map_err(|e| format!("logger: {e}"))?;
+    let (host, _) = collector
+        .rsplit_once(':')
+        .ok_or_else(|| format!("collector {collector}: want HOST:PORT"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| format!("collector {collector}: bad host name"))?;
+    let addr = collector
+        .to_socket_addrs()
+        .map_err(|e| format!("collector {collector}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("collector {collector}: no address"))?;
+    Ok(ShipTarget {
+        tls,
+        addr,
+        name,
+        shown: collector.to_owned(),
+    })
+}
+
+impl ShipTarget {
+    /// The shipping thread: runs for the life of the logger.
+    fn run(self, log: &crate::audit::ship::SharedLog) {
+        let connect = || {
+            // A blocking connect: connect_timeout needs ioctl(FIONBIO),
+            // which the Linux filter doesn't allow. An unreachable
+            // collector costs the kernel's SYN retries, in this thread only.
+            let tcp = TcpStream::connect(self.addr)?;
+            tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+            tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
+            let conn = rustls::ClientConnection::new(self.tls.clone(), self.name.clone())
+                .map_err(std::io::Error::other)?;
+            Ok(rustls::StreamOwned::new(conn, tcp))
+        };
+        let mut last = String::new();
+        let report = |e: &crate::audit::ship::ShipError| {
+            // Once per change, not once per retry.
+            let now = e.to_string();
+            if now != last {
+                eprintln!("vaultd logger: shipping to {}: {now}", self.shown);
+                last = now;
+            }
+        };
+        let never = std::sync::atomic::AtomicBool::new(false);
+        crate::audit::ship::run(log, connect, report, Duration::from_secs(60), &never);
+    }
 }
 
 /// The keeper child: no filesystem, no network, ever. Standard input is
@@ -370,6 +454,7 @@ fn start_set(
     devnull: &std::fs::File,
     dev: bool,
     admin_get: bool,
+    collector: Option<&str>,
 ) -> Result<Vec<Child>, String> {
     let io = |e: std::io::Error| e.to_string();
     let (front_k, keeper_f) = UnixStream::pair().map_err(io)?;
@@ -392,7 +477,10 @@ fn start_set(
     let front_args = with(&["role", "frontend", "-d", dir]);
     let attest_args = with(&["role", "attest"]);
     let policy_args = with(&["role", "policy"]);
-    let logger_args = with(&["role", "logger", "-d", dir]);
+    let mut logger_args = with(&["role", "logger", "-d", dir]);
+    if let Some(c) = collector {
+        logger_args.extend(["-L".to_owned(), c.to_owned()]);
+    }
     let mut kids = Vec::new();
     let null = Stdio::from(devnull.try_clone().map_err(io)?);
     let null2 = Stdio::from(devnull.try_clone().map_err(io)?);
@@ -462,7 +550,13 @@ fn stop_set(kids: &mut [Child]) {
 ///
 /// # Errors
 /// Startup failures (bind, spawn).
-pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
+pub fn run_parent(
+    dir: &Path,
+    listen: &str,
+    dev: bool,
+    admin_get: bool,
+    collector: Option<&str>,
+) -> Res {
     harden("parent", dev)?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     let dir_s = dir.to_str().ok_or("data directory path is not UTF-8")?;
@@ -482,7 +576,7 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
         ROLES.join(", ")
     );
     loop {
-        let mut kids = start_set(&exe, dir_s, &listener, &devnull, dev, admin_get)?;
+        let mut kids = start_set(&exe, dir_s, &listener, &devnull, dev, admin_get, collector)?;
         loop {
             if kids
                 .iter_mut()

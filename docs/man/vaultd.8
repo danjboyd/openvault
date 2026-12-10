@@ -13,11 +13,12 @@
 .Fl n Ar shares
 .Fl s Ar name Ns Op , Ns Ar name ...
 .Op Fl a Ar admin Ns = Ns Ar spki ...
-.Op Fl o Ar outdir
+.Op Fl o Ar outdir Op Fl C Ar name Ns Op , Ns Ar name ...
 .Nm vaultd
 .Cm serve
 .Fl d Ar dir
 .Fl l Ar address : Ns Ar port
+.Op Fl L Ar host : Ns Ar port
 .Op Fl Dg
 .Sh DESCRIPTION
 .Nm
@@ -48,17 +49,28 @@ and
 .Pa keeper.pub
 to
 .Ar outdir .
+.Fl C
+also writes a key and server certificate for an audit collector
+.Pq Xr vault-collect 8
+with these names to
+.Ar outdir
+as
+.Pa collect.key
+and
+.Pa collect.crt .
 .Pp
 .Cm serve
 starts sealed and listens on
 .Ar address : Ns Ar port .
-It runs as six processes: the parent, which restarts the others; the store,
-which alone touches
+It runs as seven processes: the parent, which restarts the others; the
+store, which alone touches the database in
 .Ar dir ;
 the keeper, which holds the keys and enrollments and signs; the attest
 process, which checks TPM evidence; the policy process, which parses the
-policy and decides each fetch; and the frontend, which alone faces the
-network.
+policy and decides each fetch; the logger, which alone writes the audit
+log, and ships it; and the frontend, which faces clients.
+The keeper writes every request to the audit log before it replies: if
+the log can't be written, there is no reply.
 The keeper re-checks what the attest and policy processes report before
 it issues a certificate or releases a secret.
 If any child exits, all are restarted and the vault is sealed again.
@@ -83,6 +95,19 @@ available, with a warning.
 Allow administrators to read secret values
 .Pq break-glass ;
 off by default.
+.It Fl L Ar host : Ns Ar port
+Ship the audit log to
+.Xr vault-collect 8
+at
+.Ar host : Ns Ar port ,
+which must present the certificate made by
+.Cm init Fl C .
+The logger resolves
+.Ar host
+once, at start.
+It resumes where the collector's copy ends, so an outage loses nothing;
+if the collector holds entries this log does not, the logger stops
+shipping and says so: this log was rolled back or replaced.
 .El
 .Pp
 Hosts enroll and fetch secrets through
@@ -105,6 +130,9 @@ key that opens unseal shares sealed by
 stored unencrypted for the same reason
 .It Ar dir Ns /keeper.pub
 the keeper's public keys, which administrators pin
+.It Ar dir Ns /logger.key , Ar dir Ns /logger.crt
+the logger's key and client certificate, for
+.Fl L
 .It Ar dir Ns /audit.pub
 the audit signing key's public half, for
 .Nm vaultctl Cm audit check
@@ -115,6 +143,7 @@ the hash-chained audit log, written only by the logger process
 .Xr vaultclient 3 ,
 .Xr policy.conf 5 ,
 .Xr vault-agent 8 ,
+.Xr vault-collect 8 ,
 .Xr vaultctl 8
 .Sh CAVEATS
 Administrator keys are software keys until the YubiKey back end is

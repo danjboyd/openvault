@@ -289,6 +289,7 @@ fn verify_file_checks_a_copied_log_offline() {
 
 // ---- collector and shipper (piece 1) ----
 
+#[cfg(unix)]
 fn tmpdir(tag: &str) -> std::path::PathBuf {
     let r: [u8; 8] = crypto::rng::array();
     let d = std::env::temp_dir().join(format!("ov-{tag}-{}", u64::from_be_bytes(r)));

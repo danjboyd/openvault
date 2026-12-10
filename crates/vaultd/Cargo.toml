@@ -15,6 +15,11 @@ name = "vaultd"
 name = "vaultd"
 path = "src/main.rs"
 
+# The off-box audit collector (docs/m6-plan.md piece 1). Unix only.
+[[bin]]
+name = "vault-collect"
+path = "src/collect.rs"
+
 [lints]
 workspace = true
 

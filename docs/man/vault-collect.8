@@ -1,0 +1,69 @@
+.\" ISC license; see LICENSE.
+.Dd $Mdocdate: December 10 2026 $
+.Dt VAULT-COLLECT 8
+.Os
+.Sh NAME
+.Nm vault-collect
+.Nd off-box copy of the vault's audit log
+.Sh SYNOPSIS
+.Nm vault-collect
+.Fl d Ar dir
+.Fl l Ar address : Ns Ar port
+.Op Fl D
+.Sh DESCRIPTION
+.Nm
+runs on a log host, away from the vault.
+It keeps a copy of
+.Xr vaultd 8 Ns 's
+audit log as the vault's logger ships it, in the same format, so
+.Xr vaultctl 8
+.Cm audit check
+reads either.
+It appends only: an entry that does not chain onto the copy is refused,
+and nothing already written is changed.
+.Pp
+The copy is also a rollback witness: it holds every signed database root
+the vault has made, so a vault restarted on an older database can be
+caught.
+.Nm
+holds no keys and checks no signatures; whoever reads the copy verifies
+it.
+.Pp
+Only the vault's logger may connect: TLS 1.3 with the hybrid
+X25519MLKEM768 key exchange, and a client certificate from the vault's
+internal CA naming the logger.
+.Pp
+.Ar dir
+must hold
+.Pa ca.crt ,
+.Pa collect.crt
+and
+.Pa collect.key ,
+from
+.Xr vaultd 8
+.Cm init Fl o Ar outdir Fl C Ar name .
+.Nm
+then confines itself to
+.Ar dir Ns /audit
+and the network
+.Po
+.Xr pledge 2
+and
+.Xr unveil 2
+on
+.Ox ,
+seccomp and Landlock on Linux
+.Pc .
+.Bl -tag -width Ds
+.It Fl D
+Development: run without memory locking or a sandbox where they are not
+available, with a warning.
+.El
+.Sh FILES
+.Bl -tag -width "dir/audit/log" -compact
+.It Ar dir Ns /audit/log
+the copy of the audit log
+.El
+.Sh SEE ALSO
+.Xr vaultctl 8 ,
+.Xr vaultd 8

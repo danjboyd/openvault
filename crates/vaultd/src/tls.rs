@@ -101,6 +101,39 @@ pub fn server_config(
     Ok(Arc::new(cfg))
 }
 
+/// The collector's server configuration: a client certificate from the
+/// internal CA is required (the caller then checks it is the logger's).
+///
+/// # Errors
+/// [`TlsError::Config`].
+pub fn collector_server_config(
+    ca_der: &[u8],
+    cert_der: &[u8],
+    key_pkcs8: &[u8],
+) -> Result<Arc<ServerConfig>, TlsError> {
+    let provider = pq_provider();
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots(ca_der)?, provider.clone())
+        .build()
+        .map_err(|e| TlsError::Config(e.to_string()))?;
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| TlsError::Config(e.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der.to_vec())],
+            key(key_pkcs8),
+        )
+        .map_err(|e| TlsError::Config(e.to_string()))?;
+    Ok(Arc::new(cfg))
+}
+
+/// A verified client certificate is the logger's: exactly one URI SAN,
+/// [`crate::pki::LOGGER_URI`].
+#[must_use]
+pub fn is_logger(cert_der: &[u8]) -> bool {
+    only_uri(cert_der).is_some_and(|u| u == crate::pki::LOGGER_URI)
+}
+
 /// Client configuration for vaultctl: trusts only the internal CA.
 ///
 /// # Errors
@@ -692,6 +725,28 @@ mod tests {
     use proto::SecretName;
     use proto::vault::AdminSimple;
     use std::net::TcpListener;
+
+    /// Only the logger's certificate is the logger's: not an admin's, not
+    /// a server's, not an agent's (the collector admits it alone).
+    #[test]
+    fn only_the_logger_certificate_is_the_logger() {
+        let ca = Ca::generate(1_800_000_000).unwrap();
+        let logger = ca.issue_logger(1_800_000_000).unwrap();
+        assert!(is_logger(&logger.cert_der));
+        assert_eq!(admin_name(&logger.cert_der), None);
+        assert_eq!(agent_id(&logger.cert_der), None);
+        let (_k, spki) = generate_admin_key().unwrap();
+        let admin = ca.issue_admin("logger", &spki, 1_800_000_000).unwrap();
+        assert!(!is_logger(&admin));
+        let srv = ca
+            .issue_server(&["log.test".into()], 1_800_000_000)
+            .unwrap();
+        assert!(!is_logger(&srv.cert_der));
+        // A P-256 SPKI is a 26-byte prefix and the point.
+        let pt = spki[26..].to_vec();
+        let agent = ca.issue_agent(&[1; 16], &pt, 1_800_000_000).unwrap();
+        assert!(!is_logger(&agent));
+    }
 
     #[test]
     fn admin_over_hybrid_tls_end_to_end() {
