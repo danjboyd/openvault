@@ -122,6 +122,11 @@ least 1 during, 0 after release, control found) and both fork tests
   built with `maturin` as a build tool, not a crate dependency. manylinux
   now; Windows wheels with M5.
 
+**Result (DECISIONS N30):** done. abi3 for 3.11+ by default (the limited
+API's buffer protocol starts at 3.11; 3.10 is end-of-life), with a
+version-specific build for 3.10. The Python runner passes 13 tests in
+m4-suite.
+
 ### 5. Perl (XS)
 
 - `crates/client-perl/` (`Vault::Client`): hand-written XS over

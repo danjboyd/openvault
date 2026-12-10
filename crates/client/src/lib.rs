@@ -154,6 +154,13 @@ impl Secret {
             .map_err(|_| Error::Protocol)
     }
 
+    /// Zero the bytes in place, keeping the buffer mapped. For a binding
+    /// whose views may outlive the secret's scope: they then read zeros,
+    /// and the buffer is released later, when the last view is gone.
+    pub fn clear(&mut self) {
+        zeroize::Zeroize::zeroize(self.buf.as_mut_slice());
+    }
+
     /// Wipe and release now (dropping does the same).
     pub fn wipe(self) {
         drop(self);
@@ -396,5 +403,17 @@ mod tests {
         };
         let e = s.expose_as_str_unsafe().unwrap_err();
         assert!(!format!("{e} {e:?}").contains("SEK"));
+    }
+
+    #[test]
+    fn clear_zeroes_in_place() {
+        let mut s = Secret {
+            version: 1,
+            buf: LockedBuf::from_slice(b"hunter2").unwrap(),
+        };
+        let p = s.expose(<[u8]>::as_ptr);
+        s.clear();
+        assert!(s.expose(|b| b.len() == 7 && b.iter().all(|x| *x == 0)));
+        assert_eq!(s.expose(<[u8]>::as_ptr), p, "same buffer");
     }
 }

@@ -22,7 +22,7 @@ trap cleanup EXIT INT TERM
 
 cd "$root"
 echo "== build"
-CARGO_TARGET_DIR=$target cargo build -q --release -p openvault-fake-agent -p openvault-client-ffi
+CARGO_TARGET_DIR=$target cargo build -q --release -p openvault-fake-agent -p openvault-client-ffi -p openvault-client-py
 
 echo "== rust runner (shared cases; memory scan and fork)"
 CARGO_TARGET_DIR=$target cargo test -q --release -p openvault-fake-agent --test rust_runner --test memory

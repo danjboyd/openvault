@@ -21,6 +21,8 @@ bans: see `deny.toml`) and `cargo vet` (see `supply-chain/`).
 | `rustls-pki-types` | 1.16 | vaultd | Certificate and key wrapper types shared by rustls and rcgen. | none |
 | `rcgen` | 0.14.12 | vaultd | Issues the internal CA, TLS server and admin certificates (P-256), signing through aws-lc-rs. Built with `default-features = false, features = ["aws_lc_rs", "crypto", "pem"]`; pulls `yasna`, `time`, `pem`. | Hand-written DER: rejected, that is our own X.509 encoder. |
 | `libc` | 0.2.191 | memlock, sandbox (unix) | `mmap`, `mlock`, `madvise`, `MAP_CONCEAL` for the memory-locking module; `setrlimit`, `prctl`, `mlockall`, `pledge`, `unveil` for the sandbox. | `memsec`, `region`: more surface than the five calls we need. |
+| `pyo3` | 0.30.1 | client-py | The spec's chosen Python binding (§ Client libraries: "Python binds it with PyO3"). Built `default-features = false` with `macros`, `extension-module` and `abi3-py311`; pulls `pyo3-ffi`, `pyo3-macros(-backend)`, `pyo3-build-config`, `portable-atomic`, `target-lexicon` (build-time). Its buffer protocol lends Python a read-only view of the locked buffer without a copy (DECISIONS N30). | Raw CPython C API by hand: more unsafe code of our own for the same result. |
+| `libc` (client-py) | 0.2.191 | client-py | `setrlimit(RLIMIT_CORE)` and `prctl(PR_SET_DUMPABLE)` for `harden_process()`. Already in the tree. | none |
 
 ## Dev, test and fuzz dependencies
 
@@ -29,6 +31,7 @@ bans: see `deny.toml`) and `cargo vet` (see `supply-chain/`).
 | `proptest` 1.12 | proto, crypto | Property tests for every parser (spec § Testing). |
 | `serde_json` 1 | crypto (tests only) | Reads the Wycheproof and X-Wing JSON vector files. |
 | `libfuzzer-sys` 0.4.13 | fuzz/ | cargo-fuzz harness, one target per parser. |
+| `libc` 0.2.191 | fake-agent (tests only) | `fork(2)` and `waitpid(2)` for the M4 fork test. Already in the tree. |
 
 ## Test vectors (data, not code)
 

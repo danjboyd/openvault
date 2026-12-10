@@ -717,3 +717,30 @@ behind its seam until the owner decides otherwise.
     Python binding will raise, using the same check.
   - The scan is Linux-only (no `/proc` on OpenBSD). The fork tests run on
     both.
+- **N30. M4 step 4: the Python binding (2026-12-10).**
+  - `crates/client-py` builds the `vaultclient` module with PyO3. The
+    default build is **abi3 for CPython 3.11+**, one module for every later
+    version. The spec says Python 3.10+. The limited API gained the buffer
+    protocol only in 3.11, and the buffer protocol is what makes "invalid
+    after `use` returns" enforceable: every view, slices included, is
+    counted. 3.10 also reached end of life in October 2026. A 3.10 host
+    still works: build with `--no-default-features` for a module tied to
+    that interpreter version (same code, not abi3). Not tested here: this
+    host has only 3.13.
+  - `use(fn)` lends a read-only `memoryview`. Views are granted only
+    inside `use`. If one outlives it (a kept slice), the secret is zeroed
+    at once (new core method `Secret::clear`), `use` raises, and the
+    buffer is unmapped when the last view goes. A kept view reads zeros,
+    never the secret, and never dangles.
+  - Errors are `VaultError` and its subclasses `Refused` (with `.code`),
+    `BadName`, `AgentError` and `ProtocolError`. Pickling (every
+    protocol), `copy` and `deepcopy` raise `TypeError`. `bytes(s)` and
+    `memoryview(s)` outside `use` raise. `fetch_async` runs `fetch` in the
+    loop's default executor. `harden_process()` sets `RLIMIT_CORE` to 0
+    and, on Linux, `PR_SET_DUMPABLE` to 0.
+  - Packaging (open decision 7, native only): the module is the cdylib
+    renamed `vaultclient.abi3.so`. Building wheels with maturin comes with
+    packaging, and is a build tool rather than a crate dependency.
+  - The Python runner (13 tests) passes: every shared case, the leak rules,
+    the memory scan (through `scan.c` via ctypes), fork, and
+    `multiprocessing` (spawn) refusing to send a secret.
