@@ -353,6 +353,20 @@ fn main() {
         find(&[0xff, 0x54, 0x43, 0x47]),
         find(&[0x00, 0x14, 0x00, 0x0b, 0x01, 0x00])
     );
+    let gens: Vec<usize> = out
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == [0xff, 0x54, 0x43, 0x47])
+        .map(|(i, _)| i)
+        .collect();
+    println!("all TPM_GENERATED: {gens:?}");
+    let p1: Vec<u32> = (0..6)
+        .map(|i| u32::from_le_bytes(out[480 + 4 * i..484 + 4 * i].try_into().unwrap()))
+        .collect();
+    println!("part 1 header: {p1:?}");
+    let sig_at = 480 + p1[2] as usize + p1[3] as usize;
+    println!("part 1 sig at {sig_at}: {}", hex(&out[sig_at..sig_at + 16]));
+    println!("part 0 around 260: {}", hex(&out[240..300]));
     let mut at = 28usize;
     for i in 0..3 {
         let len = u32::from_le_bytes(out[16 + 4 * i..20 + 4 * i].try_into().unwrap()) as usize;
