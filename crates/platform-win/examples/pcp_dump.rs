@@ -250,6 +250,28 @@ fn main() {
                 )
             };
             println!("claim {label} nonce {nlen}: {hr:#x} size {n}");
+            if hr == 0 && label == "0,ak" && nlen == 32 {
+                let mut out = vec![0u8; n as usize];
+                let hr = unsafe {
+                    NCryptCreateClaim(
+                        subj,
+                        auth,
+                        NCRYPT_CLAIM_PLATFORM,
+                        &raw const desc,
+                        out.as_mut_ptr(),
+                        n,
+                        &raw mut n,
+                        0,
+                    )
+                };
+                out.truncate(n as usize);
+                println!(
+                    "claim bytes {hr:#x} len {}: header {}",
+                    out.len(),
+                    hex(&out[..out.len().min(64)])
+                );
+                println!("claim tail: {}", hex(&out[out.len().saturating_sub(48)..]));
+            }
         }
     }
     println!("rsa delete: {:#x}", unsafe { NCryptDeleteKey(ak, 0) });
