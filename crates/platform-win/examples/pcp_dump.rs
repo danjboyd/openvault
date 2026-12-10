@@ -19,13 +19,15 @@
 #[cfg(windows)]
 fn main() {
     use windows_sys::Win32::Security::Cryptography::{
-        BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_OPAQUE_KEY_BLOB, BCRYPT_RSA_ALGORITHM,
-        MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG,
-        NCRYPT_PCP_EKPUB_PROPERTY, NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
+        BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_OPAQUE_KEY_BLOB, BCRYPT_RSA_ALGORITHM, BCryptBuffer,
+        BCryptBufferDesc, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_CLAIM_PLATFORM,
+        NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PCP_EKPUB_PROPERTY,
+        NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
         NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, NCRYPT_PCP_RSA_SCHEME_PROPERTY,
-        NCRYPT_SILENT_FLAG, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey,
-        NCryptFinalizeKey, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
-        NCryptSetProperty,
+        NCRYPT_SILENT_FLAG, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
+        NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK, NCryptCreateClaim, NCryptCreatePersistedKey,
+        NCryptDeleteKey, NCryptExportKey, NCryptFinalizeKey, NCryptGetProperty, NCryptOpenKey,
+        NCryptOpenStorageProvider, NCryptSetProperty,
     };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut prov = 0usize;
@@ -211,6 +213,45 @@ fn main() {
         "rsa export {hr:#x}/{hr2:#x}; public area: {}",
         hex(&blob[hdr..hdr + cb_pub.min(56)])
     );
+    // Platform claim (quote) with the RSA AK: which handle arrangement and
+    // nonce length the PCP accepts. Mask: PCRs 0,2,4,7,8,9.
+    for (label, subj, auth) in [("ak,0", ak, 0), ("0,ak", 0, ak), ("ak,ak", ak, ak)] {
+        for nlen in [32usize, 20] {
+            let mut mask = 0b11_1001_0101u32.to_le_bytes();
+            let mut nonce = vec![9u8; nlen];
+            let mut bufs = [
+                BCryptBuffer {
+                    cbBuffer: 4,
+                    BufferType: NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK,
+                    pvBuffer: mask.as_mut_ptr().cast(),
+                },
+                BCryptBuffer {
+                    cbBuffer: nlen as u32,
+                    BufferType: NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
+                    pvBuffer: nonce.as_mut_ptr().cast(),
+                },
+            ];
+            let desc = BCryptBufferDesc {
+                ulVersion: 0,
+                cBuffers: 2,
+                pBuffers: bufs.as_mut_ptr(),
+            };
+            let mut n = 0u32;
+            let hr = unsafe {
+                NCryptCreateClaim(
+                    subj,
+                    auth,
+                    NCRYPT_CLAIM_PLATFORM,
+                    &raw const desc,
+                    core::ptr::null_mut(),
+                    0,
+                    &raw mut n,
+                    0,
+                )
+            };
+            println!("claim {label} nonce {nlen}: {hr:#x} size {n}");
+        }
+    }
     println!("rsa delete: {:#x}", unsafe { NCryptDeleteKey(ak, 0) });
 }
 
