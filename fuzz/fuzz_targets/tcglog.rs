@@ -4,8 +4,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use openvault_proto::tcglog::{EventLog, MAX_EVENTS};
-use openvault_proto::tpm::PCR_COUNT;
+use proto::tcglog::{EventLog, MAX_EVENTS};
+use proto::tpm::PCR_COUNT;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(log) = EventLog::decode(data) {
