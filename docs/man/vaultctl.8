@@ -109,6 +109,30 @@ Approve a pending operation.
 shows it first, and signs its ID and the record exactly as listed.
 The vault refuses the administrator who asked, an expired operation, and
 any second approval.
+.It Cm admin list
+List the administrators the vault accepts, with the SHA-256 fingerprints
+of their certificates.
+.It Cm admin cert Ar name
+Write
+.Ar name Ns 's
+certificate
+.Pq DER
+to standard output.
+.It Cm admin add Ar name spki
+Ask to add an administrator with the public key in
+.Ar spki ,
+as written by
+.Cm keygen
+.Pq two-person .
+Once approved, the vault issues the certificate; fetch it with
+.Cm admin cert .
+.It Cm admin remove Ar name
+Ask to remove an administrator
+.Pq two-person .
+Once approved, the vault refuses that administrator's certificates at
+once.
+A removal that would leave fewer than two administrators is refused, so
+keep at least three.
 .It Cm enroll approve Ar id fingerprint host Op Cm T1 | T2 | T3
 Approve the host key with
 .Ar fingerprint ,

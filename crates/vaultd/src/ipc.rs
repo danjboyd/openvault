@@ -560,7 +560,13 @@ impl<T: Read + Write> KeeperClient<T> {
     /// [`IpcError`].
     pub fn admin(&mut self, admin: &str, frame: &[u8]) -> Result<Zeroizing<Vec<u8>>, IpcError> {
         Ok(self
-            .request(&Principal::Admin(admin.to_owned()), frame)?
+            .request(
+                &Principal::Admin {
+                    name: admin.to_owned(),
+                    cert: [0; 32],
+                },
+                frame,
+            )?
             .frame)
     }
 

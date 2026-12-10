@@ -127,6 +127,23 @@ impl PublicKeyData for P256Spki<'_> {
     }
 }
 
+/// Whether `name` and `spki_der` are acceptable for an admin certificate:
+/// a name of 1–64 characters from `a-z 0-9 - _`, and a P-256 SPKI.
+///
+/// # Errors
+/// [`PkiError::Invalid`].
+pub fn check_admin(name: &str, spki_der: &[u8]) -> Result<(), PkiError> {
+    let ok_name = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !ok_name {
+        return Err(PkiError::Invalid);
+    }
+    P256Spki::parse(spki_der).map(drop)
+}
+
 /// The CA's name and constraints. Issued certificates take their issuer
 /// name and authority key identifier from these plus the CA key, so the
 /// issuer can be rebuilt from the key alone.
@@ -253,14 +270,7 @@ impl Ca {
     /// # Errors
     /// [`PkiError::Invalid`] for a bad name or SPKI; [`PkiError::Cert`].
     pub fn issue_admin(&self, name: &str, spki_der: &[u8], now: u64) -> Result<Vec<u8>, PkiError> {
-        let ok_name = !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
-        if !ok_name {
-            return Err(PkiError::Invalid);
-        }
+        check_admin(name, spki_der)?;
         let spki = P256Spki::parse(spki_der)?;
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();

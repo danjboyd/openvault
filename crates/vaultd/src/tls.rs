@@ -443,7 +443,10 @@ fn principal_of(conn: &ServerConnection) -> std::io::Result<Principal> {
         return Ok(Principal::Anonymous);
     };
     if let Some(name) = admin_name(cert) {
-        return Ok(Principal::Admin(name));
+        return Ok(Principal::Admin {
+            name,
+            cert: crate::admins::fingerprint(cert),
+        });
     }
     if let Some(id) = agent_id(cert) {
         return Ok(Principal::Agent(id));

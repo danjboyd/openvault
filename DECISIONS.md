@@ -474,3 +474,32 @@ behind its seam until the owner decides otherwise.
      the record before the value leaves. The approver never sees the
      value through this path. Until #11617's sealing exists, the frontend
      still sees it in transit (N16).
+
+- **N24. The admin allowlist (M3 step 8, 2026-12-10).** Admin
+  certificates were valid for 365 days and couldn't be revoked. Now
+  `sys/admins` lists each admin's name and certificate. Decisions:
+  1. **Written at `vaultd init`** with the certificates it issues
+     (`init` refuses duplicate names). A vault initialised before this
+     step has no list. It accepts any admin certificate from its CA, as
+     before, and can't add or remove admins. No vault is deployed, so this
+     only affects test vaults.
+  2. **The keeper checks it on every admin request and every admin
+     signature.** The frontend now passes the client certificate's
+     SHA-256 fingerprint with the admin's name, and the keeper refuses one
+     that isn't listed. `Vault::verify_admin` also refuses a signature
+     whose certificate isn't listed. So removal takes effect at once, for
+     unsigned operations too. The plan first said the frontend would also
+     check at TLS. A single check in the keeper is enough, and a
+     compromised frontend could lie about the fingerprint for unsigned
+     operations anyway (that is #11617's job).
+  3. **Changed only two-person** (N23): `vaultctl admin add NAME SPKI`
+     (once approved, the keeper issues the certificate with its CA key,
+     and the new admin fetches it with `admin cert`) and `admin remove
+     NAME` (every certificate under that name). A pending request from an
+     admin who has since been removed can't be approved.
+  4. **No lockout.** A removal that would leave fewer than two admins is
+     refused: with one admin, no two-person operation, including adding an
+     admin, could ever run again. A vault should therefore have at least
+     three admins, so that a compromised one can be removed. Recovering
+     from lost admins (for example through the unseal quorum) is an open
+     question for the owner.

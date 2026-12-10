@@ -110,6 +110,20 @@ echo "--- revoke"
 "$B/vaultctl" revoke "$ID"
 sleep 0.5
 ./fetch app/key || true
+echo "--- admins (two-person add and remove; a removed admin is refused at once)"
+BOB="env OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key"
+"$B/vaultctl" keygen carol >/dev/null
+"$B/vaultctl" admin add carol carol.spki > add.out
+$BOB "$B/vaultctl" approve "$(awk '$1=="op"{print $2}' add.out)"
+"$B/vaultctl" admin cert carol > carol.crt
+CAROL="env OPENVAULT_CERT=$W/carol.crt OPENVAULT_KEY=$W/carol.key"
+$CAROL "$B/vaultctl" status
+"$B/vaultctl" admin list
+"$B/vaultctl" admin remove carol > rm.out
+$BOB "$B/vaultctl" approve "$(awk '$1=="op"{print $2}' rm.out)"
+if $CAROL "$B/vaultctl" status; then echo "FAIL: removed admin still served"; exit 1; fi
+if "$B/vaultctl" admin remove bob; then echo "FAIL: removal below two admins accepted"; exit 1; fi
+[ -z "$("$B/vaultctl" ops)" ] || { echo "FAIL: operations left pending"; exit 1; }
 echo "--- logs"; cat agent.log; cat serve.log
 echo "--- pledge/unveil violations in the kernel log (expect none):"
 $SUDO grep -iE "vault-agent.*(pledge|unveil)" /var/log/messages 2>/dev/null | tail -3 || true

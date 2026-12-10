@@ -236,13 +236,39 @@ The smoke and m3-tpm scripts get a second admin.
 - Testing needs a physical YubiKey on a test host. That will be a hands-on
   ask to Dan when the code is ready, not before.
 
-### 8. Admin certificate revocation
+### 8. Admin certificate revocation (done 2026-12-10, DECISIONS N24; design written before the code)
 
 Admin certificates are valid for 365 days and today can't be revoked. M3
-adds an allowlist of admin certificate fingerprints under `sys/admins`.
-It is changed only through a two-person operation, and checked by the
-keeper on every admin signature and by the frontend at TLS. Removing an
-admin takes effect at once.
+adds an allowlist, `sys/admins`: each admin's name, certificate and
+certificate fingerprint (SHA-256 of the DER).
+
+- **Written at `vaultd init`** with the certificates it issues. A vault
+  initialised before this step has no list. It accepts any admin
+  certificate from its CA until the first change creates the list (no
+  vault is deployed, so this is only for test vaults).
+- **Checked by the keeper on every admin request.** The frontend passes
+  the client certificate's fingerprint with the admin's name, and the
+  keeper refuses one not on the list. It also checks every admin
+  signature's certificate against the list. Removing an admin takes effect
+  at once, for unsigned operations (put, list, status) as well as signed
+  ones. The plan first said the frontend would check at TLS too. One check
+  in the keeper is enough, and a compromised frontend could skip its own
+  check anyway (#11617 covers lying about the certificate).
+- **Changed only by two-person operations (step 6):**
+  - `vaultctl admin add NAME SPKI-FILE`: once approved, the keeper issues
+    the certificate with its CA key and adds it. The new admin fetches it
+    with `vaultctl admin cert NAME` (certificates are public).
+  - `vaultctl admin remove NAME`: once approved, every certificate under
+    that name is off the list.
+  - `vaultctl admin list`: names and fingerprints.
+- **No lockout.** A removal that would leave fewer than two admins is
+  refused, because two-person operations, including adding an admin,
+  would become impossible. So a vault should have at least three admins,
+  so that a compromised one can be removed. Recovery when admins are
+  lost, for example through the unseal quorum, is a later question for
+  the owner.
+- Pending operations from a removed admin can no longer be approved, and
+  a removed admin can't approve anything.
 
 ### 9. Linux sandbox (carried over from M2, DECISIONS N18)
 

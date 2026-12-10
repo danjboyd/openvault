@@ -340,7 +340,8 @@ impl<S: Storage> Vault<S> {
 
     /// Verify an admin's own signature (see `adminsig`). The CA certificate
     /// comes through the store, so it is first checked against the CA
-    /// private key the keeper holds. Returns the admin's name.
+    /// private key the keeper holds, and the certificate must be on the
+    /// admin allowlist ([`crate::admins`]). Returns the admin's name.
     ///
     /// # Errors
     /// [`ServiceError::AdminAuth`]; store errors.
@@ -357,7 +358,12 @@ impl<S: Storage> Vault<S> {
             .read_file(KeyFile::CaCert)?
             .ok_or(ServiceError::NotInitialised)?;
         let ca = Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?;
-        crate::adminsig::verify(ca.cert_der(), auth, label, msg, now).ok_or(ServiceError::AdminAuth)
+        let name = crate::adminsig::verify(ca.cert_der(), auth, label, msg, now)
+            .ok_or(ServiceError::AdminAuth)?;
+        if !crate::admins::listed(self, &crate::admins::fingerprint(&auth.cert_der))? {
+            return Err(ServiceError::AdminAuth);
+        }
+        Ok(name)
     }
 
     /// Fold the log into a new snapshot (spec § Storage format).

@@ -122,11 +122,17 @@ fn init(o: &Opts) -> Result<(), String> {
     if let Some(out) = &o.out {
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;
+        let mut listed = Vec::new();
         for (name, spki) in &spkis {
             let cert = vault
                 .issue_admin(name, spki, t)
                 .map_err(|e| format!("admin {name}: {e}"))?;
-            std::fs::write(out.join(format!("{name}.crt")), cert).map_err(|e| e.to_string())?;
+            std::fs::write(out.join(format!("{name}.crt")), &cert).map_err(|e| e.to_string())?;
+            listed.push(((*name).clone(), cert));
+        }
+        // The allowlist: only these certificates act as admins (N24).
+        if !listed.is_empty() {
+            vaultd::admins::create(&mut vault, &listed, t).map_err(|e| e.to_string())?;
         }
     }
     println!(

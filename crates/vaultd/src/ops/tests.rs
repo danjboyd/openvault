@@ -297,3 +297,107 @@ fn break_glass_read_is_released_to_the_asker_once() {
     assert!(pending(&mut a, &mut v, NOW).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn op_auth(who: &Admin, op: &Op) -> AdminAuth {
+    who.sign(OP_LABEL, &op_message(NOW, &op.encode().unwrap()))
+}
+
+fn ask(a: &mut Agents, v: &mut Vault, who: &Admin, op: Op) -> Result<[u8; 16], ServiceError> {
+    let auth = op_auth(who, &op);
+    request(a, v, op, NOW, &auth, NOW).map(|(id, _)| id)
+}
+
+#[test]
+fn admins_are_added_and_removed_two_person() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    // Without a list (a vault from before step 8) admins can't be changed.
+    let (carol_key, carol_spki) = crate::pki::generate_admin_key().unwrap();
+    let add_carol = || Op::AdminAdd {
+        name: "carol".into(),
+        spki: carol_spki.clone(),
+    };
+    assert_eq!(
+        ask(&mut a, &mut v, &alice, add_carol()).err(),
+        Some(ServiceError::Policy)
+    );
+    admins::create(
+        &mut v,
+        &[
+            ("alice".into(), alice.cert.clone()),
+            ("bob".into(), bob.cert.clone()),
+        ],
+        NOW,
+    )
+    .unwrap();
+    // Two admins: neither can be removed (no lockout).
+    assert_eq!(
+        ask(&mut a, &mut v, &alice, Op::AdminRemove("bob".into())).err(),
+        Some(ServiceError::Policy)
+    );
+    // A listed name, a bad name or a bad key can't be added.
+    for bad in [
+        Op::AdminAdd {
+            name: "bob".into(),
+            spki: carol_spki.clone(),
+        },
+        Op::AdminAdd {
+            name: "Carol!".into(),
+            spki: carol_spki.clone(),
+        },
+        Op::AdminAdd {
+            name: "carol".into(),
+            spki: b"junk".to_vec(),
+        },
+    ] {
+        assert_eq!(
+            ask(&mut a, &mut v, &alice, bad).err(),
+            Some(ServiceError::Policy)
+        );
+    }
+    // Alice asks, bob approves: carol is issued a listed certificate.
+    let id = ask(&mut a, &mut v, &alice, add_carol()).unwrap();
+    assert!(
+        pending(&mut a, &mut v, NOW).unwrap()[0]
+            .summary
+            .starts_with("add admin carol with key sha256 ")
+    );
+    assert_eq!(bob.approve(&mut a, &mut v, &id, NOW), Ok(Done::Admins));
+    let list = admins::load(&mut v).unwrap().unwrap();
+    assert_eq!(list.len(), 3);
+    let carol = Admin {
+        key: carol_key,
+        cert: list[2].cert_der.clone(),
+    };
+    assert_eq!(
+        crate::tls::admin_name(&carol.cert).as_deref(),
+        Some("carol")
+    );
+    // Carol can act; a certificate the CA issued but nobody listed can't.
+    v.put(&n("x"), b"1", [0; 32], NOW).unwrap();
+    assert!(carol.delete(&mut a, &mut v, "x", NOW).is_ok());
+    let stray = Admin::new(&mut v, "dave");
+    assert_eq!(
+        stray.delete(&mut a, &mut v, "x", NOW).err(),
+        Some(ServiceError::AdminAuth)
+    );
+    // Carol asks for something, then is removed (alice and bob): her
+    // signatures stop working at once and her pending request can't be
+    // approved.
+    let (carols, _) = carol.delete(&mut a, &mut v, "x", NOW).unwrap();
+    let id = ask(&mut a, &mut v, &alice, Op::AdminRemove("carol".into())).unwrap();
+    assert_eq!(bob.approve(&mut a, &mut v, &id, NOW), Ok(Done::Admins));
+    assert_eq!(admins::load(&mut v).unwrap().unwrap().len(), 2);
+    assert_eq!(
+        carol.delete(&mut a, &mut v, "x", NOW).err(),
+        Some(ServiceError::AdminAuth)
+    );
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &carols, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    assert!(v.get(&n("x"), None).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
+}

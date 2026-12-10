@@ -12,6 +12,7 @@
 //! admin who asked collects the value once with a signed request, which
 //! deletes it.
 
+use crate::admins;
 use crate::agents::{Agents, POLICY_CLOCK_SKEW, is_reserved};
 use crate::pki::hex16;
 use crate::service::{ServiceError, Vault};
@@ -35,6 +36,8 @@ const RECORD_VERSION: u8 = 1;
 const KIND_DELETE: u8 = 1;
 const KIND_POLICY: u8 = 2;
 const KIND_GET: u8 = 3;
+const KIND_ADMIN_ADD: u8 = 4;
+const KIND_ADMIN_REMOVE: u8 = 5;
 
 /// An operation that needs a second admin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +59,15 @@ pub enum Op {
         /// Version.
         version: Option<u64>,
     },
+    /// Issue an admin certificate and list it ([`crate::admins`]).
+    AdminAdd {
+        /// The new admin's name.
+        name: String,
+        /// Their P-256 public key (SPKI DER).
+        spki: Vec<u8>,
+    },
+    /// Take every certificate of an admin off the list.
+    AdminRemove(String),
 }
 
 impl Op {
@@ -64,6 +76,8 @@ impl Op {
             Self::Delete(_) => KIND_DELETE,
             Self::Policy { .. } => KIND_POLICY,
             Self::Get { .. } => KIND_GET,
+            Self::AdminAdd { .. } => KIND_ADMIN_ADD,
+            Self::AdminRemove(_) => KIND_ADMIN_REMOVE,
         }
     }
 
@@ -84,6 +98,9 @@ impl Op {
                 put_opt_u64(&mut out, *version);
                 name.write(&mut out)
             }
+            Self::AdminAdd { name, spki } => put_string(&mut out, name)
+                .and_then(|()| put_blob(&mut out, spki, proto::vault::MAX_ADMIN_SPKI)),
+            Self::AdminRemove(name) => put_string(&mut out, name),
         };
         r.map_err(|_| ServiceError::Policy)?;
         Ok(out)
@@ -106,6 +123,11 @@ impl Op {
                     version,
                 }
             }
+            KIND_ADMIN_ADD => Self::AdminAdd {
+                name: r.string()?,
+                spki: r.blob(proto::vault::MAX_ADMIN_SPKI)?.to_vec(),
+            },
+            KIND_ADMIN_REMOVE => Self::AdminRemove(r.string()?),
             _ => return Err(proto::ProtoError::BadValue),
         })
     }
@@ -221,33 +243,15 @@ pub fn request<S: Storage>(
     auth: &AdminAuth,
     now: u64,
 ) -> Result<([u8; 16], u64), ServiceError> {
-    let requested_by = match &op {
-        Op::Delete(name) => {
-            let admin =
-                v.verify_admin(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
-            if !fresh(issued_at, now) {
-                return Err(ServiceError::Policy);
-            }
-            if is_reserved(name.as_str()) {
-                return Err(ServiceError::NotFound);
-            }
-            // Only a live secret can be deleted (a tombstone reads as gone).
-            v.get(name, None)?;
-            admin
+    let requested_by = if let Op::Policy { text, issued_at } = &op {
+        a.policy_request(v, text, *issued_at, auth, now)?.0
+    } else {
+        let admin = v.verify_admin(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
+        if !fresh(issued_at, now) {
+            return Err(ServiceError::Policy);
         }
-        Op::Policy { text, issued_at } => a.policy_request(v, text, *issued_at, auth, now)?.0,
-        Op::Get { name, version } => {
-            let admin =
-                v.verify_admin(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
-            if !fresh(issued_at, now) {
-                return Err(ServiceError::Policy);
-            }
-            if is_reserved(name.as_str()) {
-                return Err(ServiceError::NotFound);
-            }
-            v.get(name, *version)?;
-            admin
-        }
+        runnable(v, &op)?;
+        admin
     };
     let p = Pending {
         op_id: crypto::rng::array(),
@@ -258,6 +262,22 @@ pub fn request<S: Storage>(
     };
     v.put(&record_name(&p.op_id)?, &p.encode()?, [0; 32], now)?;
     Ok((p.op_id, p.expires_at))
+}
+
+/// Whether `op` (other than a policy push) could run now.
+fn runnable<S: Storage>(v: &mut Vault<S>, op: &Op) -> Result<(), ServiceError> {
+    match op {
+        Op::Delete(name) | Op::Get { name, .. } if is_reserved(name.as_str()) => {
+            Err(ServiceError::NotFound)
+        }
+        // Only a live secret can be deleted or read (a tombstone reads as
+        // gone).
+        Op::Delete(name) => v.get(name, None).map(drop),
+        Op::Get { name, version } => v.get(name, *version).map(drop),
+        Op::AdminAdd { name, spki } => admins::check_add(v, name, spki),
+        Op::AdminRemove(name) => admins::check_remove(v, name),
+        Op::Policy { .. } => Ok(()),
+    }
 }
 
 fn load_all<S: Storage>(v: &mut Vault<S>) -> Result<Vec<(SecretName, Pending)>, ServiceError> {
@@ -291,6 +311,11 @@ pub fn pending<S: Storage>(
         }
         let summary = match &p.op {
             Op::Delete(n) => format!("delete {}", n.as_str()),
+            Op::AdminAdd { name, spki } => format!(
+                "add admin {name} with key sha256 {}",
+                hex32(&crypto::hash::sha256(spki))
+            ),
+            Op::AdminRemove(name) => format!("remove admin {name}"),
             Op::Get { name, version } => {
                 let v = version.map_or_else(|| "latest".to_owned(), |x| format!("version {x}"));
                 match &p.approved_by {
@@ -346,6 +371,8 @@ pub enum Done {
     Policy(Vec<SecretName>),
     /// A break-glass read may now be collected by the admin who asked.
     Released,
+    /// The admin list changed.
+    Admins,
 }
 
 /// The second admin's approval: verify it, remove the pending record, and
@@ -376,7 +403,11 @@ pub fn approve<S: Storage>(
         &approve_op_message(op_id, review),
         now,
     )?;
-    if approver == p.requested_by || p.review()? != *review {
+    // A removed admin's request can't be approved.
+    if approver == p.requested_by
+        || p.review()? != *review
+        || !admins::has_name(v, &p.requested_by)?
+    {
         return Err(ServiceError::AdminAuth);
     }
     if matches!(p.op, Op::Get { .. }) {
@@ -399,6 +430,8 @@ pub fn approve<S: Storage>(
             a.apply_policy(v, &text, issued_at, now).map(Done::Policy)
         }
         Op::Get { .. } => Ok(Done::Released),
+        Op::AdminAdd { name, spki } => admins::add(v, &name, &spki, now).map(|()| Done::Admins),
+        Op::AdminRemove(name) => admins::remove(v, &name, now).map(|()| Done::Admins),
     }
 }
 

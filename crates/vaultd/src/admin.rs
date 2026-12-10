@@ -15,10 +15,10 @@ use crate::storage::Storage;
 use crate::store::Store;
 use crate::store::StoreError;
 use proto::vault::{
-    AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminOpList, AdminPendingOp,
-    AdminSecretValue, AdminStatusInfo, AttestChallenge, AttestCredential, CertIssue,
-    Error as ErrMsg, ErrorCode, Invalidate, InvalidateEntry, ListEntry, NodeRole, Revoked,
-    UnsealKind, VaultMsg,
+    AdminAdmins, AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminOpList,
+    AdminPendingOp, AdminSecretValue, AdminStatusInfo, AttestChallenge, AttestCredential,
+    CertIssue, Error as ErrMsg, ErrorCode, Invalidate, InvalidateEntry, ListEntry, NodeRole,
+    Revoked, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 
@@ -83,20 +83,33 @@ impl<S: Storage> State<S> {
         }
     }
 
-    /// Handle one admin request (no pushes); kept for callers and tests that
-    /// only speak the admin protocol.
+    /// Handle one admin request (no pushes) from an admin with no
+    /// certificate fingerprint: for tests and vaults without an allowlist.
     pub fn handle(&mut self, admin: &str, req: VaultMsg, now: u64) -> VaultMsg {
-        self.dispatch(&Principal::Admin(admin.to_owned()), req, now)
-            .0
+        let who = Principal::Admin {
+            name: admin.to_owned(),
+            cert: [0; 32],
+        };
+        self.dispatch(&who, req, now).0
     }
 
     /// Handle one request from `who`; returns the reply and any pushes.
     pub fn dispatch(&mut self, who: &Principal, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
         match who {
-            Principal::Admin(_) if is_admin_msg(&req) => self.admin(req, now),
+            Principal::Admin { cert, .. } if is_admin_msg(&req) => {
+                // A removed admin is refused at once (the list is sealed, so
+                // it is checked once unsealed; sealed, only status and
+                // unseal are served).
+                if let Self::Unsealed(v, _) = self
+                    && !crate::admins::listed(v, cert).unwrap_or(false)
+                {
+                    return (err(*req.request_id(), ErrorCode::DENIED), Vec::new());
+                }
+                self.admin(req, now)
+            }
             Principal::Agent(id) => (self.agent(Some(*id), req, now), Vec::new()),
             Principal::Anonymous => (self.agent(None, req, now), Vec::new()),
-            Principal::Admin(_) => (err(*req.request_id(), ErrorCode::BAD_REQUEST), Vec::new()),
+            Principal::Admin { .. } => (err(*req.request_id(), ErrorCode::BAD_REQUEST), Vec::new()),
         }
     }
 
@@ -126,6 +139,8 @@ impl<S: Storage> State<S> {
                 | VaultMsg::AdminPolicyPush(_)
                 | VaultMsg::AdminOpsPending(_)
                 | VaultMsg::AdminApprove(_)
+                | VaultMsg::AdminAdminAdd(_)
+                | VaultMsg::AdminAdminRemove(_)
         ) {
             let reply = self.two_person(req, now, &mut pushes);
             return (reply, pushes);
@@ -166,6 +181,12 @@ impl<S: Storage> State<S> {
                 })
             }
             VaultMsg::AdminList(m) => self.list(&m),
+            VaultMsg::AdminAdminList(_) => self.with_vault(rid, |v, _| {
+                Ok(VaultMsg::AdminAdmins(AdminAdmins {
+                    request_id: rid,
+                    entries: crate::admins::load(v)?.unwrap_or_default(),
+                }))
+            }),
             VaultMsg::AdminEkcaPush(m) => self.with_vault(rid, |v, _| {
                 Agents::push_ekca(v, &m.bundle, m.issued_at, &m.auth, now).map(|()| ok())
             }),
@@ -237,6 +258,17 @@ impl<S: Storage> State<S> {
                     })
                 }),
             }),
+            VaultMsg::AdminAdminAdd(m) => self.with_vault(rid, |v, a| {
+                let op = Op::AdminAdd {
+                    name: m.name.clone(),
+                    spki: m.spki.clone(),
+                };
+                ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
+            }),
+            VaultMsg::AdminAdminRemove(m) => self.with_vault(rid, |v, a| {
+                let op = Op::AdminRemove(m.name.clone());
+                ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
+            }),
             VaultMsg::AdminOpsPending(_) => self.with_vault(rid, |v, a| {
                 ops::pending(a, v, now).map(|entries| {
                     VaultMsg::AdminOpList(AdminOpList {
@@ -257,7 +289,7 @@ impl<S: Storage> State<S> {
                         pushes.extend(invalidate_pushes(core::slice::from_ref(&name)));
                     }
                     Some(Done::Policy(changed)) => pushes.extend(invalidate_pushes(&changed)),
-                    Some(Done::Released) | None => {}
+                    Some(Done::Released | Done::Admins) | None => {}
                 }
                 r
             }
@@ -503,6 +535,7 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         VaultMsg::AdminEnrollBegin(x) => x.request_id,
         VaultMsg::AdminEnrollPending(x)
         | VaultMsg::AdminOpsPending(x)
+        | VaultMsg::AdminAdminList(x)
         | VaultMsg::AdminAuditVerify(x)
         | VaultMsg::AdminBackupNow(x)
         | VaultMsg::AdminBackupVerify(x)
@@ -511,6 +544,8 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         VaultMsg::AdminEnrollApprove(x) => x.request_id,
         VaultMsg::AdminEnrollRevoke(x) => x.request_id,
         VaultMsg::AdminApprove(x) => x.request_id,
+        VaultMsg::AdminAdminAdd(x) => x.request_id,
+        VaultMsg::AdminAdminRemove(x) => x.request_id,
         VaultMsg::AdminEnrollMigrate(x) => x.request_id,
         VaultMsg::AdminAuditTail(x) => x.request_id,
         VaultMsg::AdminRestore(x) => x.request_id,
@@ -531,6 +566,43 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ov-admin-{}", u64::from_be_bytes(r)));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn unlisted_admin_certificates_are_refused() {
+        let dir = tmp();
+        let (_shares, mut v) =
+            service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+        let (_k, spki) = crate::pki::generate_admin_key().unwrap();
+        let cert = v.issue_admin("alice", &spki, 1).unwrap();
+        let mut st = State::Unsealed(v, Agents::new());
+        let status = || {
+            VaultMsg::AdminStatus(AdminSimple {
+                request_id: [1; 16],
+            })
+        };
+        let as_cert = |st: &mut State, fp: [u8; 32]| {
+            let who = Principal::Admin {
+                name: "alice".into(),
+                cert: fp,
+            };
+            st.dispatch(&who, status(), 2).0
+        };
+        // No list yet (a vault from before step 8): any CA admin is served.
+        assert!(matches!(
+            as_cert(&mut st, [9; 32]),
+            VaultMsg::AdminStatusInfo(_)
+        ));
+        if let State::Unsealed(v, _) = &mut st {
+            crate::admins::create(v, &[("alice".into(), cert.clone())], 2).unwrap();
+        }
+        let fp = crate::admins::fingerprint(&cert);
+        assert!(matches!(as_cert(&mut st, fp), VaultMsg::AdminStatusInfo(_)));
+        assert!(matches!(
+            as_cert(&mut st, [9; 32]),
+            VaultMsg::Error(e) if e.code == ErrorCode::DENIED
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

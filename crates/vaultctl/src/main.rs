@@ -19,6 +19,10 @@
 //! vaultctl [conn] policy FILE          # push a policy file (two-person, signed)
 //! vaultctl [conn] ops                  # operations waiting for a second admin
 //! vaultctl [conn] approve OPID         # approve one (a different admin)
+//! vaultctl [conn] admin list           # listed admins and certificate fingerprints
+//! vaultctl [conn] admin cert NAME      # print NAME's certificate (DER) to stdout
+//! vaultctl [conn] admin add NAME SPKI  # two-person; SPKI from `vaultctl keygen`
+//! vaultctl [conn] admin remove NAME    # two-person; at least two admins must remain
 //! vaultctl [conn] ekca FILE            # push the trusted EK CA bundle (PEM, signed)
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -C ADMIN.crt -K ADMIN.key
@@ -30,9 +34,9 @@
 //! changes only where the key lives.
 
 use proto::vault::{
-    AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin,
-    AdminGet, AdminList, AdminPolicyPush, AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind,
-    VaultMsg,
+    AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush,
+    AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminPolicyPush, AdminPut,
+    AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::io::{Read, Write};
@@ -43,7 +47,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve OPID"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME"
     );
     ExitCode::from(2)
 }
@@ -259,6 +263,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             return approve(&c, id, fp, host, tier).map(Some);
         }
         [cmd] if cmd == "ops" => VaultMsg::AdminOpsPending(AdminSimple { request_id: rid() }),
+        [cmd, sub, rest @ ..] if cmd == "admin" => return admin_cmd(&c, sub, rest).map(Some),
         [cmd, id] if cmd == "approve" => return approve_op(&c, id).map(Some),
         [cmd, id] if cmd == "revoke" => VaultMsg::AdminEnrollRevoke(AdminById {
             request_id: rid(),
@@ -283,6 +288,76 @@ fn now() -> Result<u64, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs())
+}
+
+/// `admin list | cert NAME | add NAME SPKI | remove NAME`.
+fn admin_cmd(c: &Conn, sub: &str, rest: &[String]) -> Result<(), String> {
+    let issued_at = now()?;
+    let op_req = |op: vaultd::ops::Op| -> Result<proto::vault::AdminAuth, String> {
+        let bytes = op.encode().map_err(|e| e.to_string())?;
+        sign(
+            c,
+            vaultd::ops::OP_LABEL,
+            &vaultd::ops::op_message(issued_at, &bytes),
+        )
+    };
+    let req = match (sub, rest) {
+        ("list" | "cert", _) => {
+            let mut client = connect(c)?;
+            let reply = client
+                .call(&VaultMsg::AdminAdminList(AdminSimple { request_id: rid() }))
+                .map_err(|e| e.to_string())?;
+            let VaultMsg::AdminAdmins(l) = reply else {
+                return show(reply);
+            };
+            return match (sub, rest) {
+                ("list", []) => {
+                    for e in &l.entries {
+                        println!("{}\tsha256 {}", e.name, hex(&e.fingerprint).as_str());
+                    }
+                    Ok(())
+                }
+                ("cert", [name]) => {
+                    let e = l
+                        .entries
+                        .iter()
+                        .rfind(|e| e.name == *name)
+                        .ok_or("no such admin")?;
+                    std::io::stdout()
+                        .write_all(&e.cert_der)
+                        .map_err(|e| e.to_string())
+                }
+                _ => Err("usage: admin list | admin cert NAME".into()),
+            };
+        }
+        ("add", [name, spki_file]) => {
+            let spki = std::fs::read(spki_file).map_err(|e| format!("{spki_file}: {e}"))?;
+            let auth = op_req(vaultd::ops::Op::AdminAdd {
+                name: name.clone(),
+                spki: spki.clone(),
+            })?;
+            VaultMsg::AdminAdminAdd(AdminAdminAdd {
+                request_id: rid(),
+                name: name.clone(),
+                spki,
+                issued_at,
+                auth,
+            })
+        }
+        ("remove", [name]) => {
+            let auth = op_req(vaultd::ops::Op::AdminRemove(name.clone()))?;
+            VaultMsg::AdminAdminRemove(AdminAdminRemove {
+                request_id: rid(),
+                name: name.clone(),
+                issued_at,
+                auth,
+            })
+        }
+        _ => return Err("usage: admin list | cert NAME | add NAME SPKI | remove NAME".into()),
+    };
+    let mut client = connect(c)?;
+    let reply = client.call(&req).map_err(|e| e.to_string())?;
+    show(reply)
 }
 
 /// A break-glass read request, signed, issued now. It waits for a second

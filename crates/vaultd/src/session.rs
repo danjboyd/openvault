@@ -13,8 +13,15 @@ pub const MAX_PUSHES: usize = 16;
 /// The authenticated party on a connection, from its client certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
-    /// An admin (`urn:openvault:admin:<name>`).
-    Admin(String),
+    /// An admin (`urn:openvault:admin:<name>`) and the SHA-256 fingerprint
+    /// of its client certificate, which the keeper checks against the
+    /// admin allowlist.
+    Admin {
+        /// Name from the certificate.
+        name: String,
+        /// Certificate fingerprint.
+        cert: [u8; 32],
+    },
     /// An enrolled agent (`urn:openvault:agent:<hex id>`).
     Agent([u8; 16]),
     /// No client certificate: enrollment or renewal of an expired
@@ -29,9 +36,11 @@ impl Principal {
     /// [`proto::ProtoError`] for an oversize admin name.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), proto::ProtoError> {
         match self {
-            Self::Admin(n) => {
+            Self::Admin { name, cert } => {
                 put_u8(out, 1);
-                put_string(out, n)
+                put_string(out, name)?;
+                out.extend_from_slice(cert);
+                Ok(())
             }
             Self::Agent(id) => {
                 put_u8(out, 2);
@@ -51,7 +60,10 @@ impl Principal {
     /// [`proto::ProtoError`].
     pub fn read(r: &mut Reader<'_>) -> Result<Self, proto::ProtoError> {
         Ok(match r.u8()? {
-            1 => Self::Admin(r.string()?),
+            1 => Self::Admin {
+                name: r.string()?,
+                cert: r.array()?,
+            },
             2 => Self::Agent(r.array::<16>()?),
             3 => Self::Anonymous,
             _ => return Err(proto::ProtoError::BadValue),
@@ -142,7 +154,10 @@ mod tests {
     #[test]
     fn principal_and_pushes_round_trip() {
         for p in [
-            Principal::Admin("alice".into()),
+            Principal::Admin {
+                name: "alice".into(),
+                cert: [7; 32],
+            },
             Principal::Agent([3; 16]),
             Principal::Anonymous,
         ] {
