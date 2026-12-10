@@ -103,8 +103,48 @@ impl<S: Storage> State<S> {
         self.dispatch(&who, req, now).0
     }
 
+    /// Whether this keeper is a standby.
+    #[must_use]
+    pub fn is_standby(&self) -> bool {
+        match self {
+            Self::Sealed(sv, _) => sv.is_standby(),
+            Self::Unsealed(v, _) => v.is_standby(),
+            Self::Poisoned => false,
+        }
+    }
+
+    /// A standby applies the primary's replication, sealed or not.
+    fn replicate(&mut self, req: &VaultMsg) -> VaultMsg {
+        use crate::replica::{Applied, apply};
+        match self {
+            Self::Sealed(sv, _) if sv.is_standby() => apply(sv.storage_mut(), req).0,
+            Self::Unsealed(v, _) if v.is_standby() => {
+                let (reply, applied) = apply(v.storage_mut(), req);
+                // The ledger follows the store; if it can't, the standby
+                // restarts (sealed) rather than serve a stale view.
+                if applied == Applied::Root && v.refresh_ledger().is_err() {
+                    v.halt();
+                }
+                reply
+            }
+            _ => err(*req.request_id(), ErrorCode::DENIED),
+        }
+    }
+
     /// Handle one request from `who`; returns the reply and any pushes.
     pub fn dispatch(&mut self, who: &Principal, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
+        if matches!(who, Principal::Node) {
+            if crate::replica::is_repl_msg(&req) {
+                return (self.replicate(&req), Vec::new());
+            }
+            return (err(*req.request_id(), ErrorCode::DENIED), Vec::new());
+        }
+        // A standby serves no secrets and takes no writes: only status
+        // and unseal (and promote, M6 piece 3d) until it is promoted.
+        if self.is_standby() && !matches!(req, VaultMsg::AdminStatus(_) | VaultMsg::AdminUnseal(_))
+        {
+            return (err(*req.request_id(), ErrorCode::UNAVAILABLE), Vec::new());
+        }
         match who {
             Principal::Admin { cert, .. } if is_admin_msg(&req) => {
                 // A removed admin is refused at once (the list is sealed, so
@@ -119,7 +159,9 @@ impl<S: Storage> State<S> {
             }
             Principal::Agent(id) => (self.agent(Some(*id), req, now), Vec::new()),
             Principal::Anonymous => (self.agent(None, req, now), Vec::new()),
-            Principal::Admin { .. } => (err(*req.request_id(), ErrorCode::BAD_REQUEST), Vec::new()),
+            Principal::Admin { .. } | Principal::Node => {
+                (err(*req.request_id(), ErrorCode::BAD_REQUEST), Vec::new())
+            }
         }
     }
 
@@ -651,6 +693,93 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ov-admin-{}", u64::from_be_bytes(r)));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_standby_applies_replication_sealed_and_serves_nothing_else() {
+        use proto::vault::{ReplAppend, ReplHello, ReplPhase, ReplRoot};
+        let (a, b) = (tmp(), tmp());
+        let (_shares, mut v) =
+            service::initialise(&a, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+        // The operator copies the initialised directory to the standby.
+        for e in std::fs::read_dir(&a).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_file() {
+                std::fs::copy(e.path(), b.join(e.file_name())).unwrap();
+            }
+        }
+        let open = |d: &std::path::Path, standby: bool| {
+            State::Sealed(
+                SealedVault::open(d).unwrap().with_standby(standby),
+                Agents::new(),
+            )
+        };
+        let mut sb = open(&b, true);
+        let node = Principal::Node;
+        let rid = [3; 16];
+        let hello = VaultMsg::ReplHello(ReplHello { request_id: rid });
+        let VaultMsg::ReplState(before) = sb.dispatch(&node, hello.clone(), 2).0 else {
+            panic!("no state");
+        };
+        // A write on the primary, replicated as the write path will.
+        let name = SecretName::new("app/key").unwrap();
+        v.put(&name, b"value", NO_POLICY, 3).unwrap();
+        let store = v.storage_mut();
+        let idx = before.tree_size;
+        let rec = store.record(idx).unwrap();
+        let root = store.root().unwrap().unwrap();
+        let app = VaultMsg::ReplAppend(ReplAppend {
+            request_id: rid,
+            index: idx,
+            catchup: false,
+            record: rec.encode(),
+        });
+        assert!(matches!(
+            sb.dispatch(&node, app.clone(), 3).0,
+            VaultMsg::ReplState(_)
+        ));
+        let commit = VaultMsg::ReplRoot(ReplRoot {
+            request_id: rid,
+            phase: ReplPhase::Commit,
+            root: root.encode(),
+        });
+        let VaultMsg::ReplState(after) = sb.dispatch(&node, commit, 3).0 else {
+            panic!("not committed");
+        };
+        assert_eq!(after.root, root.encode());
+        // Only the node may replicate, and only to a standby.
+        let admin = Principal::Admin {
+            name: "alice".into(),
+            cert: [0; 32],
+        };
+        let denied = |m: VaultMsg| matches!(m, VaultMsg::Error(e) if e.code == ErrorCode::DENIED);
+        let mut primary = open(&a, false);
+        assert!(denied(primary.dispatch(&node, hello.clone(), 4).0));
+        assert!(!matches!(
+            sb.dispatch(&admin, hello, 4).0,
+            VaultMsg::ReplState(_)
+        ));
+        // The node certificate can't do anything else on a standby.
+        let status = VaultMsg::AdminStatus(AdminSimple { request_id: rid });
+        assert!(denied(sb.dispatch(&node, status.clone(), 4).0));
+        // A standby serves no secrets and takes no writes; status works.
+        let fetch = VaultMsg::Fetch(proto::vault::Fetch {
+            request_id: rid,
+            name: name.clone(),
+            version: None,
+            claims: proto::vault::CallerClaims::default(),
+        });
+        let unavailable =
+            |m: VaultMsg| matches!(m, VaultMsg::Error(e) if e.code == ErrorCode::UNAVAILABLE);
+        assert!(unavailable(
+            sb.dispatch(&Principal::Agent([1; 16]), fetch, 4).0
+        ));
+        assert!(matches!(
+            sb.dispatch(&admin, status, 4).0,
+            VaultMsg::AdminStatusInfo(_)
+        ));
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]

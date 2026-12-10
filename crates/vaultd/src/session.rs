@@ -27,6 +27,9 @@ pub enum Principal {
     /// No client certificate: enrollment or renewal of an expired
     /// certificate only.
     Anonymous,
+    /// The primary's node certificate (`urn:openvault:node`), on a
+    /// standby: replication messages only (M6 piece 3).
+    Node,
 }
 
 impl Principal {
@@ -51,6 +54,10 @@ impl Principal {
                 put_u8(out, 3);
                 Ok(())
             }
+            Self::Node => {
+                put_u8(out, 4);
+                Ok(())
+            }
         }
     }
 
@@ -66,6 +73,7 @@ impl Principal {
             },
             2 => Self::Agent(r.array::<16>()?),
             3 => Self::Anonymous,
+            4 => Self::Node,
             _ => return Err(proto::ProtoError::BadValue),
         })
     }

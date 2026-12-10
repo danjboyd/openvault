@@ -141,6 +141,7 @@ const S_RECORD: u8 = 12;
 const S_CATCHUP_BEGIN: u8 = 13;
 const S_CATCHUP_RECORD: u8 = 14;
 const S_CATCHUP_FINISH: u8 = 15;
+const S_DISCARD_PENDING: u8 = 16;
 const R_OK: u8 = 0x80;
 const R_ERR: u8 = 0x81;
 
@@ -201,6 +202,10 @@ fn catch_up_op<S: Storage>(
             r.finish()?;
             store.catch_up_record(&rec)
         }
+        S_DISCARD_PENDING => {
+            r.finish()?;
+            store.discard_pending()
+        }
         _ => {
             r.finish()?;
             store.catch_up_finish()
@@ -247,7 +252,7 @@ fn store_op<S: Storage>(
             r.finish()?;
             store.commit_root(&root)
         }
-        S_CATCHUP_BEGIN | S_CATCHUP_RECORD | S_CATCHUP_FINISH => {
+        S_CATCHUP_BEGIN | S_CATCHUP_RECORD | S_CATCHUP_FINISH | S_DISCARD_PENDING => {
             return catch_up_op(store, op, r).map(|res| res.map(|()| out));
         }
         S_ROOT => {
@@ -424,6 +429,10 @@ impl<T: Read + Write> Storage for StoreClient<T> {
 
     fn catch_up_finish(&mut self) -> Result<(), StoreError> {
         self.call(S_CATCHUP_FINISH, &[]).map(|_| ())
+    }
+
+    fn discard_pending(&mut self) -> Result<(), StoreError> {
+        self.call(S_DISCARD_PENDING, &[]).map(|_| ())
     }
 
     fn root(&mut self) -> Result<Option<SignedRoot>, StoreError> {

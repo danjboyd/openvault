@@ -153,6 +153,13 @@ pub trait Storage {
     fn catch_up_record(&mut self, _rec: &Record) -> Result<(), StoreError> {
         Err(StoreError::Invalid)
     }
+    /// See [`Store::discard_pending`].
+    ///
+    /// # Errors
+    /// Store errors.
+    fn discard_pending(&mut self) -> Result<(), StoreError> {
+        Err(StoreError::Invalid)
+    }
     /// See [`Store::catch_up_finish`].
     ///
     /// # Errors
@@ -171,6 +178,9 @@ impl Storage for Store {
     }
     fn catch_up_finish(&mut self) -> Result<(), StoreError> {
         Self::catch_up_finish(self)
+    }
+    fn discard_pending(&mut self) -> Result<(), StoreError> {
+        Self::discard_pending(self)
     }
     fn append(&mut self, rec: &Record) -> Result<u64, StoreError> {
         Store::append(self, rec)

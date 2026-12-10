@@ -23,11 +23,11 @@ impl Drop for TempDir {
     }
 }
 
-fn name(s: &str) -> SecretName {
+pub(crate) fn name(s: &str) -> SecretName {
     SecretName::new(s).unwrap()
 }
 
-fn value(n: &str, version: u64, pt: &[u8]) -> Record {
+pub(crate) fn value(n: &str, version: u64, pt: &[u8]) -> Record {
     let mk = Key32::from_slice(&[4u8; 32]).unwrap();
     let ph = [1u8; 32];
     let aad = RecordAad {
@@ -613,4 +613,32 @@ fn catch_up_crosses_the_store_channel() {
     assert_eq!(c.root().unwrap().as_ref(), Some(&root));
     drop(c);
     server.join().unwrap();
+}
+
+#[test]
+fn a_standby_drops_a_pending_record_the_primary_never_signed() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    let (root, size, log_len) = (
+        s.root().cloned(),
+        s.tree_size(),
+        fs::metadata(d.0.join(log::LOG_FILE)).unwrap().len(),
+    );
+    let merkle = s.merkle_root();
+    s.discard_pending().unwrap();
+    s.append(&value("c", 1, b"never signed")).unwrap();
+    s.discard_pending().unwrap();
+    assert_eq!((s.tree_size(), s.merkle_root()), (size, merkle));
+    assert_eq!(
+        fs::metadata(d.0.join(log::LOG_FILE)).unwrap().len(),
+        log_len
+    );
+    // The write that replaced it commits, and survives a reopen.
+    let rec = value("c", 1, b"the real one");
+    put(&mut s, &k, &rec);
+    drop(s);
+    let s = Store::open(&d.0, k.public()).unwrap();
+    assert_ne!(s.root().cloned(), root);
+    assert_eq!(s.latest(&name("c")), Some(&rec));
 }

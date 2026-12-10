@@ -22,6 +22,7 @@ pub mod pki;
 pub mod policy;
 #[cfg(unix)]
 pub mod privsep;
+pub mod replica;
 pub mod root;
 pub mod service;
 pub mod session;

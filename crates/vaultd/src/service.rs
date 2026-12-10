@@ -212,6 +212,8 @@ pub struct SealedVault<S: Storage = Store> {
     used_rids: Vec<[u8; 16]>,
     /// Asked before unseal (piece 2 of M6).
     witnesses: crate::witness::Witnesses,
+    /// A standby: applies the primary's replication, serves no secrets.
+    standby: bool,
 }
 
 /// Shares accepted per keeper start before it refuses more (a restart
@@ -260,7 +262,28 @@ impl<S: Storage> SealedVault<S> {
             unseal_nonce: crypto::rng::array(),
             used_rids: Vec::new(),
             witnesses: crate::witness::Witnesses::none_needed(),
+            standby: false,
         })
+    }
+
+    /// Run as a standby (M6 piece 3): apply the primary's replication;
+    /// serve no secrets until promoted.
+    #[must_use]
+    pub fn with_standby(mut self, standby: bool) -> Self {
+        self.standby = standby;
+        self
+    }
+
+    /// Whether this is a standby.
+    #[must_use]
+    pub fn is_standby(&self) -> bool {
+        self.standby
+    }
+
+    /// The store, for a standby's replication (records and roots are
+    /// ciphertext and public signatures: no key is needed).
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 
     /// Consult these rollback witnesses before unsealing (default: none,
@@ -387,6 +410,7 @@ impl<S: Storage> SealedVault<S> {
             Ok(keeper) if keeper.root_public() == &self.root_pk => {
                 let mut v = Vault::new(self.storage, keeper, ledger);
                 v.admin_get = self.admin_get;
+                v.standby = self.standby;
                 Ok(v)
             }
             Ok(_) => Err(Box::new((
@@ -432,6 +456,8 @@ pub struct Vault<S: Storage = Store> {
     recent: Vec<([u8; 16], u64)>,
     /// Roots signed since the audit log last took them.
     new_roots: Vec<SignedRoot>,
+    /// A standby: applies replication, serves no secrets (M6 piece 3).
+    standby: bool,
 }
 
 /// Signed one-admin requests remembered per freshness window.
@@ -447,6 +473,7 @@ impl<S: Storage> Vault<S> {
             admin_get: false,
             recent: Vec::new(),
             new_roots: Vec::new(),
+            standby: false,
         }
     }
 
@@ -539,6 +566,12 @@ impl<S: Storage> Vault<S> {
         self.halted
     }
 
+    /// Stop serving: the keeper reports the halt and the parent restarts
+    /// the set sealed.
+    pub fn halt(&mut self) {
+        self.halted = true;
+    }
+
     fn live(&self) -> Result<()> {
         if self.halted {
             Err(ServiceError::Halted)
@@ -551,6 +584,29 @@ impl<S: Storage> Vault<S> {
     #[must_use]
     pub fn root_public(&self) -> &DualPublicKey {
         self.keeper.root_public()
+    }
+
+    /// Whether this is a standby.
+    #[must_use]
+    pub fn is_standby(&self) -> bool {
+        self.standby
+    }
+
+    /// The store, for a standby's replication. After a root commits, call
+    /// [`Vault::refresh_ledger`].
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Rebuild the ledger from the store's verified history: an unsealed
+    /// standby's store moves under it as replication commits roots.
+    ///
+    /// # Errors
+    /// Store errors (the ledger is then left as it was).
+    pub fn refresh_ledger(&mut self) -> Result<()> {
+        let pk = self.keeper.root_public().clone();
+        self.ledger = Ledger::rebuild(&mut self.store, &pk)?;
+        Ok(())
     }
 
     fn ca(&mut self) -> Result<Ca> {

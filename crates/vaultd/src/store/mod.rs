@@ -121,6 +121,9 @@ pub struct Store {
     failed: bool,
     /// A standby's catch-up in progress.
     catchup: Option<CatchUp>,
+    /// The tree before the pending record, to put back if a standby is
+    /// told to drop it ([`Store::discard_pending`]).
+    before_pending: Option<Frontier>,
 }
 
 /// A catch-up in progress (see [`Store::catch_up_begin`]).
@@ -206,6 +209,7 @@ impl Store {
             index: BTreeMap::new(),
             failed: false,
             catchup: None,
+            before_pending: None,
         }
     }
 
@@ -287,6 +291,7 @@ impl Store {
             index: BTreeMap::new(),
             failed: false,
             catchup: None,
+            before_pending: None,
         };
         store.index_through(tree_size)?;
         Ok(store)
@@ -355,6 +360,7 @@ impl Store {
         let offset = log::append(&self.dir.join(log::LOG_FILE), rec).inspect_err(|_| {
             self.failed = true;
         })?;
+        self.before_pending = Some(self.frontier.clone());
         self.frontier.push_record(&rec.encode())?;
         self.records.push(rec.clone());
         self.log_offsets.push(offset);
@@ -576,7 +582,36 @@ impl Store {
         self.index_through(self.records.len())
     }
 
+    /// A standby drops its pending record: the primary crashed after
+    /// sending it and never signed a root over it (it was discarded there
+    /// at restart, so the next write may differ). Nothing pending: no-op.
+    ///
+    /// # Errors
+    /// [`StoreError::Conflict`] during a catch-up; [`StoreError::Io`].
+    pub fn discard_pending(&mut self) -> Result<(), StoreError> {
+        if self.catchup.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        if !self.has_pending() {
+            return Ok(());
+        }
+        let (Some(at), Some(before)) =
+            (self.log_offsets.last().copied(), self.before_pending.take())
+        else {
+            return Err(StoreError::Corrupt);
+        };
+        if let Err(e) = log::truncate(&self.dir.join(log::LOG_FILE), at) {
+            self.failed = true;
+            return Err(e);
+        }
+        self.records.truncate(self.committed);
+        self.log_offsets.pop();
+        self.frontier = before;
+        Ok(())
+    }
+
     fn index_through(&mut self, upto: usize) -> Result<(), StoreError> {
+        self.before_pending = None;
         for i in self.committed..upto {
             let rec = self.records.get(i).ok_or(StoreError::Corrupt)?;
             let st = self.index.entry(rec.name().clone()).or_default();
@@ -671,4 +706,4 @@ fn rebuild(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

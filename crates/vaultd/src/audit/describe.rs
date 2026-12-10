@@ -36,6 +36,7 @@ pub fn who(p: &Principal) -> String {
         Principal::Admin { name, .. } => format!("admin:{name}"),
         Principal::Agent(id) => format!("agent:{}", hex16(id)),
         Principal::Anonymous => "anonymous".to_owned(),
+        Principal::Node => "node".to_owned(),
     }
 }
 
