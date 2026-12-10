@@ -267,7 +267,11 @@ behind its seam until the owner decides otherwise.
   checks them against the record. A policy push must also be issued
   within 5 minutes of the keeper's clock, so a frontend can't hold one
   back and apply it later.
-  Open (owner's decision): admin values, unseal shares and `-g` replies
-  are plaintext in the frontend; revoke and policy results aren't
-  confirmed by the keeper to vaultctl. Proposed fix: seal them end to end
-  to a keeper KEM key pinned at init, and keeper-signed receipts.
+  Admin values, unseal shares and `-g` replies are still plaintext in the
+  frontend, and the keeper doesn't confirm revoke and policy results to
+  vaultctl. **Decided by the owner on 2026-12-09 (ask #11617): fix it in
+  M3, beyond the spec.** vaultctl pins a keeper X-Wing key at init and
+  seals values, shares and `-g` requests to it; `-g` replies are sealed
+  to a per-request vaultctl key; the keeper signs receipts for revoke,
+  policy push, approvals and admin-list changes, and vaultctl checks them.
+  Plan: docs/m3-plan.md.

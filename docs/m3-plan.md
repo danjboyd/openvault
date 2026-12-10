@@ -27,7 +27,7 @@ Written 2026-12-09, before any M3 code.
 6. **Admin key on a YubiKey (PIV)**, behind a seam. It needs hardware, so
    it is tested last.
 7. **Admin certificate revocation** (open from the M2 review).
-8. **Conditional on ask #11617:** admin traffic sealed end to end to the
+8. **Decided by Dan (ask #11617, 2026-12-09), beyond the spec:** admin traffic sealed end to end to the
    keeper, plus keeper-signed receipts. See the last section.
 
 ## Pieces, in build order
@@ -174,10 +174,10 @@ blocks the code, which is tested on swtpm:
 - Are the physical TPMs enabled on the on-prem KVM hosts, and can swtpm use
   our own EK CA there? This decides whether T2 is reachable in production.
 
-## Conditional on ask #11617 (outside the spec)
+## Admin traffic sealed to the keeper (ask #11617, beyond the spec)
 
 The open question in N16: should admin traffic be protected from a
-compromised frontend? If Dan says yes, M3 also does this:
+compromised frontend? Dan said yes, in M3, on 2026-12-09. M3 also does this:
 
 - At init, the keeper creates an X-Wing key pair, and vaultctl pins its
   public key the same way it pins the CA.
@@ -189,6 +189,3 @@ compromised frontend? If Dan says yes, M3 also does this:
   admin-list changes. vaultctl checks it, and reports failure without one.
 - About one day of work, done alongside step 7, since both change vaultctl's
   signing and pinning.
-
-If Dan says no, it goes into docs/threat-model.md as an accepted risk
-instead.
