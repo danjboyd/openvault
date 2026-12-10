@@ -206,19 +206,20 @@ marked as run on iep-agent1. Each session ends by stopping the VM.
 
 ### W0. One-time setup (I do it, as the VM's admin)
 
+Windows Server 2022 has no winget. `tools/win-host/setup.ps1` downloads
+pinned installers (Git, Python 3.12, Strawberry Perl, CMake, NASM, the
+MSVC Build Tools, rustup), checks each one's SHA-256 and Authenticode
+signature, installs them silently and clones the repo to `C:\ov`. It
+refuses to go on without a ready TPM 2.0. About 20 minutes; safe to rerun.
+
 ```powershell
-winget install --id Rustlang.Rustup -e
-rustup target add x86_64-pc-windows-gnu x86_64-pc-windows-msvc
-winget install --id MSYS2.MSYS2 -e        # then, in MSYS2: pacman -S mingw-w64-x86_64-gcc
-winget install --id Kitware.CMake -e
-winget install --id NASM.NASM -e
-winget install --id Python.Python.3.12 -e
-winget install --id StrawberryPerl.StrawberryPerl -e
-git clone https://github.com/danjboyd/openvault C:\ov
+scp tools/win-host/setup.ps1 openvault-win-build:setup.ps1   # from iep-agent1
+powershell -ExecutionPolicy Bypass -File setup.ps1           # on the VM, elevated
 ```
 
-Pass: `tpm.msc` (or `Get-Tpm`) shows a ready TPM 2.0; `Get-Tpm` reports
-`TpmPresent`, `TpmReady` true. `rustc -V`, `python -V`, `perl -v` work.
+Pass: it ends with `W0 setup: PASS`, having printed the TPM state
+(present, ready, spec 2.0) and the versions of git, Python, Perl, CMake,
+NASM, rustc and cargo.
 
 ### W1. Build and unit tests
 
