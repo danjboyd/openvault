@@ -209,7 +209,7 @@ fn main() {
     let cb_pub = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
     println!(
         "rsa export {hr:#x}/{hr2:#x}; public area: {}",
-        hex(&blob[hdr..hdr + cb_pub.min(40)])
+        hex(&blob[hdr..hdr + cb_pub.min(56)])
     );
     println!("rsa delete: {:#x}", unsafe { NCryptDeleteKey(ak, 0) });
 }
