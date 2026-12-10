@@ -23,6 +23,7 @@
 pub mod chan;
 pub mod describe;
 pub mod file;
+pub mod recorder;
 
 use crate::root::{self, SignedRoot};
 use crypto::hash::{HASH_LEN, Hash, sha512_256};

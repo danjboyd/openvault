@@ -217,7 +217,9 @@ impl<T: Read + Write> LoggerClient<T> {
     }
 }
 
+// Socketpair tests: the vault server is Unix-only.
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::super::{Decision, Entry};
     use super::*;

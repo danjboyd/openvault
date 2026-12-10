@@ -76,8 +76,14 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
   recovery (`audit/file.rs`), 11 tests. While sealed the keeper has no
   audit key, so entries then (unseal attempts) are written unsigned; the
   next signed entry covers them through the chain, and `verify` reports
-  unsigned entries after the last signature as "unanchored". Next: the
-  logger child and its channel, keeper wiring, `vaultctl audit`.
+  unsigned entries after the last signature as "unanchored".
+- **Progress (later the same day):** the `logger` child runs in the set
+  (descriptor 5 of the keeper; unveiled to `audit/` only; the log 0600 in
+  a 0700 directory). The keeper logs every request, and every root a
+  request produced, before releasing the reply (`audit/recorder.rs`); a
+  logger failure withholds the reply and restarts the set sealed. The M2
+  smoke test checks that the log fills. Next: `vaultctl audit tail` and
+  `audit verify`, and crash tests at each logger step.
 
 ### 1. Shipping and the collector
 

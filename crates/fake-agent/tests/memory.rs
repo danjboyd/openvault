@@ -6,6 +6,8 @@
 //! The marker is `scan/marker` in `tests/shared/cases.txt`, stored inverted.
 //! This process only ever holds the inverted form; the plain bytes exist
 //! only in the library's locked buffer (and wherever a leak puts them).
+// fork(2) and /proc: Unix only (Windows has neither).
+#![cfg(unix)]
 #![allow(
     unsafe_code,
     clippy::unwrap_used,

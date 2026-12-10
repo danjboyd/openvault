@@ -168,6 +168,7 @@ fn role(name: &str, o: &Opts) -> Result<(), String> {
         ("keeper", _) => privsep::run_keeper(o.dev, o.admin_get),
         ("attest", _) => privsep::run_attest(o.dev),
         ("policy", _) => privsep::run_policy(o.dev),
+        ("logger", Some(dir)) => privsep::run_logger(dir, o.dev),
         ("frontend", Some(dir)) => privsep::run_frontend(dir, o.dev),
         _ => Err(format!("unknown role {name}")),
     }

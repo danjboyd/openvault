@@ -15,6 +15,7 @@
 //! the receiving side drops the channel, and the parent restarts the set.
 
 use crate::admin::State;
+use crate::audit::recorder::Recorder;
 use crate::root::SignedRoot;
 use crate::session::{Principal, Push, Reply, encode_pushes, read_pushes};
 use crate::storage::{KeyFile, Storage, TreeState};
@@ -471,16 +472,22 @@ fn reply_frame(reply: &VaultMsg) -> Result<Zeroizing<Vec<u8>>, IpcError> {
     }
 }
 
-/// The keeper process's loop: one request at a time.
+/// The keeper process's loop: one request at a time. Every request is
+/// written to the audit log (through `audit`) before its reply is sent.
 ///
 /// # Errors
-/// [`IpcError`] when the channel breaks or the frontend misbehaves. Returns
-/// `Ok` after reporting a halt, so the caller exits and the parent restarts.
-pub fn serve_keeper<S: Storage, T: Read + Write>(
+/// [`IpcError`] when the channel breaks or the frontend misbehaves, and
+/// [`IpcError::Io`] when the audit log can't be written: the reply is then
+/// withheld, the keeper exits and the parent restarts the set sealed.
+/// Returns `Ok` after reporting a halt, so the caller exits and the parent
+/// restarts.
+pub fn serve_keeper<S: Storage, T: Read + Write, L: Read + Write>(
     chan: &mut Channel<T>,
     state: &mut State<S>,
+    audit: &mut Recorder<L>,
     now: impl Fn() -> u64,
 ) -> Result<(), IpcError> {
+    let logged = |r: Result<(), crate::audit::chan::LogError>| r.map_err(|_| IpcError::Io);
     while let Some((op, body)) = chan.recv()? {
         let mut r = Reader::new(&body);
         let (frame, pushes) = match op {
@@ -488,22 +495,34 @@ pub fn serve_keeper<S: Storage, T: Read + Write>(
                 let who = Principal::read(&mut r)?;
                 let frame = r.blob(MAX_FRAME)?;
                 r.finish()?;
-                let (reply, pushes) = match VaultMsg::decode_frame(frame) {
-                    Ok(req) => state.dispatch(&who, req, now()),
-                    Err(_) => (
-                        VaultMsg::Error(proto::vault::Error {
-                            request_id: [0; 16],
-                            code: proto::vault::ErrorCode::BAD_REQUEST,
-                        }),
-                        Vec::new(),
-                    ),
+                let t = now();
+                let (described, reply, pushes) = if let Ok(req) = VaultMsg::decode_frame(frame) {
+                    // Described before dispatch consumes it.
+                    let d = crate::audit::describe::describe(&req);
+                    let (reply, pushes) = state.dispatch(&who, req, t);
+                    (Some(d), reply, pushes)
+                } else {
+                    let reply = VaultMsg::Error(proto::vault::Error {
+                        request_id: [0; 16],
+                        code: proto::vault::ErrorCode::BAD_REQUEST,
+                    });
+                    (None, reply, Vec::new())
                 };
+                logged(audit.request(state, &who, described, &reply, t))?;
                 (reply_frame(&reply)?, pushes)
             }
             K_CLONE => {
                 let id = r.array::<16>()?;
                 r.finish()?;
-                (Zeroizing::new(Vec::new()), state.clone_detected(&id, now()))
+                let t = now();
+                let pushes = state.clone_detected(&id, t);
+                logged(audit.event(
+                    state,
+                    "clone-revoke",
+                    Some(format!("agent:{}", crate::pki::hex16(&id))),
+                    t,
+                ))?;
+                (Zeroizing::new(Vec::new()), pushes)
             }
             _ => return Err(IpcError::Protocol),
         };
@@ -579,7 +598,9 @@ impl<T: Read + Write> KeeperClient<T> {
     }
 }
 
+// Socketpair tests: the vault server is Unix-only.
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::service::{self, SealedVault};

@@ -505,5 +505,7 @@ pub fn serve_attest<T: std::io::Read + std::io::Write>(
     Ok(())
 }
 
+// Socketpair tests: the vault server is Unix-only.
 #[cfg(test)]
+#[cfg(unix)]
 mod tests;

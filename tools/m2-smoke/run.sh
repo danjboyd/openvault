@@ -24,7 +24,8 @@ cleanup() {
     $SUDO pkill -TERM -f "vault-agent .*-d $W/agent" 2>/dev/null
     $SUDO pkill -TERM -f "vaultd serve -d $W/data" 2>/dev/null
     sleep 1
-    $SUDO rm -rf "$W"
+    # SMOKE_KEEP=1 keeps the work directory for inspection.
+    if [ -n "${SMOKE_KEEP:-}" ]; then echo "kept $W"; else $SUDO rm -rf "$W"; fi
     exit $rc
 }
 trap cleanup EXIT
@@ -122,6 +123,12 @@ fi
 sleep 0.5
 if ./fetch app/key; then echo "FAIL: deleted secret still served"; exit 1; fi
 [ -z "$("$B/vaultctl" ops)" ] || { echo "FAIL: operations left pending"; exit 1; }
+# M6: every request above was logged. The header alone is 10 bytes; a
+# full run writes hundreds of entries (exact checks are audit verify's).
+AUDIT_BYTES=$($SUDO wc -c "$W/data/audit/log" 2>/dev/null | awk '{print $1}')
+AUDIT_BYTES=${AUDIT_BYTES:-0}
+[ "$AUDIT_BYTES" -gt 10000 ] || { echo "FAIL: audit log has $AUDIT_BYTES bytes"; exit 1; }
+echo "audit log: $AUDIT_BYTES bytes"
 echo "--- revoke"
 "$B/vaultctl" revoke "$ID"
 sleep 0.5

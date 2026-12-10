@@ -75,17 +75,16 @@ impl AuditFile {
     pub fn open(dir: &Path) -> Result<Self, FileError> {
         let adir = dir.join(AUDIT_DIR);
         if !adir.exists() {
-            std::fs::create_dir(&adir)?;
+            create_private_dir(&adir)?;
             sync(dir)?;
         }
         let path: PathBuf = adir.join(LOG_FILE);
         let created = !path.exists();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut file = opts.open(&path)?;
         if created {
             file.write_all(&header())?;
             file.sync_all()?;
@@ -236,6 +235,21 @@ fn io_other(what: &str) -> FileError {
     FileError::Io(std::io::Error::other(what.to_owned()))
 }
 
+/// `dir`, readable by the vault's user only.
+///
+/// # Errors
+/// I/O errors.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(dir)
+}
+
 fn sync(dir: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -277,6 +291,18 @@ mod tests {
         ));
         std::fs::create_dir(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_and_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp();
+        drop(AuditFile::open(&d).unwrap());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&d.join(AUDIT_DIR)), 0o700);
+        assert_eq!(mode(&d.join(AUDIT_DIR).join(LOG_FILE)), 0o600);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

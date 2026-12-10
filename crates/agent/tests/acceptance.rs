@@ -5,6 +5,9 @@
 //! Everything runs in this process: vaultd's keeper state behind the real
 //! hybrid-TLS frontend, a really enrolled agent, its local socket, and the
 //! Rust client.
+// The Unix socket and peer credentials; Windows is checked on the host
+// (docs/m5-plan.md W4).
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::panic,

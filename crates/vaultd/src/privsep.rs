@@ -10,6 +10,7 @@
 //! | store    | channel to keeper     | /dev/null         | unveil data dir `rwc`; `pledge("stdio rpath wpath cpath flock")` |
 //! | attest   | channel to keeper     | /dev/null         | `pledge("stdio")` |
 //! | policy   | channel to keeper     | /dev/null         | `pledge("stdio")` |
+//! | logger   | channel to keeper     | /dev/null         | unveil `audit/` in the data dir `rwc`; `pledge("stdio rpath wpath cpath")` |
 //! | keeper   | channel to frontend   | channel to store  | `pledge("stdio")` before reading anything |
 //! | frontend | listening TCP socket  | channel to keeper | reads its TLS files, then `pledge("stdio inet")` |
 //! | parent   | (its own)             | (its own)         | unveil `/` `rx` and data dir `rwc`; `pledge("stdio rpath proc exec")` |
@@ -26,7 +27,9 @@
 //! child would need re-unsealing anyway when it is the keeper, and a
 //! restarted store must be re-verified by the keeper, so M1 restarts the set.
 //! The attest and policy children (M3, DECISIONS N21, N22) are channels
-//! 3 and 4 of the keeper; the logger arrives later.
+//! 3 and 4 of the keeper, and the logger (M6) channel 5. The keeper logs
+//! every request before replying (`audit::recorder`); if the logger dies
+//! the keeper's next request fails and the set restarts sealed.
 
 use crate::admin::State;
 use crate::agents::Agents;
@@ -52,7 +55,7 @@ const THREAD_STACK: usize = 256 * 1024;
 /// is locked memory (mlockall): 256 × 256 KiB = 64 MiB at the limit.
 const MAX_CONNECTIONS: usize = 256;
 /// The children, in the order `start_set` starts them.
-const ROLES: [&str; 5] = ["store", "attest", "policy", "keeper", "frontend"];
+const ROLES: [&str; 6] = ["store", "attest", "policy", "logger", "keeper", "frontend"];
 /// Pause before restarting the process set.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -155,6 +158,12 @@ pub fn confine(role: &str, dir: &str) -> Result<(), sandbox::Error> {
             sandbox::unveil_lock()?;
             sandbox::pledge("stdio rpath wpath cpath flock")
         }
+        // Its own directory only (created before confinement).
+        "logger" => {
+            sandbox::unveil(dir, "rwc")?;
+            sandbox::unveil_lock()?;
+            sandbox::pledge("stdio rpath wpath cpath")
+        }
         // No filesystem, no network: their channels only.
         "keeper" | "attest" | "policy" => sandbox::pledge("stdio"),
         // Accepted connections and its channel; no filesystem.
@@ -200,9 +209,32 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
     serve_store(&mut chan, &mut store).map_err(|e| format!("store channel: {e}"))
 }
 
+/// The logger child: the audit log's only writer (docs/m6-plan.md piece
+/// 0). It holds no keys; it checks the chain, appends and `fsync`s.
+///
+/// # Errors
+/// Startup, sandbox, log or channel failures. A damaged log stops it, and
+/// with it the vault.
+pub fn run_logger(dir: &Path, dev: bool) -> Res {
+    harden("logger", dev)?;
+    let adir = dir.join(crate::audit::file::AUDIT_DIR);
+    // Landlock and unveil confine to paths that exist.
+    if !adir.exists() {
+        crate::audit::file::create_private_dir(&adir)
+            .map_err(|e| format!("{}: {e}", adir.display()))?;
+    }
+    let path = adir.to_str().ok_or("audit directory path is not UTF-8")?;
+    restrict("logger", dev, confine("logger", path))?;
+    die_with_parent("logger")?;
+    let mut log = crate::audit::file::AuditFile::open(dir).map_err(|e| e.to_string())?;
+    let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
+    crate::audit::chan::serve_logger(&mut chan, &mut log)
+        .map_err(|e| format!("logger channel: {e}"))
+}
+
 /// The keeper child: no filesystem, no network, ever. Standard input is
 /// the frontend, standard output the store, descriptor 3 the attest
-/// process and descriptor 4 the policy process.
+/// process, 4 the policy process and 5 the logger.
 ///
 /// # Errors
 /// Startup, sandbox or channel failures.
@@ -210,6 +242,7 @@ pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
     harden("keeper", dev)?;
     let attest = sandbox::take_fd(3).map_err(|e| format!("keeper: attest channel: {e}"))?;
     let policy = sandbox::take_fd(4).map_err(|e| format!("keeper: policy channel: {e}"))?;
+    let logger = sandbox::take_fd(5).map_err(|e| format!("keeper: logger channel: {e}"))?;
     restrict("keeper", dev, confine("keeper", ""))?;
     die_with_parent("keeper")?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
@@ -219,8 +252,13 @@ pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
     let checker = crate::tpm_attest::AttestClient::new(UnixStream::from(attest));
     let authz = crate::authz::AuthzClient::new(UnixStream::from(policy));
     let mut state = State::Sealed(sealed, Agents::with(Box::new(checker), Box::new(authz)));
+    let mut audit = crate::audit::recorder::Recorder::open(crate::audit::chan::LoggerClient::new(
+        UnixStream::from(logger),
+    ))
+    .map_err(|e| format!("keeper: {e}"))?;
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
-    serve_keeper(&mut chan, &mut state, now).map_err(|e| format!("keeper channel: {e}"))?;
+    serve_keeper(&mut chan, &mut state, &mut audit, now)
+        .map_err(|e| format!("keeper channel: {e}"))?;
     if state.is_halted() {
         // Fail closed; the parent restarts the set, sealed.
         std::process::abort();
@@ -337,6 +375,7 @@ fn start_set(
     let (keeper_s, store_k) = UnixStream::pair().map_err(io)?;
     let (keeper_a, attest_k) = UnixStream::pair().map_err(io)?;
     let (keeper_p, policy_k) = UnixStream::pair().map_err(io)?;
+    let (keeper_l, logger_k) = UnixStream::pair().map_err(io)?;
     let dev_flag: &[&str] = if dev { &["-D"] } else { &[] };
     let with = |base: &[&str]| -> Vec<String> {
         base.iter()
@@ -344,33 +383,64 @@ fn start_set(
             .map(|s| (*s).to_owned())
             .collect()
     };
-    let st = with(&["role", "store", "-d", dir]);
-    let mut k = with(&["role", "keeper"]);
+    let store_args = with(&["role", "store", "-d", dir]);
+    let mut keeper_args = with(&["role", "keeper"]);
     if admin_get {
-        k.push("-g".to_owned());
+        keeper_args.push("-g".to_owned());
     }
-    let f = with(&["role", "frontend", "-d", dir]);
-    let a = with(&["role", "attest"]);
-    let p = with(&["role", "policy"]);
+    let front_args = with(&["role", "frontend", "-d", dir]);
+    let attest_args = with(&["role", "attest"]);
+    let policy_args = with(&["role", "policy"]);
+    let logger_args = with(&["role", "logger", "-d", dir]);
     let mut kids = Vec::new();
     let null = Stdio::from(devnull.try_clone().map_err(io)?);
     let null2 = Stdio::from(devnull.try_clone().map_err(io)?);
     let null3 = Stdio::from(devnull.try_clone().map_err(io)?);
+    let null4 = Stdio::from(devnull.try_clone().map_err(io)?);
     // Order matches ROLES.
-    kids.push(spawn(exe, &st, OwnedFd::from(store_k), null, Vec::new())?);
-    kids.push(spawn(exe, &a, OwnedFd::from(attest_k), null2, Vec::new())?);
-    kids.push(spawn(exe, &p, OwnedFd::from(policy_k), null3, Vec::new())?);
     kids.push(spawn(
         exe,
-        &k,
+        &store_args,
+        OwnedFd::from(store_k),
+        null,
+        Vec::new(),
+    )?);
+    kids.push(spawn(
+        exe,
+        &attest_args,
+        OwnedFd::from(attest_k),
+        null2,
+        Vec::new(),
+    )?);
+    kids.push(spawn(
+        exe,
+        &policy_args,
+        OwnedFd::from(policy_k),
+        null3,
+        Vec::new(),
+    )?);
+    kids.push(spawn(
+        exe,
+        &logger_args,
+        OwnedFd::from(logger_k),
+        null4,
+        Vec::new(),
+    )?);
+    kids.push(spawn(
+        exe,
+        &keeper_args,
         OwnedFd::from(keeper_f),
         Stdio::from(OwnedFd::from(keeper_s)),
-        vec![OwnedFd::from(keeper_a), OwnedFd::from(keeper_p)],
+        vec![
+            OwnedFd::from(keeper_a),
+            OwnedFd::from(keeper_p),
+            OwnedFd::from(keeper_l),
+        ],
     )?);
     let lfd = OwnedFd::from(listener.try_clone().map_err(io)?);
     kids.push(spawn(
         exe,
-        &f,
+        &front_args,
         lfd,
         Stdio::from(OwnedFd::from(front_k)),
         Vec::new(),

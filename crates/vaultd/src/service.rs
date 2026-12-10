@@ -370,6 +370,8 @@ pub struct Vault<S: Storage = Store> {
     admin_get: bool,
     /// Signed admin requests seen in the freshness window (replay check).
     recent: Vec<([u8; 16], u64)>,
+    /// Roots signed since the audit log last took them.
+    new_roots: Vec<SignedRoot>,
 }
 
 /// Signed one-admin requests remembered per freshness window.
@@ -384,7 +386,22 @@ impl<S: Storage> Vault<S> {
             halted: false,
             admin_get: false,
             recent: Vec::new(),
+            new_roots: Vec::new(),
         }
+    }
+
+    /// Sign an audit entry's hash with the audit key.
+    ///
+    /// # Errors
+    /// Signing failures.
+    pub fn sign_audit(&self, entry_hash: &[u8]) -> Result<crypto::sign::DualSignature> {
+        Ok(self.keeper.sign_audit(entry_hash)?)
+    }
+
+    /// The roots signed since the last call, oldest first, for the audit
+    /// log (every root is also an audit entry).
+    pub fn take_new_roots(&mut self) -> Vec<SignedRoot> {
+        core::mem::take(&mut self.new_roots)
     }
 
     /// Open a `put` or `rotate` value sealed for request `rid`.
@@ -600,6 +617,7 @@ impl<S: Storage> Vault<S> {
             crate::failpoint("write.after_sign");
             self.store.commit_root(&root)?;
             crate::failpoint("write.after_commit");
+            self.new_roots.push(root);
             Ok(())
         })();
         if let Err(e) = after_append {

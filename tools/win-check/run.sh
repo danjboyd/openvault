@@ -25,6 +25,6 @@ rustup target list --installed | grep -qx x86_64-pc-windows-gnu ||
 export CC_x86_64_pc_windows_gnu="$d/cc.sh" AR_x86_64_pc_windows_gnu=ar
 cd "$root"
 # client-py needs a Windows Python to link against: built on the host.
-cargo clippy -q --target x86_64-pc-windows-gnu --workspace \
+cargo clippy -q --target x86_64-pc-windows-gnu --workspace --all-targets \
     --exclude openvault-client-py -- -D warnings
 echo "win-check: PASS (cargo clippy, x86_64-pc-windows-gnu)"
