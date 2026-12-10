@@ -367,6 +367,43 @@ fn main() {
     let sig_at = 480 + p1[2] as usize + p1[3] as usize;
     println!("part 1 sig at {sig_at}: {}", hex(&out[sig_at..sig_at + 16]));
     println!("part 0 around 260: {}", hex(&out[240..300]));
+    // Parts 0 and 1 (public structures, attestations, signatures) and the
+    // AK's public area, for offline decoding; part 2 (the key blob) is not
+    // written.
+    if let Ok(dir) = std::env::var("OV_DUMP_DIR") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::write(dir.join("keyclaim-parts01.bin"), &out[..1221]).unwrap();
+        let mut n = 0u32;
+        unsafe {
+            NCryptExportKey(
+                ak,
+                0,
+                BCRYPT_OPAQUE_KEY_BLOB,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                0,
+                &raw mut n,
+                0,
+            )
+        };
+        let mut blob = vec![0u8; n as usize];
+        unsafe {
+            NCryptExportKey(
+                ak,
+                0,
+                BCRYPT_OPAQUE_KEY_BLOB,
+                core::ptr::null(),
+                blob.as_mut_ptr(),
+                n,
+                &raw mut n,
+                0,
+            )
+        };
+        let hdr = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+        let cb_pub = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
+        std::fs::write(dir.join("ak-public.bin"), &blob[hdr..hdr + cb_pub]).unwrap();
+        println!("wrote keyclaim-parts01.bin and ak-public.bin");
+    }
     let mut at = 28usize;
     for i in 0..3 {
         let len = u32::from_le_bytes(out[16 + 4 * i..20 + 4 * i].try_into().unwrap()) as usize;
