@@ -85,14 +85,6 @@ pub fn listed<S: Storage>(v: &mut Vault<S>, fp: &[u8; 32]) -> Result<bool, Servi
     Ok(load(v)?.is_none_or(|l| l.iter().any(|e| e.fingerprint == *fp)))
 }
 
-/// Whether an admin called `name` is listed (any certificate).
-///
-/// # Errors
-/// Vault errors.
-pub fn has_name<S: Storage>(v: &mut Vault<S>, name: &str) -> Result<bool, ServiceError> {
-    Ok(load(v)?.is_none_or(|l| l.iter().any(|e| e.name == name)))
-}
-
 /// The list as it must exist for a change: [`ServiceError::Policy`] for a
 /// vault without one.
 fn existing<S: Storage>(v: &mut Vault<S>) -> Result<Vec<AdminEntry>, ServiceError> {
@@ -103,10 +95,18 @@ fn names(l: &[AdminEntry]) -> std::collections::BTreeSet<&str> {
     l.iter().map(|e| e.name.as_str()).collect()
 }
 
-/// Write the first list (`vaultd init`). Names must be distinct.
+/// The listed key IDs ([`crate::adminsig::cert_key`]): one key may not
+/// stand behind two names, or "a second admin" would be one person.
+fn keys(l: &[AdminEntry]) -> Result<std::collections::BTreeSet<[u8; 32]>, ServiceError> {
+    l.iter()
+        .map(|e| crate::adminsig::cert_key(&e.cert_der).ok_or(ServiceError::Policy))
+        .collect()
+}
+
+/// Write the first list (`vaultd init`). Names and keys must be distinct.
 ///
 /// # Errors
-/// [`ServiceError::Policy`] for a duplicate name or an existing list;
+/// [`ServiceError::Policy`] for a duplicate name or key, or an existing list;
 /// vault errors.
 pub fn create<S: Storage>(
     v: &mut Vault<S>,
@@ -124,7 +124,7 @@ pub fn create<S: Storage>(
             cert_der: cert.clone(),
         })
         .collect();
-    if names(&entries).len() != entries.len() {
+    if names(&entries).len() != entries.len() || keys(&entries)?.len() != entries.len() {
         return Err(ServiceError::Policy);
     }
     v.put(&record()?, &encode(&entries)?, [0; 32], now)
@@ -132,7 +132,8 @@ pub fn create<S: Storage>(
 }
 
 /// Check that `name` could be added: a list exists, the name is a valid
-/// admin name and not listed, and `spki` is a P-256 key.
+/// admin name and not listed, and `spki` is a P-256 key no listed admin
+/// has.
 ///
 /// # Errors
 /// [`ServiceError::Policy`]; vault errors.
@@ -142,7 +143,10 @@ pub fn check_add<S: Storage>(
     spki: &[u8],
 ) -> Result<(), ServiceError> {
     let l = existing(v)?;
-    if names(&l).contains(name) || crate::pki::check_admin(name, spki).is_err() {
+    if names(&l).contains(name)
+        || crate::pki::check_admin(name, spki).is_err()
+        || keys(&l)?.contains(&sha256(spki))
+    {
         return Err(ServiceError::Policy);
     }
     Ok(())

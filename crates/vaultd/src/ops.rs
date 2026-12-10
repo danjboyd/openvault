@@ -11,11 +11,19 @@
 //! A break-glass read is the exception: approval marks the record, and the
 //! admin who asked collects the value once with a signed request, which
 //! deletes it.
+//!
+//! The approver reviews the record itself: `vaultctl approve` fetches it
+//! ([`record`]), shows the operation from its own decoding, recomputes the
+//! review hash, and signs only after the admin confirms. "A different
+//! admin" means a different name, certificate and key, and the requester
+//! must still be listed. Operation IDs are derived from the signed request,
+//! so a replayed request is refused, and each admin may have at most
+//! [`MAX_PENDING_PER_ADMIN`] pending (DECISIONS N23.7).
 
 use crate::admins;
 use crate::agents::{Agents, POLICY_CLOCK_SKEW, is_reserved};
 use crate::pki::hex16;
-use crate::service::{ServiceError, Vault};
+use crate::service::{AdminId, ServiceError, Vault};
 use crate::storage::Storage;
 use crypto::hash::sha512_256;
 use proto::codec::{put_blob, put_bool, put_opt_u64, put_string, put_u64};
@@ -32,7 +40,14 @@ pub const OP_LABEL: &str = "admin-op";
 pub const APPROVE_OP_LABEL: &str = "admin-approve-op";
 /// Label for collecting an approved break-glass read.
 pub const COLLECT_LABEL: &str = "admin-collect";
-const RECORD_VERSION: u8 = 1;
+/// Pending operations one admin may have at a time, so no admin can flood
+/// the list.
+pub const MAX_PENDING_PER_ADMIN: usize = 8;
+/// Longest summary in a listing; the approver sees the full record.
+pub const MAX_SUMMARY: usize = 300;
+/// Most entries in a listing.
+pub const MAX_LISTED: usize = 256;
+const RECORD_VERSION: u8 = 2;
 const KIND_DELETE: u8 = 1;
 const KIND_POLICY: u8 = 2;
 const KIND_GET: u8 = 3;
@@ -160,16 +175,25 @@ pub fn collect_message(op_id: &[u8; 16], issued_at: u64) -> Vec<u8> {
     m
 }
 
-/// A stored pending operation.
+/// A stored pending operation. `vaultctl approve` decodes it to show the
+/// admin what they are approving.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Pending {
-    op_id: [u8; 16],
-    requested_by: String,
-    expires_at: u64,
+pub struct Pending {
+    /// Operation ID.
+    pub op_id: [u8; 16],
+    /// The requesting admin's name.
+    pub requested_by: String,
+    /// Their certificate's fingerprint: they must still be listed.
+    pub requester_cert: [u8; 32],
+    /// Their key ID: the approver's must differ.
+    pub requester_key: [u8; 32],
+    /// Unix seconds after which it lapses.
+    pub expires_at: u64,
     /// Set when a break-glass read has been approved, waiting to be
     /// collected.
-    approved_by: Option<String>,
-    op: Op,
+    pub approved_by: Option<String>,
+    /// The operation.
+    pub op: Op,
 }
 
 impl Pending {
@@ -177,6 +201,8 @@ impl Pending {
         let mut out = vec![RECORD_VERSION];
         out.extend_from_slice(&self.op_id);
         put_string(&mut out, &self.requested_by).map_err(|_| ServiceError::Policy)?;
+        out.extend_from_slice(&self.requester_cert);
+        out.extend_from_slice(&self.requester_key);
         put_u64(&mut out, self.expires_at);
         match &self.approved_by {
             Some(a) => {
@@ -189,7 +215,11 @@ impl Pending {
         Ok(out)
     }
 
-    fn decode(b: &[u8]) -> Result<Self, ServiceError> {
+    /// Decode a stored record.
+    ///
+    /// # Errors
+    /// [`ServiceError::Store`] (corrupt) for anything malformed.
+    pub fn decode(b: &[u8]) -> Result<Self, ServiceError> {
         let bad = |_| ServiceError::Store(crate::store::StoreError::Corrupt);
         let mut r = Reader::new(b);
         if r.u8().map_err(bad)? != RECORD_VERSION {
@@ -198,6 +228,8 @@ impl Pending {
         let p = Self {
             op_id: r.array().map_err(bad)?,
             requested_by: r.string().map_err(bad)?,
+            requester_cert: r.array().map_err(bad)?,
+            requester_key: r.array().map_err(bad)?,
             expires_at: r.u64().map_err(bad)?,
             approved_by: if r.bool().map_err(bad)? {
                 Some(r.string().map_err(bad)?)
@@ -211,9 +243,33 @@ impl Pending {
     }
 
     /// The hash the approval signs: the whole record as stored.
-    fn review(&self) -> Result<[u8; 32], ServiceError> {
-        Ok(sha512_256(&[b"openvault/op-review/v1", &self.encode()?]))
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] if it can't be encoded.
+    pub fn review(&self) -> Result<[u8; 32], ServiceError> {
+        Ok(review_of(&self.encode()?))
     }
+}
+
+/// The review hash of an encoded record (what `vaultctl approve` checks
+/// against the record it was sent).
+#[must_use]
+pub fn review_of(record: &[u8]) -> [u8; 32] {
+    sha512_256(&[b"openvault/op-review/v1", record])
+}
+
+/// The operation ID: derived from the signed request, so a replay of the
+/// same request maps to the same record and is refused.
+fn op_id_of(requester_cert: &[u8; 32], issued_at: u64, op: &[u8]) -> [u8; 16] {
+    let h = sha512_256(&[
+        b"openvault/op-id/v1",
+        requester_cert,
+        &issued_at.to_be_bytes(),
+        op,
+    ]);
+    let mut id = [0; 16];
+    id.copy_from_slice(&h[..16]);
+    id
 }
 
 fn record_name(op_id: &[u8; 16]) -> Result<SecretName, ServiceError> {
@@ -243,24 +299,51 @@ pub fn request<S: Storage>(
     auth: &AdminAuth,
     now: u64,
 ) -> Result<([u8; 16], u64), ServiceError> {
-    let requested_by = if let Op::Policy { text, issued_at } = &op {
+    let who = if let Op::Policy { text, issued_at } = &op {
         a.policy_request(v, text, *issued_at, auth, now)?.0
     } else {
-        let admin = v.verify_admin(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
+        let admin =
+            v.verify_admin_id(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
         if !fresh(issued_at, now) {
             return Err(ServiceError::Policy);
         }
         runnable(v, &op)?;
         admin
     };
+    let op_id = op_id_of(&who.cert, issued_at, &op.encode()?);
+    let name = record_name(&op_id)?;
+    // A replay, pending or already approved, finds its record.
+    if v.ever_written(&name) {
+        return Err(ServiceError::Policy);
+    }
+    let mine = load_all(v)?
+        .iter()
+        .filter(|(_, p)| p.requester_key == who.key && p.expires_at > now)
+        .count();
+    if mine >= MAX_PENDING_PER_ADMIN {
+        return Err(ServiceError::Policy);
+    }
+    let op = match op {
+        // The approver sees, and the requester gets, one fixed version.
+        Op::Get {
+            name,
+            version: None,
+        } => {
+            let version = Some(v.get(&name, None)?.version);
+            Op::Get { name, version }
+        }
+        other => other,
+    };
     let p = Pending {
-        op_id: crypto::rng::array(),
-        requested_by,
+        op_id,
+        requested_by: who.name,
+        requester_cert: who.cert,
+        requester_key: who.key,
         expires_at: now.saturating_add(OP_SECS),
         approved_by: None,
         op,
     };
-    v.put(&record_name(&p.op_id)?, &p.encode()?, [0; 32], now)?;
+    v.put(&name, &p.encode()?, [0; 32], now)?;
     Ok((p.op_id, p.expires_at))
 }
 
@@ -309,39 +392,10 @@ pub fn pending<S: Storage>(
             v.delete(&name, now)?;
             continue;
         }
-        let summary = match &p.op {
-            Op::Delete(n) => format!("delete {}", n.as_str()),
-            Op::AdminAdd { name, spki } => format!(
-                "add admin {name} with key sha256 {}",
-                hex32(&crypto::hash::sha256(spki))
-            ),
-            Op::AdminRemove(name) => format!("remove admin {name}"),
-            Op::Get { name, version } => {
-                let v = version.map_or_else(|| "latest".to_owned(), |x| format!("version {x}"));
-                match &p.approved_by {
-                    None => format!("break-glass read of {} ({v})", name.as_str()),
-                    Some(by) => format!(
-                        "break-glass read of {} ({v}), approved by {by}; waiting for {} to read it",
-                        name.as_str(),
-                        p.requested_by
-                    ),
-                }
-            }
-            Op::Policy { text, issued_at } => {
-                let changes = match a.check_policy(v, text) {
-                    Ok(names) => names
-                        .iter()
-                        .map(SecretName::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    Err(_) => "(cannot be checked now)".to_owned(),
-                };
-                format!(
-                    "policy push signed at {issued_at}, sha512/256 {}; grants change for: {changes}",
-                    hex32(&sha512_256(&[text]))
-                )
-            }
-        };
+        if out.len() >= MAX_LISTED {
+            continue;
+        }
+        let summary = truncate(summarize(a, v, &p), MAX_SUMMARY);
         out.push(PendingOp {
             op_id: p.op_id,
             kind: p.op.kind(),
@@ -354,7 +408,77 @@ pub fn pending<S: Storage>(
     Ok(out)
 }
 
-fn hex32(b: &[u8; 32]) -> String {
+fn truncate(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut cut = max.saturating_sub(3);
+        while !s.is_char_boundary(cut) {
+            cut = cut.saturating_sub(1);
+        }
+        s.truncate(cut);
+        s.push_str("...");
+    }
+    s
+}
+
+/// One pending record, encoded, with the vault's summary (for a policy
+/// push, the names whose grants would change), for the approver to check.
+///
+/// # Errors
+/// [`ServiceError::NotFound`] for an unknown or lapsed operation; vault
+/// errors.
+pub fn record<S: Storage>(
+    a: &mut Agents,
+    v: &mut Vault<S>,
+    op_id: &[u8; 16],
+    now: u64,
+) -> Result<(Vec<u8>, String), ServiceError> {
+    let p = Pending::decode(v.get(&record_name(op_id)?, None)?.value.as_slice())?;
+    if p.expires_at <= now {
+        return Err(ServiceError::NotFound);
+    }
+    let summary = truncate(summarize(a, v, &p), MAX_SUMMARY);
+    Ok((p.encode()?, summary))
+}
+
+fn summarize<S: Storage>(a: &mut Agents, v: &mut Vault<S>, p: &Pending) -> String {
+    match &p.op {
+        Op::Delete(n) => format!("delete {}", n.as_str()),
+        Op::AdminAdd { name, spki } => format!(
+            "add admin {name} with key sha256 {}",
+            hex32(&crypto::hash::sha256(spki))
+        ),
+        Op::AdminRemove(name) => format!("remove admin {name}"),
+        Op::Get { name, version } => {
+            let v = version.map_or_else(|| "latest".to_owned(), |x| format!("version {x}"));
+            match &p.approved_by {
+                None => format!("break-glass read of {} ({v})", name.as_str()),
+                Some(by) => format!(
+                    "break-glass read of {} ({v}), approved by {by}; waiting for {} to read it",
+                    name.as_str(),
+                    p.requested_by
+                ),
+            }
+        }
+        Op::Policy { text, issued_at } => {
+            let changes = match a.check_policy(v, text) {
+                Ok(names) => names
+                    .iter()
+                    .map(SecretName::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Err(_) => "(cannot be checked now)".to_owned(),
+            };
+            format!(
+                "policy push signed at {issued_at}, sha512/256 {}; grants change for: {changes}",
+                hex32(&sha512_256(&[text]))
+            )
+        }
+    }
+}
+
+/// Lowercase hex of 32 bytes.
+#[must_use]
+pub fn hex32(b: &[u8; 32]) -> String {
     use core::fmt::Write as _;
     b.iter().fold(String::with_capacity(64), |mut s, x| {
         let _ = write!(s, "{x:02x}");
@@ -397,23 +521,24 @@ pub fn approve<S: Storage>(
     if p.expires_at <= now || p.approved_by.is_some() {
         return Err(ServiceError::NotFound);
     }
-    let approver = v.verify_admin(
+    let approver = v.verify_admin_id(
         auth,
         APPROVE_OP_LABEL,
         &approve_op_message(op_id, review),
         now,
     )?;
-    // A removed admin's request can't be approved.
-    if approver == p.requested_by
+    if !different(&approver, &p)
         || p.review()? != *review
-        || !admins::has_name(v, &p.requested_by)?
+        // A removed admin's request can't be approved, even if someone
+        // else now holds the name.
+        || !admins::listed(v, &p.requester_cert)?
     {
         return Err(ServiceError::AdminAuth);
     }
     if matches!(p.op, Op::Get { .. }) {
         // Released to the asking admin, who collects it once.
         let released = Pending {
-            approved_by: Some(approver),
+            approved_by: Some(approver.name),
             ..p
         };
         v.put(&name, &released.encode()?, [0; 32], now)?;
@@ -435,6 +560,13 @@ pub fn approve<S: Storage>(
     }
 }
 
+/// A second admin: a different name, certificate and key.
+fn different(approver: &AdminId, p: &Pending) -> bool {
+    approver.name != p.requested_by
+        && approver.cert != p.requester_cert
+        && approver.key != p.requester_key
+}
+
 /// The asking admin collects an approved break-glass read, once.
 ///
 /// # Errors
@@ -450,7 +582,7 @@ pub fn collect<S: Storage>(
     auth: &AdminAuth,
     now: u64,
 ) -> Result<crate::service::Secret, ServiceError> {
-    let who = v.verify_admin(auth, COLLECT_LABEL, &collect_message(op_id, issued_at), now)?;
+    let who = v.verify_admin_id(auth, COLLECT_LABEL, &collect_message(op_id, issued_at), now)?;
     if !fresh(issued_at, now) {
         return Err(ServiceError::Policy);
     }
@@ -466,7 +598,7 @@ pub fn collect<S: Storage>(
     if p.expires_at <= now || p.approved_by.is_none() || want != name {
         return Err(ServiceError::NotFound);
     }
-    if who != p.requested_by {
+    if who.cert != p.requester_cert || who.name != p.requested_by {
         return Err(ServiceError::AdminAuth);
     }
     // Once: consumed before the value leaves.

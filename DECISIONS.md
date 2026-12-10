@@ -474,12 +474,44 @@ behind its seam until the owner decides otherwise.
      the record before the value leaves. The approver never sees the
      value through this path. Until #11617's sealing exists, the frontend
      still sees it in transit (N16).
+  7. **Fixes from an independent review of steps 5–8 (2026-12-10).**
+     These amend items 1, 2 and 3:
+     - **The approver reviews the record, not a summary.** Before, the
+       approver signed a review hash that vaultctl took on trust from
+       the list, alongside a server-written summary, and signed before
+       showing anything. A malicious admin, with a compromised frontend
+       rewriting summaries, could have had a "delete tmp/foo" approval
+       apply a policy. Now `vaultctl approve` fetches the stored record
+       (`ADMIN_OP_GET`), decodes it itself, shows the operation in full
+       (a policy push's whole text), and recomputes the review hash. It
+       signs only after the admin types `yes`, or with `-y` from a
+       script. The vault's summary (for a policy push, the names whose
+       grants change) is shown, marked as the vault's.
+     - **"Different admin" means a different name, certificate and key.**
+       A pending record holds the requester's certificate fingerprint and
+       key ID. One key can't be listed under two names (init and `admin
+       add` refuse), so one person can't approve their own request under
+       a second name. A request from a removed admin stays dead even if
+       the name is later given to someone else.
+     - **No replays or floods.** An operation ID is derived from the
+       requester's certificate, the issue time and the operation. A
+       replayed request finds its record (pending, approved or done) and
+       is refused. Each admin may have at most 8 pending operations.
+       Listings are capped (256 entries, 300-byte summaries), and
+       approval no longer depends on the listing. So one admin can no
+       longer fill the list until nothing can be approved, including
+       their own removal.
+     - **A break-glass read of "latest" is fixed to a version** when it
+       is requested, so the approver sees the version that will be
+       released.
+     - Open, for the owner: replacing a secret's value (`put`, `rotate`)
+       is still one admin, while deleting it needs two.
 
 - **N24. The admin allowlist (M3 step 8, 2026-12-10).** Admin
   certificates were valid for 365 days and couldn't be revoked. Now
   `sys/admins` lists each admin's name and certificate. Decisions:
   1. **Written at `vaultd init`** with the certificates it issues
-     (`init` refuses duplicate names). A vault initialised before this
+     (`init` refuses duplicate names and duplicate keys, N23.7). A vault initialised before this
      step has no list. It accepts any admin certificate from its CA, as
      before, and can't add or remove admins. No vault is deployed, so this
      only affects test vaults.

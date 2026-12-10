@@ -103,11 +103,20 @@ old and new values; approving it adopts the new ones.
 .It Cm ops
 List operations waiting for a second administrator: ID, who asked, expiry
 and a summary.
-.It Cm approve Ar opid
-Approve a pending operation.
+.It Cm approve Oo Fl y Oc Ar opid
+Review and approve a pending operation.
 .Nm
-shows it first, and signs its ID and the record exactly as listed.
-The vault refuses the administrator who asked, an expired operation, and
+fetches the stored record, decodes it, and shows the operation in full,
+including the whole text of a policy push, followed by the vault's own
+summary.
+It signs the operation ID and the hash of that exact record only after
+you type
+.Li yes
+on the terminal;
+.Fl y
+skips the question, for scripts.
+The vault refuses the administrator who asked (by name, certificate or
+key), an administrator removed since asking, an expired operation, and
 any second approval.
 .It Cm admin list
 List the administrators the vault accepts, with the SHA-256 fingerprints

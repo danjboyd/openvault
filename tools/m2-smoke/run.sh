@@ -6,6 +6,8 @@
 # On Linux vaultd has no sandbox yet; set SMOKE_DEV=1 to serve with -D
 # (unsandboxed development mode, loopback only). SMOKE_TCTI (for example
 # swtpm:port=2321) enrolls the agent with its keys in that TPM.
+# SMOKE_WRAP (for example "strace -f -ff -o /some/dir/t") prefixes the
+# vaultd serve and vault-agent run commands, to trace their syscalls.
 set -eu
 B=${1:?target/release dir}
 R=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +36,8 @@ $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
 DEV=; [ "${SMOKE_DEV:-0}" = 1 ] && DEV=-D
-$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT $DEV > $W/serve.log 2>&1 < /dev/null &"
+WRAP=${SMOKE_WRAP:-}
+$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT $DEV > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
 grep '^share' init.out | sed -n 2p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
@@ -57,8 +60,12 @@ P
 "$B/vaultctl" policy policy.conf > op.out
 # Two-person (M3 step 6): alice can't approve her own push; bob can.
 OP=$(awk '$1=="op"{print $2}' op.out)
-if "$B/vaultctl" approve "$OP"; then echo "FAIL: requester approved own op"; exit 1; fi
-OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$OP"
+if "$B/vaultctl" approve -y "$OP"; then echo "FAIL: requester approved own op"; exit 1; fi
+# Without -y, approve asks on the terminal; with none, it signs nothing.
+if OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$OP" < /dev/null; then
+    echo "FAIL: approved without confirmation"; exit 1
+fi
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve -y "$OP"
 printf 'hunter2' | "$B/vaultctl" put app/key
 "$B/vaultctl" enroll web01 > enroll.out
 ID=$(awk '$1=="id"{print $2}' enroll.out); CODE=$(awk '$1=="code"{print $2}' enroll.out)
@@ -80,10 +87,10 @@ if [ "${AGENT_ROOT:-0}" = 1 ]; then
     # As root: hardened, and on OpenBSD pledged/unveiled. The socket takes
     # the directory's group (BSD semantics; on Linux set it with setgid).
     chmod 2770 "$W/run"
-    $SUDO sh -c "nohup $B/vault-agent -H $OPENVAULT_ADDR -N $OPENVAULT_NAME -c $OPENVAULT_CA -d $W/agent -s $W/run/agent.sock run > $W/agent.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $WRAP $B/vault-agent -H $OPENVAULT_ADDR -N $OPENVAULT_NAME -c $OPENVAULT_CA -d $W/agent -s $W/run/agent.sock run > $W/agent.log 2>&1 < /dev/null &"
     AGENT=
 else
-    nohup "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D > agent.log 2>&1 < /dev/null &
+    nohup $WRAP "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D > agent.log 2>&1 < /dev/null &
     AGENT=$!
 fi
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$W/run/agent.sock" ] && break; sleep 0.5; done
@@ -99,8 +106,8 @@ echo "--- delete (two-person; agents drop the name once approved)"
 "$B/vaultctl" delete app/key > del.out
 DOP=$(awk '$1=="op"{print $2}' del.out)
 ./fetch app/key
-OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$DOP"
-if OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$DOP"; then
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve -y "$DOP"
+if OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve -y "$DOP"; then
     echo "FAIL: an operation ran twice"; exit 1
 fi
 sleep 0.5
@@ -114,13 +121,13 @@ echo "--- admins (two-person add and remove; a removed admin is refused at once)
 BOB="env OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key"
 "$B/vaultctl" keygen carol >/dev/null
 "$B/vaultctl" admin add carol carol.spki > add.out
-$BOB "$B/vaultctl" approve "$(awk '$1=="op"{print $2}' add.out)"
+$BOB "$B/vaultctl" approve -y "$(awk '$1=="op"{print $2}' add.out)"
 "$B/vaultctl" admin cert carol > carol.crt
 CAROL="env OPENVAULT_CERT=$W/carol.crt OPENVAULT_KEY=$W/carol.key"
 $CAROL "$B/vaultctl" status
 "$B/vaultctl" admin list
 "$B/vaultctl" admin remove carol > rm.out
-$BOB "$B/vaultctl" approve "$(awk '$1=="op"{print $2}' rm.out)"
+$BOB "$B/vaultctl" approve -y "$(awk '$1=="op"{print $2}' rm.out)"
 if $CAROL "$B/vaultctl" status; then echo "FAIL: removed admin still served"; exit 1; fi
 if "$B/vaultctl" admin remove bob; then echo "FAIL: removal below two admins accepted"; exit 1; fi
 [ -z "$("$B/vaultctl" ops)" ] || { echo "FAIL: operations left pending"; exit 1; }

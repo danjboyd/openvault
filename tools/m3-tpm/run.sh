@@ -77,8 +77,8 @@ P
 "$B/vaultctl" policy policy.conf > op.out
 # Two-person (M3 step 6): alice can't approve her own push; bob can.
 OP=$(awk '$1=="op"{print $2}' op.out)
-if "$B/vaultctl" approve "$OP"; then echo "FAIL: requester approved own op"; exit 1; fi
-OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$OP"
+if "$B/vaultctl" approve -y "$OP"; then echo "FAIL: requester approved own op"; exit 1; fi
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve -y "$OP"
 printf 'hunter2' | "$B/vaultctl" put app/t1
 "$B/vaultctl" ekca ekca.pem
 

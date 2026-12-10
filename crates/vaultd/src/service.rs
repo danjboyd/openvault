@@ -272,6 +272,17 @@ impl<S: Storage> SealedVault<S> {
     }
 }
 
+/// A verified admin signer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminId {
+    /// Name from the certificate.
+    pub name: String,
+    /// SHA-256 of the certificate DER, as the allowlist lists it.
+    pub cert: [u8; 32],
+    /// SHA-256 of the certificate's public key ([`crate::adminsig::cert_key`]).
+    pub key: [u8; 32],
+}
+
 /// A secret read from the vault.
 #[derive(Debug)]
 pub struct Secret {
@@ -352,6 +363,22 @@ impl<S: Storage> Vault<S> {
         msg: &[u8],
         now: u64,
     ) -> Result<String> {
+        self.verify_admin_id(auth, label, msg, now)
+            .map(|id| id.name)
+    }
+
+    /// [`Vault::verify_admin`], returning who signed: name, certificate
+    /// fingerprint and key ID.
+    ///
+    /// # Errors
+    /// As [`Vault::verify_admin`].
+    pub fn verify_admin_id(
+        &mut self,
+        auth: &proto::vault::AdminAuth,
+        label: &str,
+        msg: &[u8],
+        now: u64,
+    ) -> Result<AdminId> {
         self.live()?;
         let ca_cert = self
             .store
@@ -360,10 +387,12 @@ impl<S: Storage> Vault<S> {
         let ca = Ca::from_parts(self.keeper.ca_key_pkcs8(), &ca_cert)?;
         let name = crate::adminsig::verify(ca.cert_der(), auth, label, msg, now)
             .ok_or(ServiceError::AdminAuth)?;
-        if !crate::admins::listed(self, &crate::admins::fingerprint(&auth.cert_der))? {
+        let cert = crate::admins::fingerprint(&auth.cert_der);
+        if !crate::admins::listed(self, &cert)? {
             return Err(ServiceError::AdminAuth);
         }
-        Ok(name)
+        let key = crate::adminsig::cert_key(&auth.cert_der).ok_or(ServiceError::AdminAuth)?;
+        Ok(AdminId { name, cert, key })
     }
 
     /// Fold the log into a new snapshot (spec § Storage format).
@@ -527,6 +556,12 @@ impl<S: Storage> Vault<S> {
     #[must_use]
     pub fn latest_version(&self, name: &SecretName) -> Option<u64> {
         self.ledger.latest(name)
+    }
+
+    /// Whether `name` was ever written, deleted or not.
+    #[must_use]
+    pub fn ever_written(&self, name: &SecretName) -> bool {
+        self.ledger.next_version(name) > 1
     }
 
     /// Issue a 1-hour agent certificate for an enrolled identity key.

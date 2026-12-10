@@ -370,6 +370,9 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
         .write(true)
         .open("/dev/null")
         .map_err(|e| format!("/dev/null: {e}"))?;
+    // Before any spawn: std's exec-error pipe must not take a number
+    // pass_fds overwrites in the child.
+    sandbox::reserve_fds().map_err(|e| format!("reserve descriptors: {e}"))?;
     restrict("parent", dev, sandbox::pledge("stdio rpath proc exec"))?;
     eprintln!(
         "vaultd: listening on {listen}; starting {} (sealed)",

@@ -18,7 +18,7 @@
 //! vaultctl [conn] revoke ID
 //! vaultctl [conn] policy FILE          # push a policy file (two-person, signed)
 //! vaultctl [conn] ops                  # operations waiting for a second admin
-//! vaultctl [conn] approve OPID         # approve one (a different admin)
+//! vaultctl [conn] approve [-y] OPID    # review and approve one (a different admin)
 //! vaultctl [conn] admin list           # listed admins and certificate fingerprints
 //! vaultctl [conn] admin cert NAME      # print NAME's certificate (DER) to stdout
 //! vaultctl [conn] admin add NAME SPKI  # two-person; SPKI from `vaultctl keygen`
@@ -35,8 +35,8 @@
 
 use proto::vault::{
     AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush,
-    AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminPolicyPush, AdminPut,
-    AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
+    AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet, AdminPolicyPush,
+    AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::io::{Read, Write};
@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME"
     );
     ExitCode::from(2)
 }
@@ -264,7 +264,8 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         }
         [cmd] if cmd == "ops" => VaultMsg::AdminOpsPending(AdminSimple { request_id: rid() }),
         [cmd, sub, rest @ ..] if cmd == "admin" => return admin_cmd(&c, sub, rest).map(Some),
-        [cmd, id] if cmd == "approve" => return approve_op(&c, id).map(Some),
+        [cmd, id] if cmd == "approve" => return approve_op(&c, id, false).map(Some),
+        [cmd, y, id] if cmd == "approve" && y == "-y" => return approve_op(&c, id, true).map(Some),
         [cmd, id] if cmd == "revoke" => VaultMsg::AdminEnrollRevoke(AdminById {
             request_id: rid(),
             id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
@@ -424,42 +425,92 @@ fn delete(c: &Conn, name: SecretName) -> Result<VaultMsg, String> {
     }))
 }
 
-/// The second admin's step: show the pending operation and sign its ID and
-/// the review hash of exactly what was shown.
-fn approve_op(c: &Conn, id: &str) -> Result<(), String> {
+/// The second admin's step. vaultctl fetches the pending record, decodes
+/// it itself, shows what it would do, and signs the hash of exactly that
+/// record, after the admin confirms (`-y` skips the question, not the
+/// review). The vault's own summary is shown too, marked as such: for a
+/// policy push it names the secrets whose grants would change.
+fn approve_op(c: &Conn, id: &str, yes: bool) -> Result<(), String> {
+    use vaultd::ops::{Op, Pending, hex32, review_of};
     let op_id = vaultd::pki::parse_hex16(id).ok_or("bad operation ID")?;
     let mut client = connect(c)?;
     let reply = client
-        .call(&VaultMsg::AdminOpsPending(AdminSimple {
+        .call(&VaultMsg::AdminOpGet(AdminOpGet {
             request_id: rid(),
+            op_id,
         }))
         .map_err(|e| e.to_string())?;
-    let VaultMsg::AdminOpList(list) = reply else {
+    let VaultMsg::AdminOpRecord(rec) = reply else {
         return show(reply);
     };
-    let entry = list
-        .entries
-        .iter()
-        .find(|e| e.op_id == op_id)
-        .ok_or("no pending operation with that ID")?;
-    eprintln!(
-        "approving: {} (requested by {})",
-        entry.summary, entry.requested_by
+    let p = Pending::decode(&rec.record).map_err(|_| "the vault sent a malformed record")?;
+    if p.op_id != op_id {
+        return Err("the vault sent another operation's record".into());
+    }
+    let review = review_of(&rec.record);
+    println!("operation {id}");
+    println!(
+        "  requested by {} (key sha256 {})",
+        p.requested_by,
+        hex32(&p.requester_key)
     );
+    println!("  expires at {} (unix)", p.expires_at);
+    match &p.op {
+        Op::Delete(n) => println!("  DELETE {}", n.as_str()),
+        Op::Get { name, version } => println!(
+            "  BREAK-GLASS READ of {} version {} (only {} can read it, once)",
+            name.as_str(),
+            version.map_or_else(|| "latest".to_owned(), |v| v.to_string()),
+            p.requested_by
+        ),
+        Op::AdminAdd { name, spki } => println!(
+            "  ADD ADMIN {name} with key sha256 {}",
+            hex32(&crypto::hash::sha256(spki))
+        ),
+        Op::AdminRemove(name) => println!("  REMOVE ADMIN {name}"),
+        Op::Policy { text, issued_at } => {
+            println!("  REPLACE THE POLICY (signed at {issued_at}) with:");
+            println!("----- policy -----");
+            println!("{}", String::from_utf8_lossy(text));
+            println!("----- end of policy -----");
+        }
+    }
+    println!("  the vault says: {}", rec.summary);
+    if !yes && !confirm()? {
+        return Err("not approved".into());
+    }
     let auth = sign(
         c,
         vaultd::ops::APPROVE_OP_LABEL,
-        &vaultd::ops::approve_op_message(&op_id, &entry.review),
+        &vaultd::ops::approve_op_message(&op_id, &review),
     )?;
     let reply = client
         .call(&VaultMsg::AdminApprove(AdminApproveOp {
             request_id: rid(),
             op_id,
-            review: entry.review,
+            review,
             auth,
         }))
         .map_err(|e| e.to_string())?;
     show(reply)
+}
+
+/// Ask on the terminal; anything but "yes" declines.
+fn confirm() -> Result<bool, String> {
+    use std::io::{BufRead as _, Write as _};
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|e| format!("no terminal to confirm on ({e}); review, then use approve -y"))?;
+    let mut w = &tty;
+    w.write_all(b"approve? type yes: ")
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    std::io::BufReader::new(&tty)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(line.trim() == "yes")
 }
 
 /// A policy push signed with this admin's key, issued now.

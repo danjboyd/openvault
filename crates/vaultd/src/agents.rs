@@ -906,10 +906,10 @@ impl Agents {
         issued_at: u64,
         auth: &AdminAuth,
         now: u64,
-    ) -> Result<(String, Vec<SecretName>), ServiceError> {
+    ) -> Result<(crate::service::AdminId, Vec<SecretName>), ServiceError> {
         // The signature first: the policy process only ever parses
         // admin-signed text.
-        let admin = v.verify_admin(
+        let admin = v.verify_admin_id(
             auth,
             adminsig::POLICY_LABEL,
             &adminsig::policy_message(issued_at, text),

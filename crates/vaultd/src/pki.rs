@@ -381,6 +381,14 @@ pub fn generate_admin_key() -> Result<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>), Pk
     ))
 }
 
+/// The SPKI of a PKCS#8 key from [`generate_admin_key`] (tests).
+#[cfg(test)]
+pub(crate) fn spki_of_key(pkcs8: &[u8]) -> Option<Vec<u8>> {
+    KeyPair::try_from(pkcs8)
+        .ok()
+        .map(|k| k.subject_public_key_info())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

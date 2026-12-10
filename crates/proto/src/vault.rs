@@ -1286,6 +1286,58 @@ impl Message for AdminAdmins {
     }
 }
 
+/// `ADMIN_OP_GET`: fetch one pending operation's record, to review it
+/// before approving.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminOpGet {
+    pub request_id: RequestId,
+    pub op_id: [u8; 16],
+}
+
+impl Message for AdminOpGet {
+    const TYPE: MsgType = MsgType::AdminOpGet;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.op_id);
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            op_id: r.array()?,
+        })
+    }
+}
+
+/// `ADMIN_OP_RECORD`: a pending operation's stored record, which the
+/// approver decodes and hashes itself, and the vault's summary of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminOpRecord {
+    pub request_id: RequestId,
+    pub record: Vec<u8>,
+    pub summary: String,
+}
+
+impl Message for AdminOpRecord {
+    const TYPE: MsgType = MsgType::AdminOpRecord;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_blob(out, &self.record, MAX_PAYLOAD)?;
+        put_string(out, &self.summary)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            record: r.blob(MAX_PAYLOAD)?.to_vec(),
+            summary: r.string()?,
+        })
+    }
+}
+
 /// `ADMIN_STATUS_INFO`: sealed state, role, counter, last scrub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminStatusInfo {
@@ -1597,6 +1649,8 @@ pub enum VaultMsg {
     AdminEnrollList(AdminEnrollList),
     AdminOpList(AdminOpList),
     AdminAdmins(AdminAdmins),
+    AdminOpGet(AdminOpGet),
+    AdminOpRecord(AdminOpRecord),
     AdminAuditEntries(AdminAuditEntries),
 }
 
@@ -1651,6 +1705,8 @@ impl VaultMsg {
             Self::AdminEnrollList(_) => MsgType::AdminEnrollList,
             Self::AdminOpList(_) => MsgType::AdminOpList,
             Self::AdminAdmins(_) => MsgType::AdminAdmins,
+            Self::AdminOpGet(_) => MsgType::AdminOpGet,
+            Self::AdminOpRecord(_) => MsgType::AdminOpRecord,
             Self::AdminAuditEntries(_) => MsgType::AdminAuditEntries,
         }
     }
@@ -1702,6 +1758,8 @@ impl VaultMsg {
             Self::AdminEnrollList(m) => &m.request_id,
             Self::AdminOpList(m) => &m.request_id,
             Self::AdminAdmins(m) => &m.request_id,
+            Self::AdminOpGet(m) => &m.request_id,
+            Self::AdminOpRecord(m) => &m.request_id,
             Self::AdminAdminAdd(m) => &m.request_id,
             Self::AdminAdminRemove(m) => &m.request_id,
             Self::AdminAuditEntries(m) => &m.request_id,
@@ -1764,6 +1822,8 @@ impl VaultMsg {
             Self::AdminEnrollList(m) => m.encode_body(out),
             Self::AdminOpList(m) => m.encode_body(out),
             Self::AdminAdmins(m) => m.encode_body(out),
+            Self::AdminOpGet(m) => m.encode_body(out),
+            Self::AdminOpRecord(m) => m.encode_body(out),
             Self::AdminAdminAdd(m) => m.encode_body(out),
             Self::AdminAdminRemove(m) => m.encode_body(out),
             Self::AdminAuditEntries(m) => m.encode_body(out),
@@ -1840,6 +1900,8 @@ impl VaultMsg {
             MsgType::AdminEnrollList => Self::AdminEnrollList(AdminEnrollList::decode(payload)?),
             MsgType::AdminOpList => Self::AdminOpList(AdminOpList::decode(payload)?),
             MsgType::AdminAdmins => Self::AdminAdmins(AdminAdmins::decode(payload)?),
+            MsgType::AdminOpGet => Self::AdminOpGet(AdminOpGet::decode(payload)?),
+            MsgType::AdminOpRecord => Self::AdminOpRecord(AdminOpRecord::decode(payload)?),
             MsgType::AdminAuditEntries => {
                 Self::AdminAuditEntries(AdminAuditEntries::decode(payload)?)
             }
@@ -2145,6 +2207,15 @@ mod tests {
                     fingerprint: [5; 32],
                     cert_der: vec![2; 300],
                 }],
+            }),
+            VaultMsg::AdminOpGet(AdminOpGet {
+                request_id: RID,
+                op_id: [4; 16],
+            }),
+            VaultMsg::AdminOpRecord(AdminOpRecord {
+                request_id: RID,
+                record: vec![2, 3, 4],
+                summary: "delete db/pw".into(),
             }),
         ]
     }

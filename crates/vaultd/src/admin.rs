@@ -138,6 +138,7 @@ impl<S: Storage> State<S> {
             VaultMsg::AdminDelete(_)
                 | VaultMsg::AdminPolicyPush(_)
                 | VaultMsg::AdminOpsPending(_)
+                | VaultMsg::AdminOpGet(_)
                 | VaultMsg::AdminApprove(_)
                 | VaultMsg::AdminAdminAdd(_)
                 | VaultMsg::AdminAdminRemove(_)
@@ -274,6 +275,15 @@ impl<S: Storage> State<S> {
                     VaultMsg::AdminOpList(AdminOpList {
                         request_id: rid,
                         entries,
+                    })
+                })
+            }),
+            VaultMsg::AdminOpGet(m) => self.with_vault(rid, |v, a| {
+                ops::record(a, v, &m.op_id, now).map(|(record, summary)| {
+                    VaultMsg::AdminOpRecord(proto::vault::AdminOpRecord {
+                        request_id: rid,
+                        record,
+                        summary,
                     })
                 })
             }),
@@ -544,6 +554,7 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         VaultMsg::AdminEnrollApprove(x) => x.request_id,
         VaultMsg::AdminEnrollRevoke(x) => x.request_id,
         VaultMsg::AdminApprove(x) => x.request_id,
+        VaultMsg::AdminOpGet(x) => x.request_id,
         VaultMsg::AdminAdminAdd(x) => x.request_id,
         VaultMsg::AdminAdminRemove(x) => x.request_id,
         VaultMsg::AdminEnrollMigrate(x) => x.request_id,

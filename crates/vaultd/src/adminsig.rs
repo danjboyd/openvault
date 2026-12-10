@@ -149,6 +149,17 @@ pub fn verify(
     Some(name)
 }
 
+/// An admin's key identity: SHA-256 of the SPKI in their certificate. The
+/// same key under two names, or in two certificates, has one key ID.
+#[must_use]
+pub fn cert_key(cert_der: &[u8]) -> Option<[u8; 32]> {
+    let der = CertificateDer::from(cert_der);
+    let cert = webpki::EndEntityCert::try_from(&der).ok()?;
+    Some(crypto::hash::sha256(
+        cert.subject_public_key_info().as_ref(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

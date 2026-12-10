@@ -285,9 +285,34 @@ pub fn user_name(uid: u32) -> Result<String, Error> {
 /// Most extra descriptors [`pass_fds`] passes.
 pub const MAX_EXTRA_FDS: usize = 4;
 
+/// Keep descriptors 3 to `3 + MAX_EXTRA_FDS - 1` open in this process
+/// (on `/dev/null`, close-on-exec, where nothing else holds them), so
+/// that nothing `Command::spawn` creates, such as its exec-error pipe,
+/// can land on a number [`pass_fds`] overwrites in the child. Call once,
+/// before the first spawn, in a process that uses [`pass_fds`].
+///
+/// # Errors
+/// [`Error::NoFd`] if `/dev/null` can't be opened.
+#[cfg(unix)]
+pub fn reserve_fds() -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+    let top = 3 + i32::try_from(MAX_EXTRA_FDS).map_err(|_| Error::NoFd)?;
+    loop {
+        // open() returns the lowest free number: once it is past the
+        // range, every number in it is taken.
+        let f = std::fs::File::open("/dev/null").map_err(|_| Error::NoFd)?;
+        if f.as_raw_fd() >= top {
+            return Ok(());
+        }
+        // Held for the life of the process (std opens it close-on-exec).
+        std::mem::forget(f);
+    }
+}
+
 /// Arrange for `fds` to be descriptors 3, 4, … in the process `cmd`
 /// starts (privsep channels after standard input and output). The
-/// parent's copies close when `cmd` is dropped.
+/// parent's copies close when `cmd` is dropped. Call [`reserve_fds`] once
+/// first.
 ///
 /// # Errors
 /// [`Error::NoFd`] for more than [`MAX_EXTRA_FDS`].

@@ -277,6 +277,63 @@ vault-agent, the Linux half of `crates/sandbox`, as the spec's process
 table lists them. Each process's allowlist is tested by a child that
 attempts one forbidden call and must be killed.
 
+Design (written 2026-12-10, before the code; syscall lists taken from
+`strace -f` of the M2 smoke, every vaultd process):
+
+* **Same call sites as OpenBSD.** On Linux `sandbox::pledge(promises)`
+  installs a seccomp filter built from the same promise names, and
+  `sandbox::unveil` + `unveil_lock` build a Landlock ruleset. privsep and
+  the agent keep one restriction per process, written once. This is an
+  approximation of pledge, not a port: argument checks only where they
+  matter (below), and paths are Landlock's job.
+* **No new dependency.** The filter is classic BPF built in
+  `crates/sandbox/src/linux.rs` (about 30 instructions of codegen), and
+  Landlock is three syscalls through `libc`. seccompiler and the landlock
+  crate would add code to audit for little gain.
+* **Filter shape:** check the architecture (x86_64 or aarch64; anything
+  else, and x32 syscall numbers, kill); then per promise an allowlist of
+  syscall numbers. Default action `SECCOMP_RET_KILL_PROCESS`, as pledge
+  kills. Two exceptions: `clone3` returns `ENOSYS` (its flags are in
+  memory BPF can't read; glibc then uses `clone`, whose flags are
+  checked), and path calls a promise doesn't cover (`openat`,
+  `newfstatat`, `statx`, ...) return `EACCES`, so library probes such as
+  aws-lc's `/dev/sysgenid` check fail quietly instead of killing the
+  keeper.
+* **Argument checks:** `clone` must have `CLONE_THREAD` unless `proc`;
+  `mmap`/`mprotect` never with `PROT_EXEC` (a W^X stand-in, and
+  `PR_SET_MDWE` where the kernel has it); `prctl` only `PR_SET_NAME`;
+  `socket` only `AF_UNIX` (`unix`) or `AF_INET`/`AF_INET6` (`inet`);
+  `openat` read-only unless `wpath`, no `O_CREAT` unless `cpath`;
+  `tgkill` only to our own process.
+* **Inheritance.** A seccomp filter survives exec and stacks, so the
+  parent's filter must allow what its children need: `pledge` takes
+  OpenBSD's `execpromises` and on Linux allows the union, plus the
+  dynamic loader's calls when `exec` is promised. Children then install
+  their own, narrower filter, which the kernel ANDs with the parent's.
+  Landlock stacks the same way: the parent unveils `/` read/execute and
+  its data directory read/write/create, so no vaultd process can write
+  outside it.
+* **Per process** (spec's table): store: `stdio rpath wpath cpath flock`,
+  Landlock to the data directory; keeper, attest, policy: `stdio`, empty
+  Landlock (no filesystem at all); frontend: `stdio inet` (accepted
+  sockets only, no `socket`/`connect`), empty Landlock; parent: `stdio
+  rpath proc exec` with the children's union as execpromises.
+  `NO_NEW_PRIVS` is set first, and the filter is synchronised to every
+  thread (`SECCOMP_FILTER_FLAG_TSYNC`). Landlock binds only the calling
+  thread, so each child now confines itself before it starts any thread
+  (the parent-watch thread moves after `restrict`).
+* **Fail closed.** No seccomp or no Landlock (kernel < 5.13, or disabled)
+  is `Unsupported`, and vaultd refuses to serve without `-D`, as before.
+  The Linux smoke then runs without `SMOKE_DEV`.
+* **Tests:** for each vaultd process, a re-executed test child applies
+  that process's restriction and makes one forbidden call (`socket` for
+  the keeper, attest, policy and store; `openat` of a file for the
+  frontend; `ptrace` for the parent) and must die of `SIGSYS`; the store
+  child must get `EACCES` opening a file outside its directory.
+* **vault-agent** second, in the same step: its promises (`stdio inet
+  dns unix getpw`, plus the TPM device and `/proc` for caller
+  identification) get their own trace before their allowlist is written.
+
 ## Step 2–4 protocol details (written before the code, 2026-12-10)
 
 Order of work: steps 2 and 4 run in the keeper first, as M2's enrollment

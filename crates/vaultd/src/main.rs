@@ -95,7 +95,7 @@ fn init(o: &Opts) -> Result<(), String> {
     if !o.admins.is_empty() && o.out.is_none() {
         return Err("-a needs -o OUTDIR for the admin certificates".into());
     }
-    // Two-person operations tell admins apart by name (DECISIONS N23).
+    // Two-person operations tell admins apart by name and key (N23, N24).
     let mut seen = std::collections::BTreeSet::new();
     if let Some((dup, _)) = o.admins.iter().find(|(name, _)| !seen.insert(name)) {
         return Err(format!("admin name {dup:?} given twice"));
@@ -114,6 +114,11 @@ fn init(o: &Opts) -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", p.display()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // ... and by key: one key under two names would be one person.
+    let mut keys = std::collections::BTreeSet::new();
+    if let Some((dup, _)) = spkis.iter().find(|(_, b)| !keys.insert(b.clone())) {
+        return Err(format!("admin {dup:?} has the same key as another admin"));
+    }
     // The ceremony holds RK, MK and the shares: no core dumps, no swap.
     privsep::harden("init", o.dev)?;
     let t = now();

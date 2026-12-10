@@ -27,6 +27,15 @@ impl Admin {
         Self { key, cert }
     }
 
+    /// Another name for the same key.
+    fn alias(&self, v: &mut Vault, name: &str) -> Self {
+        let spki = crate::pki::spki_of_key(&self.key).unwrap();
+        Self {
+            key: self.key.clone(),
+            cert: v.issue_admin(name, &spki, NOW).unwrap(),
+        }
+    }
+
     fn sign(&self, label: &str, msg: &[u8]) -> AdminAuth {
         crate::adminsig::sign(&self.key, &self.cert, label, msg).unwrap()
     }
@@ -220,6 +229,8 @@ fn pending_record_round_trips_and_rejects_junk() {
     let p = Pending {
         op_id: [3; 16],
         requested_by: "alice".into(),
+        requester_cert: [4; 32],
+        requester_key: [5; 32],
         expires_at: 9,
         approved_by: Some("bob".into()),
         op: Op::Policy {
@@ -231,7 +242,7 @@ fn pending_record_round_trips_and_rejects_junk() {
     assert_eq!(Pending::decode(&b).unwrap(), p);
     assert!(Pending::decode(b.get(..b.len() - 1).unwrap()).is_err());
     let mut v2 = b.clone();
-    v2[0] = 2;
+    v2[0] = 1;
     assert!(Pending::decode(&v2).is_err());
     let mut extra = b;
     extra.push(0);
@@ -386,7 +397,7 @@ fn admins_are_added_and_removed_two_person() {
     // Carol asks for something, then is removed (alice and bob): her
     // signatures stop working at once and her pending request can't be
     // approved.
-    let (carols, _) = carol.delete(&mut a, &mut v, "x", NOW).unwrap();
+    let (carols, _) = carol.delete(&mut a, &mut v, "x", NOW + 1).unwrap();
     let id = ask(&mut a, &mut v, &alice, Op::AdminRemove("carol".into())).unwrap();
     assert_eq!(bob.approve(&mut a, &mut v, &id, NOW), Ok(Done::Admins));
     assert_eq!(admins::load(&mut v).unwrap().unwrap().len(), 2);
@@ -399,5 +410,181 @@ fn admins_are_added_and_removed_two_person() {
         Err(ServiceError::AdminAuth)
     );
     assert!(v.get(&n("x"), None).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_key_under_two_names_is_one_admin() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let alice2 = alice.alias(&mut v, "alice2");
+    let bob = Admin::new(&mut v, "bob");
+    v.put(&n("db/pw"), b"x", [0; 32], NOW).unwrap();
+    // Without a list both certificates verify, but they are one key.
+    let (id, _) = alice.delete(&mut a, &mut v, "db/pw", NOW).unwrap();
+    assert_eq!(
+        alice2.approve(&mut a, &mut v, &id, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    // The list refuses one key under two names, at init and at add.
+    let both = [
+        ("alice".to_string(), alice.cert.clone()),
+        ("alice2".to_string(), alice2.cert.clone()),
+    ];
+    assert_eq!(
+        admins::create(&mut v, &both, NOW).err(),
+        Some(ServiceError::Policy)
+    );
+    admins::create(
+        &mut v,
+        &[
+            ("alice".into(), alice.cert.clone()),
+            ("bob".into(), bob.cert.clone()),
+        ],
+        NOW,
+    )
+    .unwrap();
+    let spki = crate::pki::spki_of_key(&alice.key).unwrap();
+    assert_eq!(
+        ask(
+            &mut a,
+            &mut v,
+            &bob,
+            Op::AdminAdd {
+                name: "alice2".into(),
+                spki
+            }
+        )
+        .err(),
+        Some(ServiceError::Policy)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replays_and_floods_are_refused() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    for i in 0..=MAX_PENDING_PER_ADMIN {
+        v.put(&n(&format!("s/{i}")), b"x", [0; 32], NOW).unwrap();
+    }
+    // The same signed request twice: one record.
+    let op = Op::Delete(n("s/0"));
+    let auth = op_auth(&alice, &op);
+    let (id, _) = request(&mut a, &mut v, op.clone(), NOW, &auth, NOW).unwrap();
+    assert_eq!(
+        request(&mut a, &mut v, op.clone(), NOW, &auth, NOW).err(),
+        Some(ServiceError::Policy)
+    );
+    // Still refused once it has been approved and run.
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &id, NOW),
+        Ok(Done::Deleted(n("s/0")))
+    );
+    v.put(&n("s/0"), b"again", [0; 32], NOW).unwrap();
+    assert_eq!(
+        request(&mut a, &mut v, op, NOW, &auth, NOW).err(),
+        Some(ServiceError::Policy)
+    );
+    // At most MAX_PENDING_PER_ADMIN pending per admin; others unaffected.
+    for i in 1..=MAX_PENDING_PER_ADMIN {
+        alice
+            .delete(&mut a, &mut v, &format!("s/{i}"), NOW)
+            .unwrap();
+    }
+    assert_eq!(
+        alice.delete(&mut a, &mut v, "s/0", NOW + 1).err(),
+        Some(ServiceError::Policy)
+    );
+    assert!(bob.delete(&mut a, &mut v, "s/0", NOW).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_approver_reviews_the_record_itself() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    v.put(&n("db/pw"), b"one", [0; 32], NOW).unwrap();
+    v.put(&n("db/pw"), b"two", [0; 32], NOW).unwrap();
+    // A read of "latest" is pinned to the version current at request.
+    let id = ask(
+        &mut a,
+        &mut v,
+        &alice,
+        Op::Get {
+            name: n("db/pw"),
+            version: None,
+        },
+    )
+    .unwrap();
+    let (rec, summary) = record(&mut a, &mut v, &id, NOW).unwrap();
+    let p = Pending::decode(&rec).unwrap();
+    assert_eq!(p.op_id, id);
+    assert_eq!(
+        p.op,
+        Op::Get {
+            name: n("db/pw"),
+            version: Some(2)
+        }
+    );
+    assert_eq!(p.requested_by, "alice");
+    assert!(summary.contains("version 2"), "{summary}");
+    // The hash the approver computes is the one the vault checks.
+    let listed = pending(&mut a, &mut v, NOW).unwrap();
+    assert_eq!(listed[0].review, review_of(&rec));
+    // Unknown and lapsed operations have no record.
+    assert_eq!(
+        record(&mut a, &mut v, &[9; 16], NOW).err(),
+        Some(ServiceError::NotFound)
+    );
+    assert_eq!(
+        record(&mut a, &mut v, &id, NOW + OP_SECS).err(),
+        Some(ServiceError::NotFound)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_removed_admins_requests_stay_dead_if_the_name_returns() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    let carol = Admin::new(&mut v, "carol");
+    admins::create(
+        &mut v,
+        &[
+            ("alice".into(), alice.cert.clone()),
+            ("bob".into(), bob.cert.clone()),
+            ("carol".into(), carol.cert.clone()),
+        ],
+        NOW,
+    )
+    .unwrap();
+    v.put(&n("db/pw"), b"x", [0; 32], NOW).unwrap();
+    let (old, _) = carol.delete(&mut a, &mut v, "db/pw", NOW).unwrap();
+    let rm = ask(&mut a, &mut v, &alice, Op::AdminRemove("carol".into())).unwrap();
+    assert_eq!(bob.approve(&mut a, &mut v, &rm, NOW), Ok(Done::Admins));
+    // A different person is added under the old name.
+    let (_k, spki) = crate::pki::generate_admin_key().unwrap();
+    let add = ask(
+        &mut a,
+        &mut v,
+        &alice,
+        Op::AdminAdd {
+            name: "carol".into(),
+            spki,
+        },
+    )
+    .unwrap();
+    assert_eq!(bob.approve(&mut a, &mut v, &add, NOW), Ok(Done::Admins));
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &old, NOW),
+        Err(ServiceError::AdminAuth)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
