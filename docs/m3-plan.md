@@ -161,7 +161,7 @@ Tests: the IPC answers match the in-process evaluator; a dead channel
 denies; a push whose store write fails leaves the keeper reloading; the
 M2 smoke and m3-tpm runs pass with five children.
 
-### 6. Two-person approvals (delete and policy push done 2026-12-10, DECISIONS N23; break-glass `get` next; design written before the code)
+### 6. Two-person approvals (done 2026-12-10, DECISIONS N23; design written before the code)
 
 Spec: "the first admin creates a pending operation with an ID; a second,
 different admin runs `vaultctl approve <id>` within 24 hours." Both steps

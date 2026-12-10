@@ -702,6 +702,12 @@ pub struct AdminGet {
     pub request_id: RequestId,
     pub name: SecretName,
     pub version: Option<u64>,
+    /// Absent: ask for a break-glass read (two-person). Present: collect
+    /// the approved read with this operation ID (the asking admin, once).
+    pub op_id: Option<[u8; 16]>,
+    /// When the admin signed it (Unix seconds).
+    pub issued_at: u64,
+    pub auth: AdminAuth,
 }
 
 impl Message for AdminGet {
@@ -711,7 +717,15 @@ impl Message for AdminGet {
         out.extend_from_slice(&self.request_id);
         self.name.write(out)?;
         put_opt_u64(out, self.version);
-        Ok(())
+        match &self.op_id {
+            Some(id) => {
+                put_bool(out, true);
+                out.extend_from_slice(id);
+            }
+            None => put_bool(out, false),
+        }
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -719,6 +733,9 @@ impl Message for AdminGet {
             request_id: read_rid(r)?,
             name: SecretName::read(r)?,
             version: r.opt_u64()?,
+            op_id: if r.bool()? { Some(r.array()?) } else { None },
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
         })
     }
 }
@@ -1841,6 +1858,12 @@ mod tests {
                 request_id: RID,
                 name: name("x"),
                 version: None,
+                op_id: Some([3; 16]),
+                issued_at: 1_800_000_000,
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 64],
+                },
             }),
             VaultMsg::AdminPolicyPush(AdminPolicyPush {
                 request_id: RID,

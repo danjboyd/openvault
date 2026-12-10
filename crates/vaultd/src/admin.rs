@@ -156,16 +156,8 @@ impl<S: Storage> State<S> {
                     _ => err(m.request_id, ErrorCode::SEALED),
                 }
             }
-            VaultMsg::AdminGet(m) => self.with_vault(rid, |v, _| {
-                v.get(&m.name, m.version).map(|s| {
-                    VaultMsg::AdminSecretValue(AdminSecretValue {
-                        request_id: m.request_id,
-                        name: m.name.clone(),
-                        version: s.version,
-                        value: SecretBytes::from_slice(s.value.as_slice()),
-                    })
-                })
-            }),
+            // Break-glass reads are two-person too.
+            VaultMsg::AdminGet(m) => self.two_person(VaultMsg::AdminGet(m), now, &mut pushes),
             VaultMsg::AdminList(m) if is_reserved(&m.prefix) => {
                 VaultMsg::AdminListResult(AdminListResult {
                     request_id: rid,
@@ -228,6 +220,23 @@ impl<S: Storage> State<S> {
                 };
                 ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
             }),
+            VaultMsg::AdminGet(m) => self.with_vault(rid, |v, a| match m.op_id {
+                None => {
+                    let op = Op::Get {
+                        name: m.name.clone(),
+                        version: m.version,
+                    };
+                    ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
+                }
+                Some(id) => ops::collect(v, &id, &m.name, m.issued_at, &m.auth, now).map(|s| {
+                    VaultMsg::AdminSecretValue(AdminSecretValue {
+                        request_id: rid,
+                        name: m.name.clone(),
+                        version: s.version,
+                        value: SecretBytes::from_slice(s.value.as_slice()),
+                    })
+                }),
+            }),
             VaultMsg::AdminOpsPending(_) => self.with_vault(rid, |v, a| {
                 ops::pending(a, v, now).map(|entries| {
                     VaultMsg::AdminOpList(AdminOpList {
@@ -248,7 +257,7 @@ impl<S: Storage> State<S> {
                         pushes.extend(invalidate_pushes(core::slice::from_ref(&name)));
                     }
                     Some(Done::Policy(changed)) => pushes.extend(invalidate_pushes(&changed)),
-                    None => {}
+                    Some(Done::Released) | None => {}
                 }
                 r
             }
@@ -525,9 +534,17 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one end-to-end scenario")]
     fn sealed_refuses_then_unseals_then_serves() {
         let dir = tmp();
-        let (shares, v) = service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+        let (shares, mut v) =
+            service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+        let admin = |v: &mut Vault<Store>, who: &str| {
+            let (key, spki) = crate::pki::generate_admin_key().unwrap();
+            (v.issue_admin(who, &spki, 1).unwrap(), key)
+        };
+        let (acert, akey) = admin(&mut v, "alice");
+        let (bcert, bkey) = admin(&mut v, "bob");
         drop(v);
         let mut st = State::Sealed(SealedVault::open(&dir).unwrap(), Agents::new());
         let name = SecretName::new("a/b").unwrap();
@@ -561,10 +578,20 @@ mod tests {
         assert!(st.is_unsealed());
 
         assert!(matches!(st.handle("alice", put(), 3), VaultMsg::AdminOk(_)));
+        let op = Op::Get {
+            name: name.clone(),
+            version: None,
+        }
+        .encode()
+        .unwrap();
         let get = VaultMsg::AdminGet(AdminGet {
             request_id: [3; 16],
             name: name.clone(),
             version: None,
+            op_id: None,
+            issued_at: 4,
+            auth: crate::adminsig::sign(&akey, &acert, ops::OP_LABEL, &ops::op_message(4, &op))
+                .unwrap(),
         });
         // Off by default: denied until enabled.
         assert!(
@@ -573,12 +600,64 @@ mod tests {
         if let State::Unsealed(v, _) = &mut st {
             v.set_admin_get(true);
         }
-        match st.handle("alice", get, 4) {
+        // Enabled, a read is two-person: alice asks, bob approves, and only
+        // alice can collect it, once.
+        let VaultMsg::AdminPendingOp(p) = st.handle("alice", get, 4) else {
+            panic!("break-glass read is not pending");
+        };
+        let VaultMsg::AdminOpList(l) = st.handle(
+            "bob",
+            VaultMsg::AdminOpsPending(AdminSimple {
+                request_id: [5; 16],
+            }),
+            4,
+        ) else {
+            panic!("no list");
+        };
+        let review = l.entries[0].review;
+        let approve = VaultMsg::AdminApprove(proto::vault::AdminApproveOp {
+            request_id: [5; 16],
+            op_id: p.op_id,
+            review,
+            auth: crate::adminsig::sign(
+                &bkey,
+                &bcert,
+                ops::APPROVE_OP_LABEL,
+                &ops::approve_op_message(&p.op_id, &review),
+            )
+            .unwrap(),
+        });
+        assert!(matches!(st.handle("bob", approve, 4), VaultMsg::AdminOk(_)));
+        let collect = |cert: &[u8], key: &[u8]| {
+            VaultMsg::AdminGet(AdminGet {
+                request_id: [6; 16],
+                name: name.clone(),
+                version: None,
+                op_id: Some(p.op_id),
+                issued_at: 4,
+                auth: crate::adminsig::sign(
+                    key,
+                    cert,
+                    ops::COLLECT_LABEL,
+                    &ops::collect_message(&p.op_id, 4),
+                )
+                .unwrap(),
+            })
+        };
+        assert!(matches!(
+            st.handle("bob", collect(&bcert, &bkey), 4),
+            VaultMsg::Error(e) if e.code == ErrorCode::DENIED
+        ));
+        match st.handle("alice", collect(&acert, &akey), 4) {
             VaultMsg::AdminSecretValue(s) => {
                 assert_eq!((s.version, s.value.expose()), (1, &b"v"[..]));
             }
             other => panic!("{other:?}"),
         }
+        assert!(matches!(
+            st.handle("alice", collect(&acert, &akey), 4),
+            VaultMsg::Error(e) if e.code == ErrorCode::NOT_FOUND
+        ));
         let backup = VaultMsg::AdminBackupNow(AdminSimple {
             request_id: [4; 16],
         });

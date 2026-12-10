@@ -686,7 +686,7 @@ mod tests {
     use crate::admin::State;
     use crate::pki::{Ca, generate_admin_key};
     use crate::service;
-    use proto::vault::{AdminGet, AdminPut, AdminSimple};
+    use proto::vault::{AdminPut, AdminSimple};
     use proto::{SecretBytes, SecretName};
     use std::net::TcpListener;
 
@@ -736,13 +736,16 @@ mod tests {
             value: SecretBytes::from_slice(b"s3cret"),
         });
         assert!(matches!(c.call(&put).unwrap(), VaultMsg::AdminOk(_)));
-        let get = VaultMsg::AdminGet(AdminGet {
+        let list = VaultMsg::AdminList(proto::vault::AdminList {
             request_id: [2; 16],
-            name,
-            version: None,
+            prefix: "svc/".into(),
+            after: None,
         });
-        match c.call(&get).unwrap() {
-            VaultMsg::AdminSecretValue(v) => assert_eq!(v.value.expose(), b"s3cret"),
+        match c.call(&list).unwrap() {
+            VaultMsg::AdminListResult(l) => {
+                assert_eq!(l.entries.len(), 1);
+                assert_eq!(l.entries[0].name, name);
+            }
             other => panic!("{other:?}"),
         }
         let status = VaultMsg::AdminStatus(AdminSimple {

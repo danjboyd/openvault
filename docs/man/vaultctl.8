@@ -30,7 +30,8 @@ The connection options may instead come from
 and
 .Ev OPENVAULT_KEY .
 .Pp
-Deleting a secret and pushing a policy are two-person operations: the
+Deleting a secret, pushing a policy and a break-glass read are two-person
+operations: the
 command prints an operation ID, and nothing happens until a different
 administrator runs
 .Cm approve
@@ -61,8 +62,13 @@ As
 .Cm put ,
 and tell every connected agent to drop its cached copy.
 .It Cm get Ar name Op Ar version
-Print a secret; only if the vault runs with
+Ask for a break-glass read of a secret
+.Pq two-person ;
+only if the vault runs with
 .Fl g .
+.It Cm get Fl -op Ar opid name
+Once a second administrator has approved it, print the secret.
+Only the administrator who asked can, and only once.
 .It Cm delete Ar name
 Ask to delete a secret
 .Pq two-person .

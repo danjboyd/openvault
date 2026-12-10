@@ -5,7 +5,8 @@
 //! vaultctl [conn] status
 //! vaultctl [conn] unseal               # reads one share (hex) from stdin
 //! vaultctl [conn] put NAME             # reads the value from stdin
-//! vaultctl [conn] get NAME [VERSION]
+//! vaultctl [conn] get NAME [VERSION]   # break-glass (-g), two-person: prints an op ID
+//! vaultctl [conn] get --op OPID NAME   # once approved, the asking admin reads it
 //! vaultctl [conn] delete NAME          # two-person: prints an operation ID
 //! vaultctl [conn] list [PREFIX]
 //! vaultctl [conn] rotate NAME          # like put; agents drop cached copies
@@ -42,7 +43,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve OPID"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve OPID"
     );
     ExitCode::from(2)
 }
@@ -228,14 +229,14 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             name: name(n)?,
             value: SecretBytes::from_slice(&read_stdin()?),
         }),
-        [cmd, n, rest @ ..] if cmd == "get" && rest.len() <= 1 => VaultMsg::AdminGet(AdminGet {
-            request_id: rid(),
-            name: name(n)?,
-            version: match rest.first() {
+        [cmd, flag, id, n] if cmd == "get" && flag == "--op" => collect(&c, id, name(n)?)?,
+        [cmd, n, rest @ ..] if cmd == "get" && rest.len() <= 1 => {
+            let version = match rest.first() {
                 Some(v) => Some(v.parse().map_err(|_| "bad version")?),
                 None => None,
-            },
-        }),
+            };
+            get(&c, name(n)?, version)?
+        }
         [cmd, n] if cmd == "rotate" => VaultMsg::AdminRotate(AdminPut {
             request_id: rid(),
             name: name(n)?,
@@ -282,6 +283,50 @@ fn now() -> Result<u64, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs())
+}
+
+/// A break-glass read request, signed, issued now. It waits for a second
+/// admin; then this admin collects it with [`collect`].
+fn get(c: &Conn, name: SecretName, version: Option<u64>) -> Result<VaultMsg, String> {
+    let issued_at = now()?;
+    let op = vaultd::ops::Op::Get {
+        name: name.clone(),
+        version,
+    }
+    .encode()
+    .map_err(|e| e.to_string())?;
+    let auth = sign(
+        c,
+        vaultd::ops::OP_LABEL,
+        &vaultd::ops::op_message(issued_at, &op),
+    )?;
+    Ok(VaultMsg::AdminGet(AdminGet {
+        request_id: rid(),
+        name,
+        version,
+        op_id: None,
+        issued_at,
+        auth,
+    }))
+}
+
+/// Collect an approved break-glass read (only the admin who asked, once).
+fn collect(c: &Conn, id: &str, name: SecretName) -> Result<VaultMsg, String> {
+    let op_id = vaultd::pki::parse_hex16(id).ok_or("bad operation ID")?;
+    let issued_at = now()?;
+    let auth = sign(
+        c,
+        vaultd::ops::COLLECT_LABEL,
+        &vaultd::ops::collect_message(&op_id, issued_at),
+    )?;
+    Ok(VaultMsg::AdminGet(AdminGet {
+        request_id: rid(),
+        name,
+        version: None,
+        op_id: Some(op_id),
+        issued_at,
+        auth,
+    }))
 }
 
 /// A delete request signed with this admin's key, issued now. It waits for

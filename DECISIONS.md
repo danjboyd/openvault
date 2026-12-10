@@ -467,5 +467,10 @@ behind its seam until the owner decides otherwise.
      `approve OPID` is the second admin's step, and `ops` lists what is
      pending. Enrollment approval stays one admin (the spec: "per
      config"), until a config file exists.
-  6. Still to do in this step: break-glass `get` (`-g`), which today is
-     one admin.
+  6. Break-glass `get` (only with `-g`) is two-person too. Approval does
+     not run it: it marks the record, and the admin who asked collects
+     the value once with a signed `get --op OPID NAME` (label
+     `admin-collect`, over the ID and a fresh issue time), which deletes
+     the record before the value leaves. The approver never sees the
+     value through this path. Until #11617's sealing exists, the frontend
+     still sees it in transit (N16).

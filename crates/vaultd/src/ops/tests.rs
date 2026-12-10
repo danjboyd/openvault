@@ -221,6 +221,7 @@ fn pending_record_round_trips_and_rejects_junk() {
         op_id: [3; 16],
         requested_by: "alice".into(),
         expires_at: 9,
+        approved_by: Some("bob".into()),
         op: Op::Policy {
             text: b"x".to_vec(),
             issued_at: 7,
@@ -235,4 +236,64 @@ fn pending_record_round_trips_and_rejects_junk() {
     let mut extra = b;
     extra.push(0);
     assert!(Pending::decode(&extra).is_err());
+}
+
+#[test]
+fn break_glass_read_is_released_to_the_asker_once() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    v.put(&n("db/pw"), b"hunter2", [0; 32], NOW).unwrap();
+    let ask = |a: &mut Agents, v: &mut Vault| {
+        let op = Op::Get {
+            name: n("db/pw"),
+            version: None,
+        };
+        let auth = alice.sign(OP_LABEL, &op_message(NOW, &op.encode().unwrap()));
+        request(a, v, op, NOW, &auth, NOW)
+    };
+    let collect_as = |who: &Admin, v: &mut Vault, id: &[u8; 16], name: &str| {
+        let auth = who.sign(COLLECT_LABEL, &collect_message(id, NOW));
+        collect(v, id, &n(name), NOW, &auth, NOW)
+    };
+    let (id, _) = ask(&mut a, &mut v).unwrap();
+    // Not before approval.
+    assert_eq!(
+        collect_as(&alice, &mut v, &id, "db/pw").err(),
+        Some(ServiceError::NotFound)
+    );
+    assert_eq!(
+        alice.approve(&mut a, &mut v, &id, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    assert_eq!(bob.approve(&mut a, &mut v, &id, NOW), Ok(Done::Released));
+    // Approved once; listed as waiting for alice.
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &id, NOW),
+        Err(ServiceError::NotFound)
+    );
+    let list = pending(&mut a, &mut v, NOW).unwrap();
+    assert!(
+        list[0]
+            .summary
+            .contains("approved by bob; waiting for alice")
+    );
+    // Only alice, only for that secret, only once.
+    assert_eq!(
+        collect_as(&bob, &mut v, &id, "db/pw").err(),
+        Some(ServiceError::AdminAuth)
+    );
+    assert_eq!(
+        collect_as(&alice, &mut v, &id, "db/other").err(),
+        Some(ServiceError::NotFound)
+    );
+    let s = collect_as(&alice, &mut v, &id, "db/pw").unwrap();
+    assert_eq!(s.value.as_slice(), b"hunter2");
+    assert_eq!(
+        collect_as(&alice, &mut v, &id, "db/pw").err(),
+        Some(ServiceError::NotFound)
+    );
+    assert!(pending(&mut a, &mut v, NOW).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }

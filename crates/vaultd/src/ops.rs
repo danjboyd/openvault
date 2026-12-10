@@ -7,13 +7,17 @@
 //! compromised frontend can neither start nor approve an operation. The
 //! record is deleted before the operation runs, so one approval runs it at
 //! most once.
+//!
+//! A break-glass read is the exception: approval marks the record, and the
+//! admin who asked collects the value once with a signed request, which
+//! deletes it.
 
 use crate::agents::{Agents, POLICY_CLOCK_SKEW, is_reserved};
 use crate::pki::hex16;
 use crate::service::{ServiceError, Vault};
 use crate::storage::Storage;
 use crypto::hash::sha512_256;
-use proto::codec::{put_blob, put_string, put_u64};
+use proto::codec::{put_blob, put_bool, put_opt_u64, put_string, put_u64};
 use proto::vault::{AdminAuth, PendingOp};
 use proto::{Reader, SecretName};
 
@@ -25,9 +29,12 @@ pub const OP_SECS: u64 = 24 * 3600;
 pub const OP_LABEL: &str = "admin-op";
 /// Label for the second admin's approval.
 pub const APPROVE_OP_LABEL: &str = "admin-approve-op";
+/// Label for collecting an approved break-glass read.
+pub const COLLECT_LABEL: &str = "admin-collect";
 const RECORD_VERSION: u8 = 1;
 const KIND_DELETE: u8 = 1;
 const KIND_POLICY: u8 = 2;
+const KIND_GET: u8 = 3;
 
 /// An operation that needs a second admin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +48,14 @@ pub enum Op {
         /// The signed issue time.
         issued_at: u64,
     },
+    /// Break-glass read of a secret (latest version when `None`), only
+    /// when vaultd runs with `-g`.
+    Get {
+        /// Secret.
+        name: SecretName,
+        /// Version.
+        version: Option<u64>,
+    },
 }
 
 impl Op {
@@ -48,6 +63,7 @@ impl Op {
         match self {
             Self::Delete(_) => KIND_DELETE,
             Self::Policy { .. } => KIND_POLICY,
+            Self::Get { .. } => KIND_GET,
         }
     }
 
@@ -64,6 +80,10 @@ impl Op {
                 put_u64(&mut out, *issued_at);
                 put_blob(&mut out, text, crate::policy::MAX_POLICY_LEN)
             }
+            Self::Get { name, version } => {
+                put_opt_u64(&mut out, *version);
+                name.write(&mut out)
+            }
         };
         r.map_err(|_| ServiceError::Policy)?;
         Ok(out)
@@ -77,6 +97,13 @@ impl Op {
                 Self::Policy {
                     text: r.blob(crate::policy::MAX_POLICY_LEN)?.to_vec(),
                     issued_at,
+                }
+            }
+            KIND_GET => {
+                let version = r.opt_u64()?;
+                Self::Get {
+                    name: SecretName::read(r)?,
+                    version,
                 }
             }
             _ => return Err(proto::ProtoError::BadValue),
@@ -102,12 +129,24 @@ pub fn approve_op_message(op_id: &[u8; 16], review: &[u8; 32]) -> Vec<u8> {
     m
 }
 
+/// What the asking admin signs to collect an approved read.
+#[must_use]
+pub fn collect_message(op_id: &[u8; 16], issued_at: u64) -> Vec<u8> {
+    let mut m = b"openvault/collect/v1".to_vec();
+    m.extend_from_slice(op_id);
+    m.extend_from_slice(&issued_at.to_be_bytes());
+    m
+}
+
 /// A stored pending operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pending {
     op_id: [u8; 16],
     requested_by: String,
     expires_at: u64,
+    /// Set when a break-glass read has been approved, waiting to be
+    /// collected.
+    approved_by: Option<String>,
     op: Op,
 }
 
@@ -117,6 +156,13 @@ impl Pending {
         out.extend_from_slice(&self.op_id);
         put_string(&mut out, &self.requested_by).map_err(|_| ServiceError::Policy)?;
         put_u64(&mut out, self.expires_at);
+        match &self.approved_by {
+            Some(a) => {
+                put_bool(&mut out, true);
+                put_string(&mut out, a).map_err(|_| ServiceError::Policy)?;
+            }
+            None => put_bool(&mut out, false),
+        }
         out.extend_from_slice(&self.op.encode()?);
         Ok(out)
     }
@@ -131,6 +177,11 @@ impl Pending {
             op_id: r.array().map_err(bad)?,
             requested_by: r.string().map_err(bad)?,
             expires_at: r.u64().map_err(bad)?,
+            approved_by: if r.bool().map_err(bad)? {
+                Some(r.string().map_err(bad)?)
+            } else {
+                None
+            },
             op: Op::read(&mut r).map_err(bad)?,
         };
         r.finish().map_err(bad)?;
@@ -185,11 +236,24 @@ pub fn request<S: Storage>(
             admin
         }
         Op::Policy { text, issued_at } => a.policy_request(v, text, *issued_at, auth, now)?.0,
+        Op::Get { name, version } => {
+            let admin =
+                v.verify_admin(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
+            if !fresh(issued_at, now) {
+                return Err(ServiceError::Policy);
+            }
+            if is_reserved(name.as_str()) {
+                return Err(ServiceError::NotFound);
+            }
+            v.get(name, *version)?;
+            admin
+        }
     };
     let p = Pending {
         op_id: crypto::rng::array(),
         requested_by,
         expires_at: now.saturating_add(OP_SECS),
+        approved_by: None,
         op,
     };
     v.put(&record_name(&p.op_id)?, &p.encode()?, [0; 32], now)?;
@@ -227,6 +291,17 @@ pub fn pending<S: Storage>(
         }
         let summary = match &p.op {
             Op::Delete(n) => format!("delete {}", n.as_str()),
+            Op::Get { name, version } => {
+                let v = version.map_or_else(|| "latest".to_owned(), |x| format!("version {x}"));
+                match &p.approved_by {
+                    None => format!("break-glass read of {} ({v})", name.as_str()),
+                    Some(by) => format!(
+                        "break-glass read of {} ({v}), approved by {by}; waiting for {} to read it",
+                        name.as_str(),
+                        p.requested_by
+                    ),
+                }
+            }
             Op::Policy { text, issued_at } => {
                 let changes = match a.check_policy(v, text) {
                     Ok(names) => names
@@ -269,6 +344,8 @@ pub enum Done {
     Deleted(SecretName),
     /// The policy was replaced; these names' grants changed.
     Policy(Vec<SecretName>),
+    /// A break-glass read may now be collected by the admin who asked.
+    Released,
 }
 
 /// The second admin's approval: verify it, remove the pending record, and
@@ -289,7 +366,8 @@ pub fn approve<S: Storage>(
 ) -> Result<Done, ServiceError> {
     let name = record_name(op_id)?;
     let p = Pending::decode(v.get(&name, None)?.value.as_slice())?;
-    if p.expires_at <= now {
+    // Gone, lapsed, or a read already approved.
+    if p.expires_at <= now || p.approved_by.is_some() {
         return Err(ServiceError::NotFound);
     }
     let approver = v.verify_admin(
@@ -301,6 +379,15 @@ pub fn approve<S: Storage>(
     if approver == p.requested_by || p.review()? != *review {
         return Err(ServiceError::AdminAuth);
     }
+    if matches!(p.op, Op::Get { .. }) {
+        // Released to the asking admin, who collects it once.
+        let released = Pending {
+            approved_by: Some(approver),
+            ..p
+        };
+        v.put(&name, &released.encode()?, [0; 32], now)?;
+        return Ok(Done::Released);
+    }
     // Consumed before it runs: a repeated approval finds nothing.
     v.delete(&name, now)?;
     match p.op {
@@ -311,7 +398,47 @@ pub fn approve<S: Storage>(
         Op::Policy { text, issued_at } => {
             a.apply_policy(v, &text, issued_at, now).map(Done::Policy)
         }
+        Op::Get { .. } => Ok(Done::Released),
     }
+}
+
+/// The asking admin collects an approved break-glass read, once.
+///
+/// # Errors
+/// [`ServiceError::NotFound`] for an unknown, lapsed, unapproved or
+/// already collected read, or one for another secret;
+/// [`ServiceError::AdminAuth`] for a bad signature or another admin;
+/// [`ServiceError::Policy`] for a stale request; vault errors.
+pub fn collect<S: Storage>(
+    v: &mut Vault<S>,
+    op_id: &[u8; 16],
+    name: &SecretName,
+    issued_at: u64,
+    auth: &AdminAuth,
+    now: u64,
+) -> Result<crate::service::Secret, ServiceError> {
+    let who = v.verify_admin(auth, COLLECT_LABEL, &collect_message(op_id, issued_at), now)?;
+    if !fresh(issued_at, now) {
+        return Err(ServiceError::Policy);
+    }
+    let rec = record_name(op_id)?;
+    let p = Pending::decode(v.get(&rec, None)?.value.as_slice())?;
+    let Op::Get {
+        name: want,
+        version,
+    } = &p.op
+    else {
+        return Err(ServiceError::NotFound);
+    };
+    if p.expires_at <= now || p.approved_by.is_none() || want != name {
+        return Err(ServiceError::NotFound);
+    }
+    if who != p.requested_by {
+        return Err(ServiceError::AdminAuth);
+    }
+    // Once: consumed before the value leaves.
+    v.delete(&rec, now)?;
+    v.get(want, *version)
 }
 
 #[cfg(test)]
