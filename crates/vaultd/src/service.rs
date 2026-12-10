@@ -141,6 +141,7 @@ pub fn initialise(
         TLS_KEY,
         UNSEAL_KEY,
         KEEPER_PUB,
+        crate::audit::AUDIT_PUB,
         crate::store::ROOT_FILE,
     ] {
         if dir.join(f).exists() {
@@ -172,6 +173,11 @@ pub fn initialise(
         root: keeper.root_public().clone(),
     };
     fsutil::replace(dir, KEEPER_PUB, &pinned.encode())?;
+    fsutil::replace(
+        dir,
+        crate::audit::AUDIT_PUB,
+        &keeper.audit_public().encode(),
+    )?;
     let mut store = Store::open(dir, keeper.root_public())?;
     store.commit_root(&genesis_root)?;
     let ledger = Ledger::rebuild(&mut store, keeper.root_public())?;

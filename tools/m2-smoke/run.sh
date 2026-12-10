@@ -133,6 +133,17 @@ echo "audit log: $AUDIT_BYTES bytes"
 "$B/vaultctl" audit tail 5 | grep -q "audit-tail" || { echo "FAIL: audit tail shows no audit-tail entry"; exit 1; }
 "$B/vaultctl" audit verify | tee verify.out
 grep -q "^ok:" verify.out || { echo "FAIL: audit verify"; exit 1; }
+# Offline: a copy of the log, checked with only keeper.pub and audit.pub.
+$SUDO cat "$W/data/audit/log" > audit.copy
+"$B/vaultctl" audit check audit.copy | tee check.out
+grep -q "^ok:" check.out || { echo "FAIL: audit check"; exit 1; }
+cp audit.copy audit.bad
+for c in X Y; do
+    printf "$c" | dd of=audit.bad bs=1 seek=5000 conv=notrunc 2>/dev/null
+    cmp -s audit.copy audit.bad || break
+done
+if "$B/vaultctl" audit check audit.bad; then echo "FAIL: a changed byte passed audit check"; exit 1; fi
+echo "audit check refused a changed byte"
 echo "--- revoke"
 "$B/vaultctl" revoke "$ID"
 sleep 0.5

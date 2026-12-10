@@ -105,6 +105,11 @@ key that opens unseal shares sealed by
 stored unencrypted for the same reason
 .It Ar dir Ns /keeper.pub
 the keeper's public keys, which administrators pin
+.It Ar dir Ns /audit.pub
+the audit signing key's public half, for
+.Nm vaultctl Cm audit check
+.It Ar dir Ns /audit/log
+the hash-chained audit log, written only by the logger process
 .El
 .Sh SEE ALSO
 .Xr vaultclient 3 ,

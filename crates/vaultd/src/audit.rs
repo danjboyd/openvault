@@ -468,6 +468,11 @@ pub fn verify_file(
     Ok((v.report(), parsed.torn))
 }
 
+/// The audit signing key's public half, in the data directory and in
+/// `vaultd init -o`'s output, for checking a copied log offline
+/// ([`verify_file`]; `vaultctl audit check`).
+pub const AUDIT_PUB: &str = "audit.pub";
+
 /// A root entry's detail and version, from a signed root.
 #[must_use]
 pub fn root_detail(r: &SignedRoot) -> (Vec<u8>, u64) {

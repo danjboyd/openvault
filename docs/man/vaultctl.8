@@ -185,6 +185,25 @@ showed it: the vault refuses if it holds a different key, hostname, tier
 or evidence, so an approval can't be replayed later.
 .It Cm revoke Ar id
 Revoke a host; its agent purges its cache and is refused from then on.
+.It Cm audit tail Op Ar n
+Print the last
+.Ar n
+audit log entries
+.Pq default 20 :
+sequence, time, who, operation, secret and version, decision, and whether
+the entry is signed yet.
+.It Cm audit verify
+Ask the vault to check its whole audit log: the hash chain, every
+signature and every signed root.
+.It Cm audit check Ar log
+Check a copy of the audit log offline, with only
+.Pa keeper.pub
+and
+.Pa audit.pub
+from beside the CA certificate.
+Nothing from the running vault is trusted.
+A log that ends in an incomplete entry, left by a crash mid-write, is
+reported but not refused.
 .El
 .Sh EXIT STATUS
 .Ex -std

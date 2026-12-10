@@ -127,8 +127,9 @@ fn init(o: &Opts) -> Result<(), String> {
     if let Some(out) = &o.out {
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;
-        let pinned = vaultd::adminseal::KEEPER_PUB;
-        std::fs::copy(dir.join(pinned), out.join(pinned)).map_err(|e| e.to_string())?;
+        for f in [vaultd::adminseal::KEEPER_PUB, vaultd::audit::AUDIT_PUB] {
+            std::fs::copy(dir.join(f), out.join(f)).map_err(|e| e.to_string())?;
+        }
         let mut listed = Vec::new();
         for (name, spki) in &spkis {
             let cert = vault

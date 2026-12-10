@@ -88,9 +88,13 @@ Each follows the spec's recommendation, behind a seam (DECISIONS.md):
   also fails if the store's root is newer than the log's last root. The
   log starts at the first `serve`, so roots signed by `vaultd init`
   (counters 1–2) are not in it; the log's first root is checked against
-  nothing before it. Still to do for piece 0: crash tests at each logger
-  step, and an offline verifier that doesn't trust the keeper (needed
-  anyway for the collector, piece 1).
+  nothing before it. The offline verifier is done: `audit::verify_file`
+  and `vaultctl audit check LOG`, with `audit.pub` written at init and
+  copied by `init -o` (the collector, piece 1, uses the same check).
+  Tested at every truncation point and against a changed byte (unit
+  tests, and the M2 smoke). Still to do for piece 0: crash tests at each
+  logger step (killed between write and fsync, and between the logger's
+  fsync and the keeper's reply).
 
 ### 1. Shipping and the collector
 

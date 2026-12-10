@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG"
     );
     ExitCode::from(2)
 }
@@ -389,6 +389,9 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
                 count,
             })
         }
+        [cmd, sub, log] if cmd == "audit" && sub == "check" => {
+            return audit_check(&c, log).map(Some);
+        }
         [cmd, sub] if cmd == "audit" && sub == "verify" => {
             VaultMsg::AdminAuditVerify(AdminSimple { request_id: rid() })
         }
@@ -416,6 +419,40 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
     let mut client = connect(&c)?;
     let reply = client.call_checked(&c, &req)?;
     show(reply).map(Some)
+}
+
+/// Check a copied audit log offline, with `keeper.pub` (the root key) and
+/// `audit.pub` from next to the CA (or `-P`'s directory): nothing from the
+/// running vault is trusted.
+fn audit_check(c: &Conn, log: &str) -> Result<(), String> {
+    let root = c.keeper()?.root;
+    let dir = if c.keeper.is_empty() {
+        &c.ca
+    } else {
+        &c.keeper
+    };
+    let path = std::path::Path::new(dir).with_file_name(vaultd::audit::AUDIT_PUB);
+    let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let audit = crypto::sign::DualPublicKey::decode(&b)
+        .map_err(|_| format!("{}: not an audit.pub file", path.display()))?;
+    let bytes = std::fs::read(log).map_err(|e| format!("{log}: {e}"))?;
+    let (r, torn) = vaultd::audit::verify_file(&bytes, &audit, &root)
+        .map_err(|e| format!("{log}: FAIL: {e}"))?;
+    println!(
+        "ok: {} entries, {} signed, {} not yet covered by a signature, {} roots, last root {}{}",
+        r.entries,
+        r.signed,
+        r.unanchored,
+        r.roots,
+        r.last_root
+            .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+        if torn {
+            "; ends in a torn entry (a crash mid-write)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
 }
 
 fn now() -> Result<u64, String> {
