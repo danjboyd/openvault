@@ -71,16 +71,6 @@ fn back_end_end_to_end() {
     *forged.last_mut().unwrap() ^= 1;
     assert!(verify_attest(&point(&ak), &forged, &sig.r, &sig.s).is_err());
 
-    // The AK certifies the identity key: same TPM.
-    let c = t.certify_ident(&nonce).unwrap();
-    let a = Attest::decode(&c.attest).unwrap();
-    match a.attested {
-        Attested::Certify { name, .. } => assert_eq!(name, object_name(&ident_pub)),
-        Attested::Quote { .. } => panic!("not a certification"),
-    }
-    let sig = EcdsaSignature::decode(&c.signature).unwrap();
-    verify_attest(&point(&ak), &c.attest, &sig.r, &sig.s).unwrap();
-
     // Credential activation: the vault's MakeCredential, recovered by this
     // TPM for this AK.
     let ek_key = match &ek.key {
@@ -94,10 +84,19 @@ fn back_end_end_to_end() {
     let cred = make_credential(&ek_key, &object_name(&ak_pub), &secret).unwrap();
     let got = t.activate(&cred.id_object, &cred.encrypted_secret).unwrap();
     assert_eq!(&got[..], &secret);
-    // Bound to the AK's name: wrapped for the identity key, it fails.
-    let wrong = make_credential(&ek_key, &object_name(&ident_pub), &secret).unwrap();
+    // Bound to the AK's name: wrapped for the identity key, it fails
+    // through the AK, and succeeds through the identity key (N43).
+    let for_ident = make_credential(&ek_key, &object_name(&ident_pub), &secret).unwrap();
     assert!(
-        t.activate(&wrong.id_object, &wrong.encrypted_secret)
+        t.activate(&for_ident.id_object, &for_ident.encrypted_secret)
+            .is_err()
+    );
+    let got = t
+        .activate_ident(&for_ident.id_object, &for_ident.encrypted_secret)
+        .unwrap();
+    assert_eq!(&got[..], &secret);
+    assert!(
+        t.activate_ident(&cred.id_object, &cred.encrypted_secret)
             .is_err()
     );
 }

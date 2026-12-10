@@ -31,9 +31,6 @@ pub enum Reject {
     Key,
     /// The identity point does not match the identity public area.
     IdentityMismatch,
-    /// The certification does not name the identity key, or is not bound to
-    /// the nonce.
-    Certify,
     /// The quote is not bound to the nonce or covers the wrong PCR set.
     Quote,
     /// An AK signature did not verify.
@@ -49,7 +46,6 @@ impl Reject {
             Self::Format => 1,
             Self::Key => 2,
             Self::IdentityMismatch => 3,
-            Self::Certify => 4,
             Self::Quote => 5,
             Self::Signature => 6,
             Self::Unavailable => 7,
@@ -61,7 +57,7 @@ impl Reject {
             1 => Self::Format,
             2 => Self::Key,
             3 => Self::IdentityMismatch,
-            4 => Self::Certify,
+            // 4 was Certify, dropped with the AK certification (N43).
             5 => Self::Quote,
             6 => Self::Signature,
             _ => Self::Unavailable,
@@ -205,16 +201,19 @@ pub fn verify_quote(
 pub struct Enrolled {
     /// The EK, for credential activation.
     pub ek: EkPublic,
-    /// The AK's TPM name, which the credential is bound to.
+    /// The AK's TPM name, which one credential is bound to.
     pub ak_name: [u8; 34],
+    /// The identity key's TPM name, which the other is bound to (N43).
+    pub ident_name: [u8; 34],
     /// The quote at enrollment: the golden PCR values.
     pub golden: Quoted,
 }
 
 /// Check first-enrollment evidence: every key TPM-resident and in its role,
-/// the identity point matching its public area, the AK certifying the
-/// identity key, and a quote, all bound to `nonce`. The caller checks the
-/// code, the identity signature and, afterwards, credential activation.
+/// the identity point matching its public area, and a quote bound to
+/// `nonce`. The caller checks the code, the identity signature and,
+/// afterwards, credential activation for both the AK and the identity key,
+/// which proves both live in the TPM holding the EK (N43).
 ///
 /// # Errors
 /// [`Reject`].
@@ -246,22 +245,16 @@ pub fn verify_enrollment(
     {
         return Err(Reject::Key);
     }
-    let ak_key = ak_key(&ak)?;
+    // An AK the vault can verify quotes from.
+    ak_key(&ak)?;
     if !crypto::ct_eq(&point(&ident)?, identity_point) {
         return Err(Reject::IdentityMismatch);
-    }
-    verify_signed(&ak_key, &ev.certify_attest, &ev.certify_sig)?;
-    let c = Attest::decode(&ev.certify_attest).map_err(|_| Reject::Format)?;
-    match &c.attested {
-        Attested::Certify { name, .. }
-            if crypto::ct_eq(name, &object_name(&t.ident_public))
-                && crypto::ct_eq(&c.extra_data, nonce) => {}
-        _ => return Err(Reject::Certify),
     }
     let golden = verify_quote(nonce, &t.ak_public, ev)?;
     Ok(Enrolled {
         ek,
         ak_name: object_name(&t.ak_public),
+        ident_name: object_name(&t.ident_public),
         golden,
     })
 }
@@ -422,6 +415,7 @@ impl<T: std::io::Read + std::io::Write + Send> Checker for AttestClient<T> {
             Ok::<_, proto::ProtoError>(Enrolled {
                 ek: read_ek(&mut r)?,
                 ak_name: r.array()?,
+                ident_name: r.array()?,
                 golden: read_quoted(&mut r)?,
             })
         })()
@@ -480,6 +474,7 @@ fn handle(op: u8, body: &[u8]) -> Result<Vec<u8>, Reject> {
             let e = verify_enrollment(&nonce, point, &t, &ev)?;
             put_ek(&mut out, &e.ek);
             out.extend_from_slice(&e.ak_name);
+            out.extend_from_slice(&e.ident_name);
             put_quoted(&mut out, &e.golden);
         }
         A_QUOTE => {

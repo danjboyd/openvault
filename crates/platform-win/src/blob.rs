@@ -169,8 +169,6 @@ pub const PLATFORM_CLAIM_MAGIC: u32 = 0x5450_4c41;
 const ALG_SHA256: u32 = 0x000b;
 /// A SHA-256 PCR bank: 24 values of 32 bytes.
 const PCR_BANK_LEN: u32 = 24 * 32;
-/// `PCP_KEY_ATTESTATION_MAGIC` ('SDAK'), PCP toolkit.
-pub const KEY_ATTESTATION_MAGIC: u32 = 0x5344_414b;
 
 /// Strip a `TPM2B` size prefix if `b` is exactly one `TPM2B`.
 fn strip_tpm2b(b: &[u8]) -> &[u8] {
@@ -245,32 +243,6 @@ pub fn platform_claim(b: &[u8]) -> Result<PlatformClaim> {
         },
         pcr_values: pcrs.to_vec(),
         log: Vec::new(),
-    })
-}
-
-/// Parse a key attestation claim (`PCP_KEY_ATTESTATION_BLOB`, from
-/// `NCryptCreateClaim(NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT)`): magic,
-/// platform, `HeaderSize`, `cbKeyAttest`, `cbSignature`, `cbKeyBlob`, then
-/// the parts. Returns the certify `TPMS_ATTEST` and the AK's signature.
-///
-/// # Errors
-/// [`Error::Format`].
-pub fn key_claim(b: &[u8]) -> Result<Signed> {
-    if le32(b, 0)? != KEY_ATTESTATION_MAGIC || le32(b, 4)? != PCP_TPM20 {
-        return Err(Error::Format);
-    }
-    let header = usize32(le32(b, 8)?)?;
-    if header < 24 {
-        return Err(Error::Format);
-    }
-    let sizes = [le32(b, 12)?, le32(b, 16)?, le32(b, 20)?];
-    let [attest, sig, _key] = split_parts(b, header, sizes)?;
-    if attest.is_empty() || sig.is_empty() {
-        return Err(Error::Format);
-    }
-    Ok(Signed {
-        attest: strip_tpm2b(attest).to_vec(),
-        signature: sig.to_vec(),
     })
 }
 
@@ -429,21 +401,6 @@ mod tests {
         let mut sha1_bank = b;
         sha1_bank[8] = 0x04;
         assert_eq!(platform_claim(&sha1_bank), Err(Error::Format));
-    }
-
-    #[test]
-    fn key_claim_blob() {
-        let mut b = le(&[KEY_ATTESTATION_MAGIC, PCP_TPM20, 24, 4, 3, 2]);
-        b.extend_from_slice(&[0, 2, 0xaa, 0xbb, 5, 5, 5, 6, 6]);
-        let s = key_claim(&b).unwrap();
-        assert_eq!(s.attest, [0xaa, 0xbb]);
-        assert_eq!(s.signature, [5, 5, 5]);
-        for n in 0..b.len() {
-            assert_eq!(key_claim(&b[..n]), Err(Error::Format), "prefix {n}");
-        }
-        let mut empty_sig = le(&[KEY_ATTESTATION_MAGIC, PCP_TPM20, 24, 1, 0, 0]);
-        empty_sig.push(1);
-        assert_eq!(key_claim(&empty_sig), Err(Error::Format));
     }
 
     #[test]

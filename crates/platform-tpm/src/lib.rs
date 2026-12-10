@@ -249,10 +249,14 @@ impl Tpm {
     pub fn quote(&mut self, _nonce: &[u8], _pcrs: &[u8]) -> Result<Signed> {
         match self.0 {}
     }
-    pub fn certify_ident(&mut self, _nonce: &[u8]) -> Result<Signed> {
+    pub fn activate(
+        &mut self,
+        _id_object: &[u8],
+        _secret: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         match self.0 {}
     }
-    pub fn activate(
+    pub fn activate_ident(
         &mut self,
         _id_object: &[u8],
         _secret: &[u8],

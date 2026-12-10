@@ -53,7 +53,7 @@ done
 # The agent's TPM back end (crates/platform-tpm) on the same swtpm.
 if (cd "$ROOT" && TPM_TCTI="swtpm:port=$PORT" \
 	cargo test -q -p openvault-platform-tpm --test swtpm -- --ignored) > test.log 2>&1; then
-	echo "ok: platform-tpm back end (provision, reload, unseal, sign, quote, certify, activate)"
+	echo "ok: platform-tpm back end (provision, reload, unseal, sign, quote, activate AK and identity key)"
 else
 	tail -30 test.log; echo "FAIL: platform-tpm back end"; exit 1
 fi

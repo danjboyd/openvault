@@ -262,7 +262,7 @@ pub struct AttestResponse {
 }
 
 /// Largest [`AttestResponse::activation`].
-pub const MAX_ACTIVATION: usize = 32;
+pub const MAX_ACTIVATION: usize = 64;
 /// Largest [`AttestCredential::blob`].
 pub const MAX_CREDENTIAL_BLOB: usize = 1024;
 

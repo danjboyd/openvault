@@ -16,13 +16,12 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_OPAQUE_KEY_BLOB, BCRYPT_RSA_ALGORITHM, BCRYPT_SHA256_ALGORITHM,
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptBuffer, BCryptBufferDesc, BCryptGenRandom,
     MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_ALLOW_DECRYPT_FLAG, NCRYPT_ALLOW_SIGNING_FLAG,
-    NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT, NCRYPT_CLAIM_PLATFORM, NCRYPT_KEY_USAGE_PROPERTY,
-    NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PAD_OAEP_FLAG,
-    NCRYPT_PCP_EKCERT_PROPERTY, NCRYPT_PCP_EKNVCERT_PROPERTY, NCRYPT_PCP_EKPUB_PROPERTY,
-    NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
-    NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, NCRYPT_PCP_RSA_SCHEME_PROPERTY,
-    NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY, NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG,
-    NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
+    NCRYPT_CLAIM_PLATFORM, NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_LENGTH_PROPERTY,
+    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PAD_OAEP_FLAG, NCRYPT_PCP_EKCERT_PROPERTY,
+    NCRYPT_PCP_EKNVCERT_PROPERTY, NCRYPT_PCP_EKPUB_PROPERTY, NCRYPT_PCP_IDENTITY_KEY,
+    NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY, NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY,
+    NCRYPT_PCP_RSA_SCHEME_PROPERTY, NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY,
+    NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE,
     NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK, NCryptCreateClaim, NCryptCreatePersistedKey,
     NCryptDecrypt, NCryptDeleteKey, NCryptEncrypt, NCryptExportKey, NCryptFinalizeKey,
     NCryptFreeObject, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
@@ -515,40 +514,6 @@ impl Pcp {
         Ok(claim)
     }
 
-    /// Certify the identity key with the AK, bound to `nonce`.
-    ///
-    /// # Errors
-    /// [`Error::InvalidInput`]; [`Error::Tpm`]; [`Error::Format`].
-    pub fn certify_ident(&mut self, nonce: &[u8]) -> Result<Signed> {
-        if nonce.is_empty() || nonce.len() > 64 {
-            return Err(Error::InvalidInput);
-        }
-        let mut nonce_buf = nonce.to_vec();
-        let mut bufs = [buffer(
-            NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE,
-            &mut nonce_buf,
-        )?];
-        let desc = desc(&mut bufs);
-        let k = self.keys()?;
-        let (subject, authority) = (k.ident.0, k.ak.0);
-        let out = two_call(|p, n, r| {
-            // SAFETY: as in `platform_claim`.
-            unsafe {
-                NCryptCreateClaim(
-                    subject,
-                    authority,
-                    NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT,
-                    &raw const desc,
-                    p,
-                    n,
-                    r,
-                    0,
-                )
-            }
-        })?;
-        blob::key_claim(&out)
-    }
-
     /// Credential activation through the PCP: recovers the secret the vault
     /// wrapped with `crypto::tpm::make_credential` for this AK and EK.
     ///
@@ -562,6 +527,26 @@ impl Pcp {
             &blob::activation_blob(id_object, secret)?,
         )?;
         get_property(ak, NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY).map(Zeroizing::new)
+    }
+
+    /// As [`Pcp::activate`], through the identity key: the credential the
+    /// vault made for its name (N43). The PCP activates through any of its
+    /// keys, not only identity (AIK) keys (checked on the host).
+    ///
+    /// # Errors
+    /// As [`Pcp::activate`].
+    pub fn activate_ident(
+        &mut self,
+        id_object: &[u8],
+        secret: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let ident = self.keys()?.ident.0;
+        set_property(
+            ident,
+            NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY,
+            &blob::activation_blob(id_object, secret)?,
+        )?;
+        get_property(ident, NCRYPT_PCP_TPM12_IDACTIVATION_PROPERTY).map(Zeroizing::new)
     }
 
     /// Delete the loaded keys from the PCP's store (re-enrollment, tests).

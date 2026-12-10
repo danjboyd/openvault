@@ -136,15 +136,6 @@ fn pcp_back_end_end_to_end() {
         "TBS log replay != quoted PCRs"
     );
 
-    // The AK certifies the identity key: same TPM.
-    let c = t.0.certify_ident(&nonce).unwrap();
-    let a = Attest::decode(&c.attest).unwrap();
-    match a.attested {
-        Attested::Certify { name, .. } => assert_eq!(name, object_name(&ident_pub)),
-        Attested::Quote { .. } => panic!("not a certification"),
-    }
-    assert!(ak_verify(&ak, &c.attest, &c.signature));
-
     // Credential activation through the PCP, bound to the AK's name.
     let ek_key = match &ek.key {
         PublicKey::Ek(EkKey::Rsa2048 { modulus }) => EkPublic::Rsa2048(modulus.clone()),
@@ -159,9 +150,19 @@ fn pcp_back_end_end_to_end() {
         t.0.activate(&cred.id_object, &cred.encrypted_secret)
             .unwrap();
     assert_eq!(&got[..], &secret);
-    let wrong = make_credential(&ek_key, &object_name(&ident_pub), &secret).unwrap();
+    // Bound to each key's name: the identity key's credential activates
+    // through it and not through the AK, and the other way round (N43).
+    let for_ident = make_credential(&ek_key, &object_name(&ident_pub), &secret).unwrap();
     assert!(
-        t.0.activate(&wrong.id_object, &wrong.encrypted_secret)
+        t.0.activate(&for_ident.id_object, &for_ident.encrypted_secret)
+            .is_err()
+    );
+    let got =
+        t.0.activate_ident(&for_ident.id_object, &for_ident.encrypted_secret)
+            .unwrap();
+    assert_eq!(&got[..], &secret);
+    assert!(
+        t.0.activate_ident(&cred.id_object, &cred.encrypted_secret)
             .is_err()
     );
 

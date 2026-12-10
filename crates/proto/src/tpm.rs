@@ -526,6 +526,47 @@ impl CredentialBlob {
     }
 }
 
+/// The two credentials of a TPM enrollment (N43): one made for the AK's
+/// name and one for the identity key's, both under the EK. Recovering both
+/// proves the two keys live in the TPM holding that EK.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialPair {
+    /// For the AK.
+    pub ak: CredentialBlob,
+    /// For the identity key.
+    pub ident: CredentialBlob,
+}
+
+impl CredentialPair {
+    /// Appends the AK's blob, then the identity key's.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::TooLarge`].
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        self.ak.encode(out)?;
+        self.ident.encode(out)
+    }
+
+    /// Decodes two blobs; strict.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError`].
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = Reader::new(buf);
+        let mut blob = || -> Result<CredentialBlob, ProtoError> {
+            Ok(CredentialBlob {
+                id_object: tpm2b(&mut r)?.to_vec(),
+                secret: tpm2b(&mut r)?.to_vec(),
+            })
+        };
+        let (ak, ident) = (blob()?, blob()?);
+        r.finish()?;
+        Ok(Self { ak, ident })
+    }
+}
+
 /// Reads `u16`-length-prefixed fields with per-field limits.
 fn read_fields<const N: usize>(buf: &[u8], max: [usize; N]) -> Result<[Vec<u8>; N], ProtoError> {
     let mut r = Reader::new(buf);
@@ -557,8 +598,9 @@ fn write_fields(out: &mut Vec<u8>, fields: &[(&[u8], usize)]) -> Result<(), Prot
 const MAX_IDENT_SIG: usize = 72;
 /// Largest `TPMS_ATTEST` or `TPMT_PUBLIC` accepted.
 const MAX_STRUCT: usize = 1024;
-/// Largest `TPMT_SIGNATURE` accepted.
-const MAX_SIG: usize = 128;
+/// Largest `TPMT_SIGNATURE` accepted: RSASSA with a 2048-bit key is 262
+/// bytes (N42), ECDSA P-256 at most 72.
+const MAX_SIG: usize = 262;
 /// Largest EK certificate accepted.
 pub const MAX_EK_CERT: usize = 4096;
 
@@ -572,14 +614,10 @@ pub struct TpmEvidence {
     pub quote_attest: Vec<u8>,
     /// The quote's `TPMT_SIGNATURE` by the AK.
     pub quote_sig: Vec<u8>,
-    /// `TPM2_Certify` of the identity key by the AK (enrollment only).
-    pub certify_attest: Vec<u8>,
-    /// Its `TPMT_SIGNATURE` (enrollment only).
-    pub certify_sig: Vec<u8>,
 }
 
 impl TpmEvidence {
-    /// Encodes the five fields.
+    /// Encodes the three fields.
     ///
     /// # Errors
     /// [`ProtoError::TooLarge`].
@@ -591,8 +629,6 @@ impl TpmEvidence {
                 (&self.ident_sig, MAX_IDENT_SIG),
                 (&self.quote_attest, MAX_STRUCT),
                 (&self.quote_sig, MAX_SIG),
-                (&self.certify_attest, MAX_STRUCT),
-                (&self.certify_sig, MAX_SIG),
             ],
         )?;
         Ok(out)
@@ -603,22 +639,12 @@ impl TpmEvidence {
     /// # Errors
     /// [`ProtoError`].
     pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
-        let [
-            ident_sig,
-            quote_attest,
-            quote_sig,
-            certify_attest,
-            certify_sig,
-        ] = read_fields(
-            buf,
-            [MAX_IDENT_SIG, MAX_STRUCT, MAX_SIG, MAX_STRUCT, MAX_SIG],
-        )?;
+        let [ident_sig, quote_attest, quote_sig] =
+            read_fields(buf, [MAX_IDENT_SIG, MAX_STRUCT, MAX_SIG])?;
         Ok(Self {
             ident_sig,
             quote_attest,
             quote_sig,
-            certify_attest,
-            certify_sig,
         })
     }
 }
@@ -825,8 +851,6 @@ mod tests {
             ident_sig: vec![1; 70],
             quote_attest: QUOTE_MSG.to_vec(),
             quote_sig: QUOTE_SIG.to_vec(),
-            certify_attest: vec![],
-            certify_sig: vec![],
         };
         let enc = e.encode().unwrap();
         assert_eq!(TpmEvidence::decode(&enc).unwrap(), e);
@@ -860,5 +884,26 @@ mod tests {
         let mut out = Vec::new();
         b.encode(&mut out).unwrap();
         assert_eq!(CredentialBlob::decode(&out).unwrap(), b);
+    }
+
+    #[test]
+    fn credential_pair_round_trips_strictly() {
+        let blob = |f: u8| CredentialBlob {
+            id_object: vec![f; 70],
+            secret: vec![f; 256],
+        };
+        let p = CredentialPair {
+            ak: blob(1),
+            ident: blob(2),
+        };
+        let mut out = Vec::new();
+        p.encode(&mut out).unwrap();
+        assert!(out.len() <= crate::vault::MAX_CREDENTIAL_BLOB);
+        assert_eq!(CredentialPair::decode(&out).unwrap(), p);
+        for n in 0..out.len() {
+            assert!(CredentialPair::decode(&out[..n]).is_err(), "prefix {n}");
+        }
+        out.push(0);
+        assert!(CredentialPair::decode(&out).is_err());
     }
 }

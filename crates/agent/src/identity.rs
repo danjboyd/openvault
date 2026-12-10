@@ -399,15 +399,8 @@ impl Identity {
             return Ok((proto::vault::EvidenceKind::Possession, sig, ev));
         };
         let enc = |_| AgentError::Crypto;
-        let (quote, certify) = k
-            .with(|t| {
-                let q = t.quote(nonce, &vaultd::tpm_attest::PCRS)?;
-                let c = match code {
-                    Some(_) => Some(t.certify_ident(nonce)?),
-                    None => None,
-                };
-                Ok::<_, platform_tpm::Error>((q, c))
-            })
+        let quote = k
+            .with(|t| t.quote(nonce, &vaultd::tpm_attest::PCRS))
             .map_err(tpm_err)?;
         if code.is_some() {
             let (pubs, cert) = k.with(|t| (t.publics(), t.ek_certificate()));
@@ -422,35 +415,34 @@ impl Identity {
             .map_err(enc)?;
             ev.extend_from_slice(&part);
         }
-        let certify = certify.unwrap_or(platform_tpm::Signed {
-            attest: Vec::new(),
-            signature: Vec::new(),
-        });
         let quote = proto::tpm::TpmEvidence {
             ident_sig: self.sign_attest(nonce, &ev)?,
             quote_attest: quote.attest,
             quote_sig: quote.signature,
-            certify_attest: certify.attest,
-            certify_sig: certify.signature,
         }
         .encode()
         .map_err(enc)?;
         Ok((proto::vault::EvidenceKind::TpmQuote, quote, ev))
     }
 
-    /// Recover the vault's enrollment credential with
-    /// `TPM2_ActivateCredential`.
+    /// Recover the vault's two enrollment credentials with
+    /// `TPM2_ActivateCredential`, through the AK and through the identity
+    /// key (N43); the response carries them in that order.
     ///
     /// # Errors
     /// [`AgentError::Crypto`] for a software key or a malformed blob; TPM
-    /// errors (the credential was not made for this TPM's EK and AK).
+    /// errors (a credential was not made for this TPM's EK and keys).
     pub fn activate(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, AgentError> {
         let IdentKey::Tpm(k) = &self.ident else {
             return Err(AgentError::Crypto);
         };
-        let b = proto::tpm::CredentialBlob::decode(blob).map_err(|_| AgentError::Crypto)?;
-        k.with(|t| t.activate(&b.id_object, &b.secret))
-            .map_err(tpm_err)
+        let p = proto::tpm::CredentialPair::decode(blob).map_err(|_| AgentError::Crypto)?;
+        k.with(|t| {
+            let mut out = t.activate(&p.ak.id_object, &p.ak.secret)?;
+            out.extend_from_slice(&t.activate_ident(&p.ident.id_object, &p.ident.secret)?);
+            Ok(out)
+        })
+        .map_err(tpm_err)
     }
 
     /// Sign an attestation response: `id | nonce | SHA-512/256(evidence)`.

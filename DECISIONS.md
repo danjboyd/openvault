@@ -980,3 +980,23 @@ behind its seam until the owner decides otherwise.
   still requires a fixed scheme on restricted keys. Also found: the PCP
   key-blob magic is `0x4D504350` ('MPCP'), and `NCryptDeleteKey` refuses
   `NCRYPT_SILENT_FLAG`.
+
+- **N43. The identity key is bound to the TPM by credential activation,
+  not by an AK certification (2026-12-10, found on the Windows host).**
+  The spec's wording (step 4 of TPM enrollment): the vault runs credential
+  activation "to prove the AK and identity key live in the TPM holding
+  that EK". The first implementation activated the AK only and had the AK
+  certify the identity key (`TPM2_Certify`). The Windows PCP can't do the
+  latter: its key claim ignores the authority key it is given and signs
+  with a key of its own, over SHA-1 (Windows' key attestation statement).
+  It does activate through any of its keys. So the vault now makes two
+  credentials under the EK, one for the AK's name and one for the
+  identity key's, each an HMAC under its own label
+  (`openvault/activate/ak/v1`, `…/ident/v1`); the host recovers both
+  (`TPM2_ActivateCredential` with each key) and returns them
+  concatenated. A key's name covers its public area with `fixedTPM`,
+  `fixedParent` and `sensitiveDataOrigin`, so recovering its credential
+  shows a TPM-made key in the TPM holding the EK, which is what the
+  certification showed. The certification fields are gone from
+  `TpmEvidence`; Linux does the same (checked on swtpm). Also: `MAX_SIG`
+  is 262 (an RSA 2048 `TPMT_SIGNATURE`) and `MAX_ACTIVATION` is 64.

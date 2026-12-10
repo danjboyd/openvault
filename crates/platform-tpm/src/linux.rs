@@ -424,45 +424,43 @@ impl Tpm {
         })
     }
 
-    /// Certify the identity key with the AK (`TPM2_Certify`), bound to
-    /// `nonce`: proof that the identity key lives in the same TPM as the AK.
-    ///
-    /// # Errors
-    /// [`Error::Tpm`].
-    pub fn certify_ident(&mut self, nonce: &[u8]) -> Result<Signed> {
-        let q = Data::try_from(nonce.to_vec()).map_err(|_| Error::InvalidInput)?;
-        let o = self.objects()?;
-        let (ident, ak) = (o.ident.clone(), o.ak.clone());
-        let (attest, sig) = with2(&mut self.ctx, &ident, &ak, |c, ident, ak| {
-            c.set_sessions((
-                Some(AuthSession::Password),
-                Some(AuthSession::Password),
-                None,
-            ));
-            let r = c.certify(ObjectHandle::from(ident), ak, q, SignatureScheme::Null);
-            c.clear_sessions();
-            tpm(r)
-        })?;
-        Ok(Signed {
-            attest: tpm(attest.marshall())?,
-            signature: tpm(sig.marshall())?,
-        })
-    }
-
     /// `TPM2_ActivateCredential` with the AK and EK: recovers the secret
-    /// the vault wrapped with `crypto::tpm::make_credential`.
+    /// the vault wrapped with `crypto::tpm::make_credential` for the AK.
     ///
     /// # Errors
     /// [`Error::InvalidInput`] for malformed parts; [`Error::Tpm`] if the
     /// blob was not made for this TPM and AK.
     pub fn activate(&mut self, id_object: &[u8], secret: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let ak = self.objects()?.ak.clone();
+        self.activate_with(&ak, id_object, secret)
+    }
+
+    /// As [`Tpm::activate`], for the credential made for the identity key
+    /// (N43).
+    ///
+    /// # Errors
+    /// As [`Tpm::activate`].
+    pub fn activate_ident(
+        &mut self,
+        id_object: &[u8],
+        secret: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let ident = self.objects()?.ident.clone();
+        self.activate_with(&ident, id_object, secret)
+    }
+
+    fn activate_with(
+        &mut self,
+        key: &TpmsContext,
+        id_object: &[u8],
+        secret: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let id = IdObject::try_from(id_object.to_vec()).map_err(|_| Error::InvalidInput)?;
         let es = EncryptedSecret::try_from(secret.to_vec()).map_err(|_| Error::InvalidInput)?;
-        let ak = self.objects()?.ak.clone();
         let ek = self.ek.clone();
-        with2(&mut self.ctx, &ak, &ek, |c, ak, ek| {
+        with2(&mut self.ctx, key, &ek, |c, key, ek| {
             // The EK's policy is PolicySecret(endorsement): satisfy it in a
-            // policy session; the AK takes a password session.
+            // policy session; the key takes a password session.
             let (attrs, mask) = SessionAttributesBuilder::new().build();
             let policy = tpm(c.start_auth_session(
                 None,
@@ -490,7 +488,7 @@ impl Tpm {
                 })
                 .and_then(|_| {
                     c.set_sessions((Some(AuthSession::Password), Some(policy), None));
-                    let r = c.activate_credential(ak, ek, id, es);
+                    let r = c.activate_credential(key, ek, id, es);
                     c.clear_sessions();
                     r
                 });

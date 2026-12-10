@@ -683,7 +683,6 @@ fn tpm_host_suspends_and_old_approvals_do_not_replay() {
             ident_sig: h.sign(&id, &nonce, &[]),
             quote_attest: vec![0xff; 40],
             quote_sig: vec![0; 10],
-            ..TpmEvidence::default()
         };
         a.attest(
             v,

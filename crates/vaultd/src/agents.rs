@@ -316,7 +316,7 @@ impl Enrollment {
             None => "possession of a P-256 identity key (software key, T3)".to_owned(),
             Some(t) => {
                 let mut s = format!(
-                    "TPM: AK-certified identity key, credential activated; EK {}; PCRs 0,2,4,7,8,9 = {}",
+                    "TPM: AK and identity key credential-activated; EK {}; PCRs 0,2,4,7,8,9 = {}",
                     if t.ek_cert.is_empty() {
                         "without certificate"
                     } else if trusted {
@@ -764,25 +764,39 @@ impl Agents {
         let Ok(checked) = self.checker.enrollment(nonce, identity, &part, ev) else {
             return Ok(Err(Attest::Denied));
         };
-        // Credential activation proves the AK lives in the TPM that holds
-        // this EK. Stateless: derived from the nonce and the evidence, so
-        // the second round needs nothing stored.
-        let cred = self.credential(nonce, evidence);
+        // Credential activation proves the AK and the identity key live in
+        // the TPM that holds this EK (N43): one credential per key, each
+        // bound to its name; the host returns both. Stateless: derived from
+        // the nonce and the evidence, so the second round needs nothing
+        // stored.
+        let creds = [
+            self.credential(b"openvault/activate/ak/v1", nonce, evidence),
+            self.credential(b"openvault/activate/ident/v1", nonce, evidence),
+        ];
         if activation.is_empty() {
-            let Ok(c) = crypto::tpm::make_credential(&checked.ek, &checked.ak_name, &cred) else {
+            let make = |name: &[u8; 34], cred: &[u8; 32]| {
+                crypto::tpm::make_credential(&checked.ek, name, cred).map(|c| {
+                    proto::tpm::CredentialBlob {
+                        id_object: c.id_object,
+                        secret: c.encrypted_secret,
+                    }
+                })
+            };
+            let (Ok(ak), Ok(ident)) = (
+                make(&checked.ak_name, &creds[0]),
+                make(&checked.ident_name, &creds[1]),
+            ) else {
                 return Ok(Err(Attest::Denied));
             };
-            let blob = proto::tpm::CredentialBlob {
-                id_object: c.id_object,
-                secret: c.encrypted_secret,
-            };
             let mut out = Vec::new();
-            return Ok(Err(match blob.encode(&mut out) {
-                Ok(()) => Attest::Credential(out),
-                Err(_) => Attest::Denied,
-            }));
+            return Ok(Err(
+                match (proto::tpm::CredentialPair { ak, ident }).encode(&mut out) {
+                    Ok(()) => Attest::Credential(out),
+                    Err(_) => Attest::Denied,
+                },
+            ));
         }
-        if !crypto::ct_eq(activation, &cred) {
+        if !crypto::ct_eq(activation, &creds.concat()) {
             return Ok(Err(Attest::Denied));
         }
         let bundle = ekca(v)?;
@@ -830,11 +844,12 @@ impl Agents {
         }
     }
 
-    /// The credential a TPM enrollment must recover.
-    fn credential(&self, nonce: &[u8; 32], evidence: &[u8]) -> [u8; 32] {
+    /// A credential a TPM enrollment must recover, under `label` (one per
+    /// key).
+    fn credential(&self, label: &[u8], nonce: &[u8; 32], evidence: &[u8]) -> [u8; 32] {
         crypto::hash::hmac_sha256(
             self.nonce_key.as_slice(),
-            &[b"openvault/activate/v1", nonce, &sha512_256(&[evidence])],
+            &[label, nonce, &sha512_256(&[evidence])],
         )
     }
 
