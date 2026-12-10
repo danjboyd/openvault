@@ -16,8 +16,8 @@ use openvault_agent::identity::Identity;
 use openvault_agent::link::{self, Server};
 use openvault_agent::{Agent, AgentError, local};
 use proto::vault::{
-    AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AdminPut, ErrorCode, Tier,
-    VaultMsg,
+    AdminApproveOp, AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AdminPut,
+    AdminSimple, ErrorCode, Tier, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::net::{TcpListener, TcpStream};
@@ -73,6 +73,8 @@ fn m2_acceptance() {
     let ca_der = read(vaultd::service::CA_CERT);
     let (akey, spki) = vaultd::pki::generate_admin_key().unwrap();
     let acert = vault.issue_admin("alice", &spki, t).unwrap();
+    let (bkey, bspki) = vaultd::pki::generate_admin_key().unwrap();
+    let bcert = vault.issue_admin("bob", &bspki, t).unwrap();
 
     // vaultd: keeper state behind the hybrid-TLS frontend.
     let state = Arc::new(Mutex::new(State::Unsealed(
@@ -117,20 +119,53 @@ fn m2_acceptance() {
         "secret \"app/key\" {{\n allow host web01 account {me:?}{app_rule} tier T3\n lease soft 5m hard 1h\n}}\n\
          secret \"app/other\" {{\n allow host web01 account {me:?} app \"/usr/bin/someone-else\" tier T3\n}}\n"
     );
+    let VaultMsg::AdminPendingOp(op) = admin_call(
+        &mut admin,
+        &VaultMsg::AdminPolicyPush(AdminPolicyPush {
+            request_id: [1; 16],
+            issued_at: t,
+            auth: vaultd::adminsig::sign(
+                &akey,
+                &acert,
+                vaultd::adminsig::POLICY_LABEL,
+                &vaultd::adminsig::policy_message(t, policy.as_bytes()),
+            )
+            .unwrap(),
+            policy: policy.into_bytes(),
+        }),
+    ) else {
+        panic!("policy push is not pending");
+    };
+    // Bob, a second admin, approves it (two-person, M3 step 6).
+    let mut bob = Client::connect(
+        TcpStream::connect(addr).unwrap(),
+        tls::client_config(&ca_der, &bcert, &bkey).unwrap(),
+        "vault.test",
+    )
+    .unwrap();
+    let VaultMsg::AdminOpList(list) = admin_call(
+        &mut bob,
+        &VaultMsg::AdminOpsPending(AdminSimple {
+            request_id: [1; 16],
+        }),
+    ) else {
+        panic!("no op list");
+    };
+    let review = list.entries.first().unwrap().review;
     assert!(matches!(
         admin_call(
-            &mut admin,
-            &VaultMsg::AdminPolicyPush(AdminPolicyPush {
+            &mut bob,
+            &VaultMsg::AdminApprove(AdminApproveOp {
                 request_id: [1; 16],
-                issued_at: t,
+                op_id: op.op_id,
+                review,
                 auth: vaultd::adminsig::sign(
-                    &akey,
-                    &acert,
-                    vaultd::adminsig::POLICY_LABEL,
-                    &vaultd::adminsig::policy_message(t, policy.as_bytes()),
+                    &bkey,
+                    &bcert,
+                    vaultd::ops::APPROVE_OP_LABEL,
+                    &vaultd::ops::approve_op_message(&op.op_id, &review),
                 )
                 .unwrap(),
-                policy: policy.into_bytes(),
             })
         ),
         VaultMsg::AdminOk(_)

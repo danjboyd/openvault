@@ -434,3 +434,38 @@ behind its seam until the owner decides otherwise.
   7. The parent's restart log named the wrong children after step 3 (a
      fixed three-name list zipped with four processes); it now uses one
      `ROLES` list in start order.
+
+- **N23. Two-person operations (M3 step 6, 2026-12-10).** Delete and
+  policy push now need a second, different admin within 24 hours, as the
+  spec asks. Decisions:
+  1. **Both admins sign, and the keeper verifies both** (as in N13). The
+     first signs the operation (label `admin-op`, over the issue time and
+     the encoded operation; a policy push keeps its N13 signature). The
+     second signs the operation ID and a review hash of the stored pending
+     record (label `admin-approve-op`). A compromised frontend can neither
+     start nor approve an operation. Delete was trusted from the
+     frontend's principal until now (N13.5); it no longer is.
+  2. **"Different" means a different admin name**, from the certificate's
+     URI SAN. `vaultd init` refuses duplicate names and warns when only
+     one admin is issued. Step 8's allowlist will make removing an admin
+     immediate. There is no single-admin bypass: a vault with one admin
+     can't delete or change policy, as the spec's checklist expects ("at
+     least two, for approvals").
+  3. **Checks happen when the operation starts**: signature, freshness
+     (issue time within 5 minutes of the keeper's clock, so a frontend
+     can't hold a request back), and that it could run (the secret
+     exists; the policy parses and grants no `sys/` name, checked by the
+     policy process with the new `check` question, which applies nothing).
+     At approval a policy must still be newer than the stored one, so
+     approving an older push after a newer one is refused (no rollback).
+  4. **Pending records are ordinary sealed records**, `sys/pending/<op
+     id>`, covered by the signed root. One is deleted *before* its
+     operation runs, so one approval runs it at most once. If the
+     operation then fails, the admins start again. Lapsed records are
+     removed when listed.
+  5. `vaultctl approve ID FP HOST [TIER]` became `enroll approve`. Bare
+     `approve OPID` is the second admin's step, and `ops` lists what is
+     pending. Enrollment approval stays one admin (the spec: "per
+     config"), until a config file exists.
+  6. Still to do in this step: break-glass `get` (`-g`), which today is
+     one admin.

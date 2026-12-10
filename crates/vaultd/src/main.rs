@@ -95,6 +95,16 @@ fn init(o: &Opts) -> Result<(), String> {
     if !o.admins.is_empty() && o.out.is_none() {
         return Err("-a needs -o OUTDIR for the admin certificates".into());
     }
+    // Two-person operations tell admins apart by name (DECISIONS N23).
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some((dup, _)) = o.admins.iter().find(|(name, _)| !seen.insert(name)) {
+        return Err(format!("admin name {dup:?} given twice"));
+    }
+    if o.admins.len() == 1 {
+        eprintln!(
+            "vaultd: WARNING: one admin; delete and policy push need a second, different admin"
+        );
+    }
     let spkis = o
         .admins
         .iter()

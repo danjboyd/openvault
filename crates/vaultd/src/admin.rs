@@ -2,21 +2,23 @@
 //!
 //! The TLS frontend authenticates the admin from the client certificate and
 //! passes the decoded request here; the response goes back on the same
-//! connection. In M1 every authenticated admin may do every admin operation;
-//! per-admin roles and the multi-admin approval flow (`NEEDS_APPROVAL`) come
-//! with the policy engine in M2.
+//! connection. Every authenticated admin may do every admin operation;
+//! delete and policy push need a second admin (two-person operations,
+//! [`crate::ops`]), and both admins sign.
 
 use crate::agents::{Agents, Attest, Fetched, is_reserved};
 use crate::keeper::{KeeperError, Progress};
+use crate::ops::{self, Done, Op};
 use crate::service::{SealedVault, ServiceError, Vault};
 use crate::session::{MAX_PUSHES, Principal, Push, Target};
 use crate::storage::Storage;
 use crate::store::Store;
 use crate::store::StoreError;
 use proto::vault::{
-    AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminSecretValue, AdminStatusInfo,
-    AttestChallenge, AttestCredential, CertIssue, Error as ErrMsg, ErrorCode, Invalidate,
-    InvalidateEntry, ListEntry, NodeRole, Revoked, UnsealKind, VaultMsg,
+    AdminEnrollCode, AdminEnrollList, AdminListResult, AdminOk, AdminOpList, AdminPendingOp,
+    AdminSecretValue, AdminStatusInfo, AttestChallenge, AttestCredential, CertIssue,
+    Error as ErrMsg, ErrorCode, Invalidate, InvalidateEntry, ListEntry, NodeRole, Revoked,
+    UnsealKind, VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 
@@ -118,6 +120,16 @@ impl<S: Storage> State<S> {
             return (err(rid, ErrorCode::DENIED), Vec::new());
         }
         let mut pushes = Vec::new();
+        if matches!(
+            req,
+            VaultMsg::AdminDelete(_)
+                | VaultMsg::AdminPolicyPush(_)
+                | VaultMsg::AdminOpsPending(_)
+                | VaultMsg::AdminApprove(_)
+        ) {
+            let reply = self.two_person(req, now, &mut pushes);
+            return (reply, pushes);
+        }
         let ok = || VaultMsg::AdminOk(AdminOk { request_id: rid });
         let reply = match req {
             VaultMsg::AdminStatus(m) => self.status(m.request_id),
@@ -131,13 +143,6 @@ impl<S: Storage> State<S> {
                     v.put(&m.name, m.value.expose(), NO_POLICY, now)
                         .map(|_| ok())
                 });
-                if matches!(r, VaultMsg::AdminOk(_)) {
-                    pushes.extend(invalidate_pushes(core::slice::from_ref(&m.name)));
-                }
-                r
-            }
-            VaultMsg::AdminDelete(m) => {
-                let r = self.with_vault(rid, |v, _| v.delete(&m.name, now).map(|_| ok()));
                 if matches!(r, VaultMsg::AdminOk(_)) {
                     pushes.extend(invalidate_pushes(core::slice::from_ref(&m.name)));
                 }
@@ -169,17 +174,6 @@ impl<S: Storage> State<S> {
                 })
             }
             VaultMsg::AdminList(m) => self.list(&m),
-            VaultMsg::AdminPolicyPush(m) => {
-                let mut changed = Vec::new();
-                let r = self.with_vault(rid, |v, a| {
-                    // The keeper checks the admin's own signature (N13).
-                    changed = a.push_policy(v, &m.policy, m.issued_at, &m.auth, now)?;
-                    Ok(ok())
-                });
-                // Agents drop names whose grants changed at once.
-                pushes.extend(invalidate_pushes(&changed));
-                r
-            }
             VaultMsg::AdminEkcaPush(m) => self.with_vault(rid, |v, _| {
                 Agents::push_ekca(v, &m.bundle, m.issued_at, &m.auth, now).map(|()| ok())
             }),
@@ -215,6 +209,51 @@ impl<S: Storage> State<S> {
             _ => err(rid, ErrorCode::UNAVAILABLE),
         };
         (reply, pushes)
+    }
+
+    /// Operations that need a second admin ([`crate::ops`]).
+    fn two_person(&mut self, req: VaultMsg, now: u64, pushes: &mut Vec<Push>) -> VaultMsg {
+        let rid = *req.request_id();
+        match req {
+            // Two-person: the first admin's signed request becomes pending.
+            VaultMsg::AdminDelete(m) => self.with_vault(rid, |v, a| {
+                let op = Op::Delete(m.name.clone());
+                ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
+            }),
+            VaultMsg::AdminPolicyPush(m) => self.with_vault(rid, |v, a| {
+                // The keeper checks the admin's own signature (N13).
+                let op = Op::Policy {
+                    text: m.policy.clone(),
+                    issued_at: m.issued_at,
+                };
+                ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
+            }),
+            VaultMsg::AdminOpsPending(_) => self.with_vault(rid, |v, a| {
+                ops::pending(a, v, now).map(|entries| {
+                    VaultMsg::AdminOpList(AdminOpList {
+                        request_id: rid,
+                        entries,
+                    })
+                })
+            }),
+            VaultMsg::AdminApprove(m) => {
+                let mut done = None;
+                let r = self.with_vault(rid, |v, a| {
+                    done = Some(ops::approve(a, v, &m.op_id, &m.review, &m.auth, now)?);
+                    Ok(VaultMsg::AdminOk(AdminOk { request_id: rid }))
+                });
+                // Agents drop what changed at once.
+                match done {
+                    Some(Done::Deleted(name)) => {
+                        pushes.extend(invalidate_pushes(core::slice::from_ref(&name)));
+                    }
+                    Some(Done::Policy(changed)) => pushes.extend(invalidate_pushes(&changed)),
+                    None => {}
+                }
+                r
+            }
+            _ => err(rid, ErrorCode::UNAVAILABLE),
+        }
     }
 
     fn agent(&mut self, cert_id: Option<[u8; 16]>, req: VaultMsg, now: u64) -> VaultMsg {
@@ -417,6 +456,14 @@ fn revoked_push(id: [u8; 16]) -> Option<Push> {
 }
 
 /// The secret name an admin request targets, if any.
+fn pending_op(request_id: [u8; 16], (op_id, expires_at): ([u8; 16], u64)) -> VaultMsg {
+    VaultMsg::AdminPendingOp(AdminPendingOp {
+        request_id,
+        op_id,
+        expires_at,
+    })
+}
+
 fn admin_target_name(m: &VaultMsg) -> Option<&str> {
     Some(match m {
         VaultMsg::AdminPut(x) | VaultMsg::AdminRotate(x) => x.name.as_str(),
@@ -446,13 +493,15 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         VaultMsg::AdminEkcaPush(x) => x.request_id,
         VaultMsg::AdminEnrollBegin(x) => x.request_id,
         VaultMsg::AdminEnrollPending(x)
+        | VaultMsg::AdminOpsPending(x)
         | VaultMsg::AdminAuditVerify(x)
         | VaultMsg::AdminBackupNow(x)
         | VaultMsg::AdminBackupVerify(x)
         | VaultMsg::AdminRotateMaster(x)
         | VaultMsg::AdminPromote(x) => x.request_id,
         VaultMsg::AdminEnrollApprove(x) => x.request_id,
-        VaultMsg::AdminEnrollRevoke(x) | VaultMsg::AdminApprove(x) => x.request_id,
+        VaultMsg::AdminEnrollRevoke(x) => x.request_id,
+        VaultMsg::AdminApprove(x) => x.request_id,
         VaultMsg::AdminEnrollMigrate(x) => x.request_id,
         VaultMsg::AdminAuditTail(x) => x.request_id,
         VaultMsg::AdminRestore(x) => x.request_id,

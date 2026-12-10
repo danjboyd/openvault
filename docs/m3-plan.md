@@ -161,19 +161,71 @@ Tests: the IPC answers match the in-process evaluator; a dead channel
 denies; a push whose store write fails leaves the keeper reloading; the
 M2 smoke and m3-tpm runs pass with five children.
 
-### 6. Two-person approvals
+### 6. Two-person approvals (delete and policy push done 2026-12-10, DECISIONS N23; break-glass `get` next; design written before the code)
 
-- A generic `pending/<id>` record under `sys/`: the operation, its signed
-  request, the first admin, and the expiry (24 h).
-- `vaultctl approve <id>` from a different admin, whose signature the keeper
-  verifies as in N13. The same admin, an expired operation or a replayed
-  approval are refused.
-- It covers what the spec lists: `delete`, `get` (break-glass, when
-  enabled), `policy push`, `enroll approve` (when config asks for it),
-  `restore --allow-rollback` (M6), and `rekey-shares` / `rotate-master`.
-- vaultctl's current `approve ID FP HOST [TIER]` for enrollments becomes
-  `enroll approve`. A bare `approve <id>` is the second admin's step for any
-  pending operation.
+Spec: "the first admin creates a pending operation with an ID; a second,
+different admin runs `vaultctl approve <id>` within 24 hours." Both steps
+are signed by the admins themselves and verified by the keeper (as in
+N13), so a compromised frontend can neither start nor approve one.
+
+**Starting an operation.** The request carries the first admin's
+signature over the operation. Label `admin-op`, message SHA-512/256 of
+`"openvault/op/v1" | issued_at | op`, where `op` is a kind byte and the
+operation's fields. Policy push keeps its existing signature (N13). The
+keeper verifies the signature and checks that `issued_at` is within 5
+minutes of its clock, so a frontend can't hold a request back. It also
+checks that the operation could run now (the secret exists, the policy
+parses). Then it stores `sys/pending/<op id>`:
+
+- the operation;
+- the first admin's name (from the certificate's URI SAN);
+- the issue time;
+- the expiry, 24 hours later.
+
+It answers `AdminPendingOp{op_id, expires_at}`.
+
+**Listing.** `vaultctl ops` shows each pending operation: ID, kind, a
+summary (the secret name; for a policy, its hash and the names whose
+grants would change), who asked, the expiry, and a review hash
+(SHA-512/256 of the stored record).
+
+**Approving.** `vaultctl approve <op id>` fetches the list, shows the
+operation, and signs `"openvault/approve-op/v1" | op_id | review` (label
+`admin-approve`). The keeper refuses:
+
+- a signature that doesn't verify;
+- an approver with the same admin name as the requester;
+- an expired operation;
+- a review hash that doesn't match the stored record.
+
+It deletes the pending record *before* running the operation, so an
+approval can't run it twice. A failure after that is reported, and the
+admin starts again. Expired records are removed when listed.
+
+**Operations covered.**
+
+- **`delete NAME`**: now two-person.
+- **`policy push`**: now two-person. At approval the rollback check still
+  applies (`issued_at` must exceed the stored policy's), but freshness was
+  checked when the operation started.
+- **`enroll approve`**: stays one admin, as today (the spec says "per
+  config"). A `vaultd -2` style switch for it comes with the config file;
+  not now.
+- **`get` (break-glass, `-g`)**: once approved, only the requesting admin
+  may read it, once, within the window, with a signed `get --op ID`. Built
+  after delete and policy push, in this step.
+- **`restore --allow-rollback`, `rekey-shares`, `rotate-master`**: use the
+  same mechanism when their milestones build them.
+
+**Admins.** A vault now needs at least two admin certificates to delete
+or change policy, as the spec's checklist expects ("at least two, for
+approvals"). There is no single-admin bypass. `vaultd init -a` already
+issues several. Admin names must be unique: `init` refuses duplicates.
+Step 8's allowlist makes removal immediate.
+
+**vaultctl.** `approve ID FP HOST [TIER]` for enrollments becomes `enroll
+approve ID FP HOST [TIER]`. Bare `approve ID` is the second admin's step.
+The smoke and m3-tpm scripts get a second admin.
 
 ### 7. Admin keys: YubiKey PIV seam
 

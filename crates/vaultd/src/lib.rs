@@ -14,6 +14,7 @@ mod crashtest;
 pub mod ipc;
 pub mod keeper;
 pub mod ledger;
+pub mod ops;
 pub mod pki;
 pub mod policy;
 #[cfg(unix)]

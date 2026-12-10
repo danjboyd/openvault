@@ -58,7 +58,8 @@ TCTI=swtpm:port=$TPORT
 
 echo "--- vault"
 "$B/vaultctl" keygen alice >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -o "$W/out" > init.out
+"$B/vaultctl" keygen bob >/dev/null
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
@@ -73,7 +74,11 @@ secret "app/t1" {
     lease soft 5m hard 1h
 }
 P
-"$B/vaultctl" policy policy.conf
+"$B/vaultctl" policy policy.conf > op.out
+# Two-person (M3 step 6): alice can't approve her own push; bob can.
+OP=$(awk '$1=="op"{print $2}' op.out)
+if "$B/vaultctl" approve "$OP"; then echo "FAIL: requester approved own op"; exit 1; fi
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$OP"
 printf 'hunter2' | "$B/vaultctl" put app/t1
 "$B/vaultctl" ekca ekca.pem
 
@@ -84,7 +89,7 @@ echo "$CODE" | "$B/vault-agent" -d "$W/agent" -t "$TCTI" enroll "$ID" | tee agen
 FP=$(awk '/^key fingerprint:/{print $3}' agent-enroll.out)
 "$B/vaultctl" pending | tee pending.out
 grep -q "evidence T1" pending.out || fail "TPM host with a trusted EK certificate is not T1"
-"$B/vaultctl" approve "$ID" "$FP" web01 T1
+"$B/vaultctl" enroll approve "$ID" "$FP" web01 T1
 
 mkdir -p "$W/run"
 export OPENVAULT_AGENT_SOCKET=$W/run/agent.sock
@@ -129,7 +134,7 @@ grep -q "refused (code 9)" agent.log || fail "agent did not see the attestation 
 "$B/vaultctl" pending | tee pending2.out
 grep -q SUSPENDED pending2.out || fail "host not listed as suspended"
 echo "--- re-approval (signed over the new record) adopts the new PCRs"
-"$B/vaultctl" approve "$ID" "$FP" web01 T1
+"$B/vaultctl" enroll approve "$ID" "$FP" web01 T1
 stop_agent; start_agent
 ./fetch app/t1 > got3.out || fail "re-approved host refused"
 grep -q "len=7" got3.out || fail "wrong value after re-approval"

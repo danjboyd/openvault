@@ -35,12 +35,22 @@ pub trait Authorizer: Send {
     /// [`Reject::Unavailable`] leaves it unknown.
     fn load(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject>;
 
+    /// As [`Authorizer::load`], but leave the current policy as it is: for
+    /// reviewing a policy before a second admin approves it.
+    ///
+    /// # Errors
+    /// [`Reject::Invalid`]; [`Reject::Unavailable`].
+    fn check(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject>;
+
     /// Decide a fetch under the current policy: the lease, or `None`.
     ///
     /// # Errors
     /// [`Reject::Unavailable`].
-    fn authorize(&mut self, name: &SecretName, who: &Requester<'_>)
-    -> Result<Option<Lease>, Reject>;
+    fn authorize(
+        &mut self,
+        name: &SecretName,
+        who: &Requester<'_>,
+    ) -> Result<Option<Lease>, Reject>;
 }
 
 /// Names whose grants differ between two policies (all names in either if
@@ -65,16 +75,27 @@ pub struct Local {
     policy: Policy,
 }
 
-impl Authorizer for Local {
-    fn load(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
+impl Local {
+    fn parse(&self, text: &[u8]) -> Result<(Policy, Vec<SecretName>), Reject> {
         let src = core::str::from_utf8(text).map_err(|_| Reject::Invalid)?;
         let parsed = policy::parse(src).map_err(|_| Reject::Invalid)?;
         if parsed.secrets.keys().any(|n| is_reserved(n.as_str())) {
             return Err(Reject::Invalid);
         }
         let changed = changed_names(&self.policy, &parsed);
+        Ok((parsed, changed))
+    }
+}
+
+impl Authorizer for Local {
+    fn load(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
+        let (parsed, changed) = self.parse(text)?;
         self.policy = parsed;
         Ok(changed)
+    }
+
+    fn check(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
+        Ok(self.parse(text)?.1)
     }
 
     fn authorize(
@@ -94,6 +115,7 @@ impl Authorizer for Local {
 
 const P_LOAD: u8 = 1;
 const P_AUTHORIZE: u8 = 2;
+const P_CHECK: u8 = 3;
 const R_OK: u8 = 0;
 const R_ERR: u8 = 1;
 
@@ -171,11 +193,11 @@ impl<T: std::io::Read + std::io::Write> AuthzClient<T> {
     }
 }
 
-impl<T: std::io::Read + std::io::Write + Send> Authorizer for AuthzClient<T> {
-    fn load(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
+impl<T: std::io::Read + std::io::Write> AuthzClient<T> {
+    fn names(&mut self, op: u8, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
         let mut b = Vec::new();
         put_blob(&mut b, text, policy::MAX_POLICY_LEN).map_err(|_| Reject::Invalid)?;
-        let out = self.call(P_LOAD, &b)?;
+        let out = self.call(op, &b)?;
         let mut r = proto::Reader::new(&out);
         let names = (|| {
             let n = r.u16()?;
@@ -186,6 +208,16 @@ impl<T: std::io::Read + std::io::Write + Send> Authorizer for AuthzClient<T> {
         .map_err(|_| Reject::Unavailable)?;
         r.finish().map_err(|_| Reject::Unavailable)?;
         Ok(names)
+    }
+}
+
+impl<T: std::io::Read + std::io::Write + Send> Authorizer for AuthzClient<T> {
+    fn load(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
+        self.names(P_LOAD, text)
+    }
+
+    fn check(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
+        self.names(P_CHECK, text)
     }
 
     fn authorize(
@@ -218,10 +250,15 @@ fn handle(p: &mut Local, op: u8, body: &[u8]) -> Result<Vec<u8>, ()> {
     let mut r = proto::Reader::new(body);
     let mut out = Vec::new();
     match op {
-        P_LOAD => {
+        P_LOAD | P_CHECK => {
             let text = r.blob(policy::MAX_POLICY_LEN).map_err(drop)?;
             r.finish().map_err(drop)?;
-            let changed = p.load(text).map_err(drop)?;
+            let changed = if op == P_LOAD {
+                p.load(text)
+            } else {
+                p.check(text)
+            }
+            .map_err(drop)?;
             put_count(&mut out, changed.len()).map_err(drop)?;
             for n in &changed {
                 n.write(&mut out).map_err(drop)?;

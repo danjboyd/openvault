@@ -818,8 +818,8 @@ mod tests {
         use crypto::e2e::{self, AgentKemSecret};
         use crypto::ident::IdentityKey;
         use proto::vault::{
-            AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush, AttestResponse,
-            CallerClaims, EvidenceKind, Fetch, Hello,
+            AdminApproveOp, AdminById, AdminEnrollApproval, AdminEnrollBegin, AdminPolicyPush,
+            AdminSimple, AttestResponse, CallerClaims, EvidenceKind, Fetch, Hello,
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -834,6 +834,8 @@ mod tests {
         let ca_der = read(service::CA_CERT);
         let (akey, spki) = generate_admin_key().unwrap();
         let acert = vault.issue_admin("alice", &spki, now).unwrap();
+        let (bkey, bspki) = generate_admin_key().unwrap();
+        let bcert = vault.issue_admin("bob", &bspki, now).unwrap();
         let state = Arc::new(Mutex::new(State::Unsealed(
             vault,
             crate::agents::Agents::new(),
@@ -869,21 +871,48 @@ mod tests {
         let id = code.enrollment_id;
         let policy =
             br#"secret "app/key" { allow host web01 account "svc" tier T3 lease soft 5m hard 1h }"#;
-        assert!(matches!(
-            admin
-                .call(&VaultMsg::AdminPolicyPush(AdminPolicyPush {
-                    request_id: [2; 16],
-                    policy: policy.to_vec(),
-                    issued_at: now,
-                    auth: crate::adminsig::sign(
-                        &akey,
-                        &acert,
-                        crate::adminsig::POLICY_LABEL,
-                        &crate::adminsig::policy_message(now, policy),
-                    )
-                    .unwrap(),
-                }))
+        let VaultMsg::AdminPendingOp(op) = admin
+            .call(&VaultMsg::AdminPolicyPush(AdminPolicyPush {
+                request_id: [2; 16],
+                policy: policy.to_vec(),
+                issued_at: now,
+                auth: crate::adminsig::sign(
+                    &akey,
+                    &acert,
+                    crate::adminsig::POLICY_LABEL,
+                    &crate::adminsig::policy_message(now, policy),
+                )
                 .unwrap(),
+            }))
+            .unwrap()
+        else {
+            panic!("policy push is not pending");
+        };
+        // A second admin reviews and approves it over their own connection.
+        let mut bob = connect(client_config(&ca_der, &bcert, &bkey).unwrap()).unwrap();
+        let VaultMsg::AdminOpList(list) = bob
+            .call(&VaultMsg::AdminOpsPending(AdminSimple {
+                request_id: [2; 16],
+            }))
+            .unwrap()
+        else {
+            panic!("no op list");
+        };
+        let review = list.entries.first().unwrap().review;
+        assert!(matches!(
+            bob.call(&VaultMsg::AdminApprove(AdminApproveOp {
+                request_id: [2; 16],
+                op_id: op.op_id,
+                review,
+                auth: crate::adminsig::sign(
+                    &bkey,
+                    &bcert,
+                    crate::ops::APPROVE_OP_LABEL,
+                    &crate::ops::approve_op_message(&op.op_id, &review),
+                )
+                .unwrap(),
+            }))
+            .unwrap(),
             VaultMsg::AdminOk(_)
         ));
         // sys/ names are the vault's own.

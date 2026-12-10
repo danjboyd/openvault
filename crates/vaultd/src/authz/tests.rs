@@ -29,11 +29,23 @@ fn who<'a>(host: &'a str, tier: Tier, account: &'a str, app: Option<&'a str>) ->
 /// Requests whose answers must agree between `Local` and the process.
 fn cases() -> Vec<(SecretName, Requester<'static>)> {
     vec![
-        (n("db/pw"), who("web01", Tier::T3, "billing", Some("/usr/bin/billing"))),
-        (n("db/pw"), who("web02", Tier::T1, "billing", Some("/usr/bin/billing"))),
-        (n("db/pw"), who("web03", Tier::T1, "billing", Some("/usr/bin/billing"))),
+        (
+            n("db/pw"),
+            who("web01", Tier::T3, "billing", Some("/usr/bin/billing")),
+        ),
+        (
+            n("db/pw"),
+            who("web02", Tier::T1, "billing", Some("/usr/bin/billing")),
+        ),
+        (
+            n("db/pw"),
+            who("web03", Tier::T1, "billing", Some("/usr/bin/billing")),
+        ),
         (n("db/pw"), who("web01", Tier::T3, "billing", None)),
-        (n("db/pw"), who("web01", Tier::T3, "other", Some("/usr/bin/billing"))),
+        (
+            n("db/pw"),
+            who("web01", Tier::T3, "other", Some("/usr/bin/billing")),
+        ),
         (n("t1/only"), who("web01", Tier::T1, "ops", None)),
         (n("t1/only"), who("web01", Tier::T3, "ops", None)),
         (n("nope"), who("web01", Tier::T1, "ops", None)),
@@ -53,6 +65,10 @@ fn policy_process_answers_like_local() {
     for (name, w) in cases() {
         assert_eq!(remote.authorize(&name, &w), Ok(None));
     }
+    // Checking reports the changes but applies nothing.
+    assert_eq!(remote.check(POLICY), Ok(vec![n("db/pw"), n("t1/only")]));
+    assert_eq!(remote.check(b"secret {"), Err(Reject::Invalid));
+    assert_eq!(remote.authorize(&cases()[0].0, &cases()[0].1), Ok(None));
     let changed = remote.load(POLICY).unwrap();
     assert_eq!(changed, vec![n("db/pw"), n("t1/only")]);
     assert_eq!(local.load(POLICY).unwrap(), changed);

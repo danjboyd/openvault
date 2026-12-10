@@ -632,6 +632,10 @@ impl AdminPut {
 pub struct AdminDelete {
     pub request_id: RequestId,
     pub name: SecretName,
+    /// When the admin signed it (Unix seconds).
+    pub issued_at: u64,
+    /// The admin's signature over the operation (two-person, M3 step 6).
+    pub auth: AdminAuth,
 }
 
 impl Message for AdminDelete {
@@ -639,13 +643,17 @@ impl Message for AdminDelete {
 
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
-        self.name.write(out)
+        self.name.write(out)?;
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             request_id: read_rid(r)?,
             name: SecretName::read(r)?,
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
         })
     }
 }
@@ -1054,6 +1062,98 @@ impl Message for AdminPendingOp {
     }
 }
 
+/// `ADMIN_APPROVE`: the second admin's signed approval of a pending
+/// operation, over its ID and the review hash `ops` showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminApproveOp {
+    pub request_id: RequestId,
+    pub op_id: [u8; 16],
+    /// Hash of the pending record being approved.
+    pub review: [u8; 32],
+    pub auth: AdminAuth,
+}
+
+impl Message for AdminApproveOp {
+    const TYPE: MsgType = MsgType::AdminApprove;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.op_id);
+        out.extend_from_slice(&self.review);
+        self.auth.write(out)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            op_id: r.array()?,
+            review: r.array()?,
+            auth: AdminAuth::read(r)?,
+        })
+    }
+}
+
+/// One pending two-person operation, as `vaultctl ops` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingOp {
+    pub op_id: [u8; 16],
+    /// Operation kind (1 delete, 2 policy push).
+    pub kind: u8,
+    /// Human-readable summary for review.
+    pub summary: String,
+    /// The requesting admin's name.
+    pub requested_by: String,
+    /// Unix seconds after which it lapses.
+    pub expires_at: u64,
+    /// Hash of the record under review; the approval signs it.
+    pub review: [u8; 32],
+}
+
+/// `ADMIN_OP_LIST`: pending two-person operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminOpList {
+    pub request_id: RequestId,
+    pub entries: Vec<PendingOp>,
+}
+
+impl Message for AdminOpList {
+    const TYPE: MsgType = MsgType::AdminOpList;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_count(out, self.entries.len())?;
+        for e in &self.entries {
+            out.extend_from_slice(&e.op_id);
+            put_u8(out, e.kind);
+            put_string(out, &e.summary)?;
+            put_string(out, &e.requested_by)?;
+            put_u64(out, e.expires_at);
+            out.extend_from_slice(&e.review);
+        }
+        Ok(())
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        let request_id = read_rid(r)?;
+        let n = r.count()?;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            entries.push(PendingOp {
+                op_id: r.array()?,
+                kind: r.u8()?,
+                summary: r.string()?,
+                requested_by: r.string()?,
+                expires_at: r.u64()?,
+                review: r.array()?,
+            });
+        }
+        Ok(Self {
+            request_id,
+            entries,
+        })
+    }
+}
+
 /// `ADMIN_STATUS_INFO`: sealed state, role, counter, last scrub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminStatusInfo {
@@ -1343,7 +1443,8 @@ pub enum VaultMsg {
     AdminEnrollApprove(AdminEnrollApproval),
     AdminEnrollRevoke(AdminById),
     AdminEnrollMigrate(AdminEnrollMigrate),
-    AdminApprove(AdminById),
+    AdminApprove(AdminApproveOp),
+    AdminOpsPending(AdminSimple),
     AdminAuditTail(AdminAuditTail),
     AdminAuditVerify(AdminSimple),
     AdminBackupNow(AdminSimple),
@@ -1359,6 +1460,7 @@ pub enum VaultMsg {
     AdminSecretValue(AdminSecretValue),
     AdminEnrollCode(AdminEnrollCode),
     AdminEnrollList(AdminEnrollList),
+    AdminOpList(AdminOpList),
     AdminAuditEntries(AdminAuditEntries),
 }
 
@@ -1388,6 +1490,7 @@ impl VaultMsg {
             Self::AttestCredential(_) => MsgType::AttestCredential,
             Self::AdminEnrollBegin(_) => MsgType::AdminEnrollBegin,
             Self::AdminEnrollPending(_) => MsgType::AdminEnrollPending,
+            Self::AdminOpsPending(_) => MsgType::AdminOpsPending,
             Self::AdminEnrollApprove(_) => MsgType::AdminEnrollApprove,
             Self::AdminEnrollRevoke(_) => MsgType::AdminEnrollRevoke,
             Self::AdminEnrollMigrate(_) => MsgType::AdminEnrollMigrate,
@@ -1407,6 +1510,7 @@ impl VaultMsg {
             Self::AdminSecretValue(_) => MsgType::AdminSecretValue,
             Self::AdminEnrollCode(_) => MsgType::AdminEnrollCode,
             Self::AdminEnrollList(_) => MsgType::AdminEnrollList,
+            Self::AdminOpList(_) => MsgType::AdminOpList,
             Self::AdminAuditEntries(_) => MsgType::AdminAuditEntries,
         }
     }
@@ -1426,6 +1530,7 @@ impl VaultMsg {
             Self::Error(m) => &m.request_id,
             Self::AdminStatus(m)
             | Self::AdminEnrollPending(m)
+            | Self::AdminOpsPending(m)
             | Self::AdminAuditVerify(m)
             | Self::AdminBackupNow(m)
             | Self::AdminBackupVerify(m)
@@ -1441,7 +1546,8 @@ impl VaultMsg {
             Self::AttestCredential(m) => &m.request_id,
             Self::AdminEnrollBegin(m) => &m.request_id,
             Self::AdminEnrollApprove(m) => &m.request_id,
-            Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => &m.request_id,
+            Self::AdminEnrollRevoke(m) => &m.request_id,
+            Self::AdminApprove(m) => &m.request_id,
             Self::AdminEnrollMigrate(m) => &m.request_id,
             Self::AdminAuditTail(m) => &m.request_id,
             Self::AdminRestore(m) => &m.request_id,
@@ -1453,6 +1559,7 @@ impl VaultMsg {
             Self::AdminSecretValue(m) => &m.request_id,
             Self::AdminEnrollCode(m) => &m.request_id,
             Self::AdminEnrollList(m) => &m.request_id,
+            Self::AdminOpList(m) => &m.request_id,
             Self::AdminAuditEntries(m) => &m.request_id,
         }
     }
@@ -1475,6 +1582,7 @@ impl VaultMsg {
             Self::Error(m) => m.encode_body(out),
             Self::AdminStatus(m)
             | Self::AdminEnrollPending(m)
+            | Self::AdminOpsPending(m)
             | Self::AdminAuditVerify(m)
             | Self::AdminBackupNow(m)
             | Self::AdminBackupVerify(m)
@@ -1493,10 +1601,11 @@ impl VaultMsg {
             Self::AttestCredential(m) => m.encode_body(out),
             Self::AdminEnrollBegin(m) => m.encode_body(out),
             Self::AdminEnrollApprove(m) => m.encode_body(out),
-            Self::AdminEnrollRevoke(m) | Self::AdminApprove(m) => {
+            Self::AdminEnrollRevoke(m) => {
                 m.encode_body(out);
                 Ok(())
             }
+            Self::AdminApprove(m) => m.encode_body(out),
             Self::AdminEnrollMigrate(m) => m.encode_body(out),
             Self::AdminAuditTail(m) => m.encode_body(out),
             Self::AdminRestore(m) => m.encode_body(out),
@@ -1508,6 +1617,7 @@ impl VaultMsg {
             Self::AdminSecretValue(m) => m.encode_body(out),
             Self::AdminEnrollCode(m) => m.encode_body(out),
             Self::AdminEnrollList(m) => m.encode_body(out),
+            Self::AdminOpList(m) => m.encode_body(out),
             Self::AdminAuditEntries(m) => m.encode_body(out),
         }
     }
@@ -1560,7 +1670,8 @@ impl VaultMsg {
             MsgType::AdminEnrollMigrate => {
                 Self::AdminEnrollMigrate(AdminEnrollMigrate::decode(payload)?)
             }
-            MsgType::AdminApprove => Self::AdminApprove(AdminById::decode(payload)?),
+            MsgType::AdminApprove => Self::AdminApprove(AdminApproveOp::decode(payload)?),
+            MsgType::AdminOpsPending => Self::AdminOpsPending(AdminSimple::decode(payload)?),
             MsgType::AdminAuditTail => Self::AdminAuditTail(AdminAuditTail::decode(payload)?),
             MsgType::AdminAuditVerify => Self::AdminAuditVerify(AdminSimple::decode(payload)?),
             MsgType::AdminBackupNow => Self::AdminBackupNow(AdminSimple::decode(payload)?),
@@ -1576,6 +1687,7 @@ impl VaultMsg {
             MsgType::AdminSecretValue => Self::AdminSecretValue(AdminSecretValue::decode(payload)?),
             MsgType::AdminEnrollCode => Self::AdminEnrollCode(AdminEnrollCode::decode(payload)?),
             MsgType::AdminEnrollList => Self::AdminEnrollList(AdminEnrollList::decode(payload)?),
+            MsgType::AdminOpList => Self::AdminOpList(AdminOpList::decode(payload)?),
             MsgType::AdminAuditEntries => {
                 Self::AdminAuditEntries(AdminAuditEntries::decode(payload)?)
             }
@@ -1714,6 +1826,11 @@ mod tests {
             VaultMsg::AdminDelete(AdminDelete {
                 request_id: RID,
                 name: name("x"),
+                issued_at: 1_800_000_000,
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 64],
+                },
             }),
             VaultMsg::AdminList(AdminList {
                 request_id: RID,
@@ -1754,7 +1871,16 @@ mod tests {
                 request_id: RID,
                 old_host: "oci-web03".into(),
             }),
-            VaultMsg::AdminApprove(by_id),
+            VaultMsg::AdminApprove(AdminApproveOp {
+                request_id: RID,
+                op_id: [3; 16],
+                review: [8; 32],
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 71],
+                },
+            }),
+            VaultMsg::AdminOpsPending(simple.clone()),
             VaultMsg::AdminAuditTail(AdminAuditTail {
                 request_id: RID,
                 count: 50,
@@ -1822,6 +1948,17 @@ mod tests {
             VaultMsg::AdminAuditEntries(AdminAuditEntries {
                 request_id: RID,
                 entries: vec![vec![1, 2], vec![]],
+            }),
+            VaultMsg::AdminOpList(AdminOpList {
+                request_id: RID,
+                entries: vec![PendingOp {
+                    op_id: [3; 16],
+                    kind: 1,
+                    summary: "delete db/pw".into(),
+                    requested_by: "alice".into(),
+                    expires_at: 1_800_086_400,
+                    review: [8; 32],
+                }],
             }),
         ]
     }

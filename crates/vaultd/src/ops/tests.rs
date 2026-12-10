@@ -1,0 +1,238 @@
+use super::*;
+use crate::service;
+use zeroize::Zeroizing;
+
+const NOW: u64 = 1_800_000_000;
+
+fn n(s: &str) -> SecretName {
+    SecretName::new(s).unwrap()
+}
+
+fn vault() -> (std::path::PathBuf, Vault) {
+    let r: [u8; 8] = crypto::rng::array();
+    let dir = std::env::temp_dir().join(format!("ov-ops-{}", u64::from_be_bytes(r)));
+    let (_s, v) = service::initialise(&dir, 2, 3, NOW - 10, &["vault.test".to_string()]).unwrap();
+    (dir, v)
+}
+
+struct Admin {
+    key: Zeroizing<Vec<u8>>,
+    cert: Vec<u8>,
+}
+
+impl Admin {
+    fn new(v: &mut Vault, name: &str) -> Self {
+        let (key, spki) = crate::pki::generate_admin_key().unwrap();
+        let cert = v.issue_admin(name, &spki, NOW).unwrap();
+        Self { key, cert }
+    }
+
+    fn sign(&self, label: &str, msg: &[u8]) -> AdminAuth {
+        crate::adminsig::sign(&self.key, &self.cert, label, msg).unwrap()
+    }
+
+    fn delete(
+        &self,
+        a: &mut Agents,
+        v: &mut Vault,
+        name: &str,
+        at: u64,
+    ) -> Result<([u8; 16], u64), ServiceError> {
+        let op = Op::Delete(n(name));
+        let auth = self.sign(OP_LABEL, &op_message(at, &op.encode().unwrap()));
+        request(a, v, op, at, &auth, NOW)
+    }
+
+    fn policy(
+        &self,
+        a: &mut Agents,
+        v: &mut Vault,
+        text: &[u8],
+        at: u64,
+    ) -> Result<([u8; 16], u64), ServiceError> {
+        let auth = self.sign(
+            crate::adminsig::POLICY_LABEL,
+            &crate::adminsig::policy_message(at, text),
+        );
+        let op = Op::Policy {
+            text: text.to_vec(),
+            issued_at: at,
+        };
+        request(a, v, op, at, &auth, NOW)
+    }
+
+    fn approve(
+        &self,
+        a: &mut Agents,
+        v: &mut Vault,
+        op_id: &[u8; 16],
+        now: u64,
+    ) -> Result<Done, ServiceError> {
+        let review = pending(a, v, NOW)
+            .unwrap()
+            .iter()
+            .find(|p| p.op_id == *op_id)
+            .map_or([0; 32], |p| p.review);
+        let auth = self.sign(APPROVE_OP_LABEL, &approve_op_message(op_id, &review));
+        approve(a, v, op_id, &review, &auth, now)
+    }
+}
+
+#[test]
+fn delete_needs_a_second_different_admin_once() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    v.put(&n("db/pw"), b"hunter2", [0; 32], NOW).unwrap();
+
+    let (id, expires) = alice.delete(&mut a, &mut v, "db/pw", NOW).unwrap();
+    assert_eq!(expires, NOW + OP_SECS);
+    // Nothing happens until it is approved.
+    assert!(v.get(&n("db/pw"), None).is_ok());
+    let list = pending(&mut a, &mut v, NOW).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].requested_by, "alice");
+    assert_eq!(list[0].summary, "delete db/pw");
+    // The requester can't approve their own operation.
+    assert_eq!(
+        alice.approve(&mut a, &mut v, &id, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    // Another admin can.
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &id, NOW),
+        Ok(Done::Deleted(n("db/pw")))
+    );
+    assert_eq!(v.get(&n("db/pw"), None).err(), Some(ServiceError::NotFound));
+    // Once only: it is gone from the list and can't be approved again.
+    assert!(pending(&mut a, &mut v, NOW).unwrap().is_empty());
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &id, NOW),
+        Err(ServiceError::NotFound)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bad_requests_and_approvals_are_refused() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    v.put(&n("db/pw"), b"hunter2", [0; 32], NOW).unwrap();
+
+    // A request signed over another name is refused.
+    let op = Op::Delete(n("db/other"));
+    let auth = alice.sign(OP_LABEL, &op_message(NOW, &op.encode().unwrap()));
+    assert_eq!(
+        request(&mut a, &mut v, Op::Delete(n("db/pw")), NOW, &auth, NOW).err(),
+        Some(ServiceError::AdminAuth)
+    );
+    // Stale or future requests (held back by a frontend) are refused.
+    assert_eq!(
+        alice.delete(&mut a, &mut v, "db/pw", NOW - 301).err(),
+        Some(ServiceError::Policy)
+    );
+    assert_eq!(
+        alice.delete(&mut a, &mut v, "db/pw", NOW + 301).err(),
+        Some(ServiceError::Policy)
+    );
+    // A secret that doesn't exist, or a reserved one, can't be deleted.
+    assert_eq!(
+        alice.delete(&mut a, &mut v, "db/none", NOW).err(),
+        Some(ServiceError::NotFound)
+    );
+    assert_eq!(
+        alice.delete(&mut a, &mut v, "sys/policy", NOW).err(),
+        Some(ServiceError::NotFound)
+    );
+    // A bad policy never becomes pending.
+    assert_eq!(
+        alice.policy(&mut a, &mut v, b"secret {", NOW).err(),
+        Some(ServiceError::Policy)
+    );
+    assert!(pending(&mut a, &mut v, NOW).unwrap().is_empty());
+
+    let (id, _) = alice.delete(&mut a, &mut v, "db/pw", NOW).unwrap();
+    // An approval over another review hash, or a forged one, is refused,
+    // and leaves the operation pending.
+    let auth = bob.sign(APPROVE_OP_LABEL, &approve_op_message(&id, &[1; 32]));
+    assert_eq!(
+        approve(&mut a, &mut v, &id, &[1; 32], &auth, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    let review = pending(&mut a, &mut v, NOW).unwrap()[0].review;
+    let mut forged = bob.sign(APPROVE_OP_LABEL, &approve_op_message(&id, &review));
+    if let Some(b) = forged.signature.last_mut() {
+        *b ^= 1;
+    }
+    assert_eq!(
+        approve(&mut a, &mut v, &id, &review, &forged, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    assert_eq!(pending(&mut a, &mut v, NOW).unwrap().len(), 1);
+    // After 24 hours it has lapsed.
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &id, NOW + OP_SECS),
+        Err(ServiceError::NotFound)
+    );
+    assert!(pending(&mut a, &mut v, NOW + OP_SECS).unwrap().is_empty());
+    assert!(v.get(&n("db/pw"), None).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn policy_push_waits_for_approval_and_still_refuses_rollback() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    let p1 = b"secret \"a\" { allow host h1 tier T3 }";
+    let p2 = b"secret \"a\" { }\nsecret \"b\" { }";
+
+    let (id1, _) = alice.policy(&mut a, &mut v, p1, NOW).unwrap();
+    // Signed later, approved first.
+    let (id2, _) = alice.policy(&mut a, &mut v, p2, NOW + 1).unwrap();
+    let list = pending(&mut a, &mut v, NOW).unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(
+        list.iter()
+            .any(|p| p.op_id == id1 && p.summary.ends_with("grants change for: a"))
+    );
+    assert!(v.latest_version(&n(crate::agents::POLICY_NAME)).is_none());
+    // Approved hours later: freshness was checked when it started.
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &id2, NOW + 7200),
+        Ok(Done::Policy(vec![n("a"), n("b")]))
+    );
+    // The older one would roll the policy back: refused, and consumed.
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &id1, NOW + 7200),
+        Err(ServiceError::Policy)
+    );
+    assert!(pending(&mut a, &mut v, NOW + 7200).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pending_record_round_trips_and_rejects_junk() {
+    let p = Pending {
+        op_id: [3; 16],
+        requested_by: "alice".into(),
+        expires_at: 9,
+        op: Op::Policy {
+            text: b"x".to_vec(),
+            issued_at: 7,
+        },
+    };
+    let b = p.encode().unwrap();
+    assert_eq!(Pending::decode(&b).unwrap(), p);
+    assert!(Pending::decode(b.get(..b.len() - 1).unwrap()).is_err());
+    let mut v2 = b.clone();
+    v2[0] = 2;
+    assert!(Pending::decode(&v2).is_err());
+    let mut extra = b;
+    extra.push(0);
+    assert!(Pending::decode(&extra).is_err());
+}

@@ -371,7 +371,10 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
         .open("/dev/null")
         .map_err(|e| format!("/dev/null: {e}"))?;
     restrict("parent", dev, sandbox::pledge("stdio rpath proc exec"))?;
-    eprintln!("vaultd: listening on {listen}; starting {} (sealed)", ROLES.join(", "));
+    eprintln!(
+        "vaultd: listening on {listen}; starting {} (sealed)",
+        ROLES.join(", ")
+    );
     loop {
         let mut kids = start_set(&exe, dir_s, &listener, &devnull, dev, admin_get)?;
         loop {

@@ -1,5 +1,5 @@
 .\" ISC license; see LICENSE.
-.Dd $Mdocdate: December 9 2026 $
+.Dd $Mdocdate: December 10 2026 $
 .Dt VAULTCTL 8
 .Os
 .Sh NAME
@@ -30,6 +30,13 @@ The connection options may instead come from
 and
 .Ev OPENVAULT_KEY .
 .Pp
+Deleting a secret and pushing a policy are two-person operations: the
+command prints an operation ID, and nothing happens until a different
+administrator runs
+.Cm approve
+with that ID within 24 hours.
+Both administrators sign, and the vault checks both signatures itself.
+.Pp
 The commands are:
 .Bl -tag -width Ds
 .It Cm keygen Ar prefix
@@ -57,15 +64,19 @@ and tell every connected agent to drop its cached copy.
 Print a secret; only if the vault runs with
 .Fl g .
 .It Cm delete Ar name
-Delete a secret; agents drop cached copies.
+Ask to delete a secret
+.Pq two-person .
+Once approved, agents drop cached copies.
 .It Cm list Op Ar prefix
 List names and their latest versions.
 .It Cm policy Ar file
 Push a
 .Xr policy.conf 5 ,
-signed with the administrator key.
-The vault checks the signature itself and refuses a policy older than the
-current one.
+signed with the administrator key
+.Pq two-person .
+The vault checks the signature itself, refuses a policy that does not
+parse, was signed more than 5 minutes from its clock, or is older than the
+current one, and shows which secrets' grants would change.
 .It Cm ekca Ar file
 Push the bundle of trusted TPM endorsement-key CA certificates
 .Pq PEM ,
@@ -83,7 +94,16 @@ List hosts waiting for approval, with their key fingerprints and a summary
 of their evidence.
 A TPM host whose boot measurements changed is listed as suspended, with the
 old and new values; approving it adopts the new ones.
-.It Cm approve Ar id fingerprint host Op Cm T1 | T2 | T3
+.It Cm ops
+List operations waiting for a second administrator: ID, who asked, expiry
+and a summary.
+.It Cm approve Ar opid
+Approve a pending operation.
+.Nm
+shows it first, and signs its ID and the record exactly as listed.
+The vault refuses the administrator who asked, an expired operation, and
+any second approval.
+.It Cm enroll approve Ar id fingerprint host Op Cm T1 | T2 | T3
 Approve the host key with
 .Ar fingerprint ,
 as printed by

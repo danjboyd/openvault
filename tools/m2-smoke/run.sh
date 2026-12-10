@@ -1,6 +1,6 @@
 #!/bin/sh
 # M2 end-to-end smoke with the real binaries (OpenBSD build VM or Linux):
-# vaultd serve (privsep), vaultctl enroll/approve/policy/rotate/revoke,
+# vaultd serve (privsep), vaultctl enroll/approve/policy/rotate/delete/revoke,
 # vault-agent enroll + run, and a C program linked against libvaultclient.
 # Usage: tools/m2-smoke/run.sh TARGETDIR   (after cargo build --release --workspace)
 # On Linux vaultd has no sandbox yet; set SMOKE_DEV=1 to serve with -D
@@ -28,7 +28,8 @@ cleanup() {
 trap cleanup EXIT
 
 "$B/vaultctl" keygen alice >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -o "$W/out" > init.out
+"$B/vaultctl" keygen bob >/dev/null
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
@@ -53,7 +54,11 @@ secret "app/key" {
     lease soft 5m hard 1h
 }
 P
-"$B/vaultctl" policy policy.conf
+"$B/vaultctl" policy policy.conf > op.out
+# Two-person (M3 step 6): alice can't approve her own push; bob can.
+OP=$(awk '$1=="op"{print $2}' op.out)
+if "$B/vaultctl" approve "$OP"; then echo "FAIL: requester approved own op"; exit 1; fi
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$OP"
 printf 'hunter2' | "$B/vaultctl" put app/key
 "$B/vaultctl" enroll web01 > enroll.out
 ID=$(awk '$1=="id"{print $2}' enroll.out); CODE=$(awk '$1=="code"{print $2}' enroll.out)
@@ -64,10 +69,10 @@ echo "$CODE" | "$B/vault-agent" -d "$W/agent" $TPMOPT enroll "$ID" | tee agent-e
 FP=$(awk '/^key fingerprint:/{print $3}' agent-enroll.out)
 "$B/vaultctl" pending
 echo "--- approving the wrong fingerprint must fail"
-if "$B/vaultctl" approve "$ID" 00000000:00000000:00000000:00000000 web01; then echo "FAIL: wrong fingerprint approved"; exit 1; fi
+if "$B/vaultctl" enroll approve "$ID" 00000000:00000000:00000000:00000000 web01; then echo "FAIL: wrong fingerprint approved"; exit 1; fi
 echo "--- approving under another hostname must fail"
-if "$B/vaultctl" approve "$ID" "$FP" db-prod; then echo "FAIL: relabelled approval accepted"; exit 1; fi
-"$B/vaultctl" approve "$ID" "$FP" web01
+if "$B/vaultctl" enroll approve "$ID" "$FP" db-prod; then echo "FAIL: relabelled approval accepted"; exit 1; fi
+"$B/vaultctl" enroll approve "$ID" "$FP" web01
 
 echo "--- agent"
 mkdir -p "$W/run"
@@ -90,6 +95,17 @@ echo "--- rotate (agent must drop its cached copy)"
 printf 'hunter3' | "$B/vaultctl" rotate app/key
 sleep 0.5
 ./fetch app/key
+echo "--- delete (two-person; agents drop the name once approved)"
+"$B/vaultctl" delete app/key > del.out
+DOP=$(awk '$1=="op"{print $2}' del.out)
+./fetch app/key
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$DOP"
+if OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve "$DOP"; then
+    echo "FAIL: an operation ran twice"; exit 1
+fi
+sleep 0.5
+if ./fetch app/key; then echo "FAIL: deleted secret still served"; exit 1; fi
+[ -z "$("$B/vaultctl" ops)" ] || { echo "FAIL: operations left pending"; exit 1; }
 echo "--- revoke"
 "$B/vaultctl" revoke "$ID"
 sleep 0.5

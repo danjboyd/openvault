@@ -829,6 +829,13 @@ impl Authorizer for Flaky {
         self.inner.load(text)
     }
 
+    fn check(&mut self, text: &[u8]) -> Result<Vec<SecretName>, authz::Reject> {
+        if self.is_down() {
+            return Err(authz::Reject::Unavailable);
+        }
+        self.inner.check(text)
+    }
+
     fn authorize(
         &mut self,
         name: &SecretName,
@@ -859,8 +866,17 @@ fn policy_process_failure_denies_and_resyncs() {
     admin.push(&mut a, &mut v, pol, NOW).unwrap();
     let fetch = |a: &mut Agents, v: &mut Vault| {
         matches!(
-            a.fetch(v, &id, &[7; 16], &n("db/password"), None, "billing", "", NOW)
-                .unwrap(),
+            a.fetch(
+                v,
+                &id,
+                &[7; 16],
+                &n("db/password"),
+                None,
+                "billing",
+                "",
+                NOW
+            )
+            .unwrap(),
             Fetched::Secret { .. }
         )
     };

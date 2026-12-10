@@ -1,0 +1,318 @@
+//! Two-person operations (docs/m3-plan.md step 6, DECISIONS N23).
+//!
+//! The first admin's signed request becomes a pending record,
+//! `sys/pending/<op id>`, sealed like any other. A second, different admin
+//! approves it within 24 hours by signing its ID and the hash of the
+//! record. The keeper verifies both signatures itself (N13), so a
+//! compromised frontend can neither start nor approve an operation. The
+//! record is deleted before the operation runs, so one approval runs it at
+//! most once.
+
+use crate::agents::{Agents, POLICY_CLOCK_SKEW, is_reserved};
+use crate::pki::hex16;
+use crate::service::{ServiceError, Vault};
+use crate::storage::Storage;
+use crypto::hash::sha512_256;
+use proto::codec::{put_blob, put_string, put_u64};
+use proto::vault::{AdminAuth, PendingOp};
+use proto::{Reader, SecretName};
+
+/// Pending operations live under this prefix.
+pub const PENDING_PREFIX: &str = "sys/pending/";
+/// A pending operation lapses after this (spec: 24 hours).
+pub const OP_SECS: u64 = 24 * 3600;
+/// Label for the first admin's signature on an operation.
+pub const OP_LABEL: &str = "admin-op";
+/// Label for the second admin's approval.
+pub const APPROVE_OP_LABEL: &str = "admin-approve-op";
+const RECORD_VERSION: u8 = 1;
+const KIND_DELETE: u8 = 1;
+const KIND_POLICY: u8 = 2;
+
+/// An operation that needs a second admin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// Tombstone a secret.
+    Delete(SecretName),
+    /// Replace the policy (the text and the time its admin signed it).
+    Policy {
+        /// Policy file text.
+        text: Vec<u8>,
+        /// The signed issue time.
+        issued_at: u64,
+    },
+}
+
+impl Op {
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Delete(_) => KIND_DELETE,
+            Self::Policy { .. } => KIND_POLICY,
+        }
+    }
+
+    /// `kind | fields`: what the first admin signs (delete) and what the
+    /// pending record holds.
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] if a field is too large.
+    pub fn encode(&self) -> Result<Vec<u8>, ServiceError> {
+        let mut out = vec![self.kind()];
+        let r = match self {
+            Self::Delete(name) => name.write(&mut out),
+            Self::Policy { text, issued_at } => {
+                put_u64(&mut out, *issued_at);
+                put_blob(&mut out, text, crate::policy::MAX_POLICY_LEN)
+            }
+        };
+        r.map_err(|_| ServiceError::Policy)?;
+        Ok(out)
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, proto::ProtoError> {
+        Ok(match r.u8()? {
+            KIND_DELETE => Self::Delete(SecretName::read(r)?),
+            KIND_POLICY => {
+                let issued_at = r.u64()?;
+                Self::Policy {
+                    text: r.blob(crate::policy::MAX_POLICY_LEN)?.to_vec(),
+                    issued_at,
+                }
+            }
+            _ => return Err(proto::ProtoError::BadValue),
+        })
+    }
+}
+
+/// What the first admin signs for an operation other than a policy push
+/// (which keeps its own signature, `adminsig::policy_message`).
+#[must_use]
+pub fn op_message(issued_at: u64, op: &[u8]) -> Vec<u8> {
+    let mut m = issued_at.to_be_bytes().to_vec();
+    m.extend_from_slice(&sha512_256(&[b"openvault/op/v1", op]));
+    m
+}
+
+/// What the second admin signs.
+#[must_use]
+pub fn approve_op_message(op_id: &[u8; 16], review: &[u8; 32]) -> Vec<u8> {
+    let mut m = b"openvault/approve-op/v1".to_vec();
+    m.extend_from_slice(op_id);
+    m.extend_from_slice(review);
+    m
+}
+
+/// A stored pending operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pending {
+    op_id: [u8; 16],
+    requested_by: String,
+    expires_at: u64,
+    op: Op,
+}
+
+impl Pending {
+    fn encode(&self) -> Result<Vec<u8>, ServiceError> {
+        let mut out = vec![RECORD_VERSION];
+        out.extend_from_slice(&self.op_id);
+        put_string(&mut out, &self.requested_by).map_err(|_| ServiceError::Policy)?;
+        put_u64(&mut out, self.expires_at);
+        out.extend_from_slice(&self.op.encode()?);
+        Ok(out)
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, ServiceError> {
+        let bad = |_| ServiceError::Store(crate::store::StoreError::Corrupt);
+        let mut r = Reader::new(b);
+        if r.u8().map_err(bad)? != RECORD_VERSION {
+            return Err(ServiceError::Store(crate::store::StoreError::Corrupt));
+        }
+        let p = Self {
+            op_id: r.array().map_err(bad)?,
+            requested_by: r.string().map_err(bad)?,
+            expires_at: r.u64().map_err(bad)?,
+            op: Op::read(&mut r).map_err(bad)?,
+        };
+        r.finish().map_err(bad)?;
+        Ok(p)
+    }
+
+    /// The hash the approval signs: the whole record as stored.
+    fn review(&self) -> Result<[u8; 32], ServiceError> {
+        Ok(sha512_256(&[b"openvault/op-review/v1", &self.encode()?]))
+    }
+}
+
+fn record_name(op_id: &[u8; 16]) -> Result<SecretName, ServiceError> {
+    SecretName::new(&format!("{PENDING_PREFIX}{}", hex16(op_id))).map_err(|_| ServiceError::Policy)
+}
+
+fn fresh(issued_at: u64, now: u64) -> bool {
+    issued_at <= now.saturating_add(POLICY_CLOCK_SKEW)
+        && issued_at >= now.saturating_sub(POLICY_CLOCK_SKEW)
+}
+
+/// The first admin's request: verify it, check that the operation could
+/// run now, and store it pending. Returns the operation ID and expiry.
+///
+/// A policy push's `auth` signs `adminsig::policy_message`; any other
+/// operation's signs [`op_message`] over [`Op::encode`].
+///
+/// # Errors
+/// [`ServiceError::AdminAuth`]; [`ServiceError::Policy`] for a stale
+/// request or a bad policy; [`ServiceError::NotFound`] for a delete of a
+/// secret that doesn't exist; vault errors.
+pub fn request<S: Storage>(
+    a: &mut Agents,
+    v: &mut Vault<S>,
+    op: Op,
+    issued_at: u64,
+    auth: &AdminAuth,
+    now: u64,
+) -> Result<([u8; 16], u64), ServiceError> {
+    let requested_by = match &op {
+        Op::Delete(name) => {
+            let admin =
+                v.verify_admin(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
+            if !fresh(issued_at, now) {
+                return Err(ServiceError::Policy);
+            }
+            if is_reserved(name.as_str()) {
+                return Err(ServiceError::NotFound);
+            }
+            // Only a live secret can be deleted (a tombstone reads as gone).
+            v.get(name, None)?;
+            admin
+        }
+        Op::Policy { text, issued_at } => a.policy_request(v, text, *issued_at, auth, now)?.0,
+    };
+    let p = Pending {
+        op_id: crypto::rng::array(),
+        requested_by,
+        expires_at: now.saturating_add(OP_SECS),
+        op,
+    };
+    v.put(&record_name(&p.op_id)?, &p.encode()?, [0; 32], now)?;
+    Ok((p.op_id, p.expires_at))
+}
+
+fn load_all<S: Storage>(v: &mut Vault<S>) -> Result<Vec<(SecretName, Pending)>, ServiceError> {
+    let mut out = Vec::new();
+    for (name, _) in v.list(PENDING_PREFIX)? {
+        match v.get(&name, None) {
+            Ok(s) => out.push((name, Pending::decode(s.value.as_slice())?)),
+            // Approved or lapsed: a tombstone.
+            Err(ServiceError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// The pending operations, for review. Lapsed ones are removed. The
+/// summary of a policy push lists the names whose grants would change.
+///
+/// # Errors
+/// Vault errors.
+pub fn pending<S: Storage>(
+    a: &mut Agents,
+    v: &mut Vault<S>,
+    now: u64,
+) -> Result<Vec<PendingOp>, ServiceError> {
+    let mut out = Vec::new();
+    for (name, p) in load_all(v)? {
+        if p.expires_at <= now {
+            v.delete(&name, now)?;
+            continue;
+        }
+        let summary = match &p.op {
+            Op::Delete(n) => format!("delete {}", n.as_str()),
+            Op::Policy { text, issued_at } => {
+                let changes = match a.check_policy(v, text) {
+                    Ok(names) => names
+                        .iter()
+                        .map(SecretName::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    Err(_) => "(cannot be checked now)".to_owned(),
+                };
+                format!(
+                    "policy push signed at {issued_at}, sha512/256 {}; grants change for: {changes}",
+                    hex32(&sha512_256(&[text]))
+                )
+            }
+        };
+        out.push(PendingOp {
+            op_id: p.op_id,
+            kind: p.op.kind(),
+            summary,
+            requested_by: p.requested_by.clone(),
+            expires_at: p.expires_at,
+            review: p.review()?,
+        });
+    }
+    Ok(out)
+}
+
+fn hex32(b: &[u8; 32]) -> String {
+    use core::fmt::Write as _;
+    b.iter().fold(String::with_capacity(64), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
+}
+
+/// What an approved operation did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Done {
+    /// The secret was deleted.
+    Deleted(SecretName),
+    /// The policy was replaced; these names' grants changed.
+    Policy(Vec<SecretName>),
+}
+
+/// The second admin's approval: verify it, remove the pending record, and
+/// run the operation.
+///
+/// # Errors
+/// [`ServiceError::NotFound`] for an unknown or lapsed operation;
+/// [`ServiceError::AdminAuth`] for a bad signature, the requesting admin
+/// approving their own operation, or a review hash that doesn't match;
+/// then the operation's own errors (the operation is gone either way).
+pub fn approve<S: Storage>(
+    a: &mut Agents,
+    v: &mut Vault<S>,
+    op_id: &[u8; 16],
+    review: &[u8; 32],
+    auth: &AdminAuth,
+    now: u64,
+) -> Result<Done, ServiceError> {
+    let name = record_name(op_id)?;
+    let p = Pending::decode(v.get(&name, None)?.value.as_slice())?;
+    if p.expires_at <= now {
+        return Err(ServiceError::NotFound);
+    }
+    let approver = v.verify_admin(
+        auth,
+        APPROVE_OP_LABEL,
+        &approve_op_message(op_id, review),
+        now,
+    )?;
+    if approver == p.requested_by || p.review()? != *review {
+        return Err(ServiceError::AdminAuth);
+    }
+    // Consumed before it runs: a repeated approval finds nothing.
+    v.delete(&name, now)?;
+    match p.op {
+        Op::Delete(n) => {
+            v.delete(&n, now)?;
+            Ok(Done::Deleted(n))
+        }
+        Op::Policy { text, issued_at } => {
+            a.apply_policy(v, &text, issued_at, now).map(Done::Policy)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

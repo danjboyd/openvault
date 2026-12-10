@@ -6,16 +6,18 @@
 //! vaultctl [conn] unseal               # reads one share (hex) from stdin
 //! vaultctl [conn] put NAME             # reads the value from stdin
 //! vaultctl [conn] get NAME [VERSION]
-//! vaultctl [conn] delete NAME
+//! vaultctl [conn] delete NAME          # two-person: prints an operation ID
 //! vaultctl [conn] list [PREFIX]
 //! vaultctl [conn] rotate NAME          # like put; agents drop cached copies
 //! vaultctl [conn] enroll HOST [T1|T2|T3]   # prints the enrollment ID and one-time code
 //! vaultctl [conn] pending              # hosts waiting for approval
-//! vaultctl [conn] approve ID FINGERPRINT HOST [T1|T2|T3]
+//! vaultctl [conn] enroll approve ID FINGERPRINT HOST [T1|T2|T3]
 //!                                       # fingerprint as the host printed it;
 //!                                       # HOST and tier as you enrolled it
 //! vaultctl [conn] revoke ID
-//! vaultctl [conn] policy FILE          # push a policy file (signed with your key)
+//! vaultctl [conn] policy FILE          # push a policy file (two-person, signed)
+//! vaultctl [conn] ops                  # operations waiting for a second admin
+//! vaultctl [conn] approve OPID         # approve one (a different admin)
 //! vaultctl [conn] ekca FILE            # push the trusted EK CA bundle (PEM, signed)
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -C ADMIN.crt -K ADMIN.key
@@ -27,8 +29,9 @@
 //! changes only where the key lives.
 
 use proto::vault::{
-    AdminById, AdminDelete, AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet,
-    AdminList, AdminPolicyPush, AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind, VaultMsg,
+    AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin,
+    AdminGet, AdminList, AdminPolicyPush, AdminPut, AdminSimple, AdminUnseal, Tier, UnsealKind,
+    VaultMsg,
 };
 use proto::{SecretBytes, SecretName};
 use std::io::{Read, Write};
@@ -39,7 +42,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve OPID"
     );
     ExitCode::from(2)
 }
@@ -162,6 +165,23 @@ fn show(reply: VaultMsg) -> Result<(), String> {
                 );
             }
         }
+        VaultMsg::AdminPendingOp(p) => {
+            let id = vaultd::pki::hex16(&p.op_id);
+            println!("op\t{id}");
+            println!("expires\t{}", p.expires_at);
+            eprintln!("a second admin must run: vaultctl approve {id}");
+        }
+        VaultMsg::AdminOpList(l) => {
+            for e in l.entries {
+                println!(
+                    "{}\tby {}\texpires {}\t{}",
+                    vaultd::pki::hex16(&e.op_id),
+                    e.requested_by,
+                    e.expires_at,
+                    e.summary
+                );
+            }
+        }
         VaultMsg::Error(e) => return Err(format!("vault error {}", e.code.0)),
         other => return Err(format!("unexpected reply {:?}", other.msg_type())),
     }
@@ -231,20 +251,21 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd] if cmd == "pending" => {
             VaultMsg::AdminEnrollPending(AdminSimple { request_id: rid() })
         }
-        [cmd, id, fp, host, rest @ ..] if cmd == "approve" && rest.len() <= 1 => {
+        [cmd, sub, id, fp, host, rest @ ..]
+            if cmd == "enroll" && sub == "approve" && rest.len() <= 1 =>
+        {
             let tier = parse_tier(rest.first())?;
             return approve(&c, id, fp, host, tier).map(Some);
         }
+        [cmd] if cmd == "ops" => VaultMsg::AdminOpsPending(AdminSimple { request_id: rid() }),
+        [cmd, id] if cmd == "approve" => return approve_op(&c, id).map(Some),
         [cmd, id] if cmd == "revoke" => VaultMsg::AdminEnrollRevoke(AdminById {
             request_id: rid(),
             id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
         }),
         [cmd, file] if cmd == "policy" => policy_push(&c, file)?,
         [cmd, file] if cmd == "ekca" => ekca_push(&c, file)?,
-        [cmd, n] if cmd == "delete" => VaultMsg::AdminDelete(AdminDelete {
-            request_id: rid(),
-            name: name(n)?,
-        }),
+        [cmd, n] if cmd == "delete" => delete(&c, name(n)?)?,
         [cmd, rest @ ..] if cmd == "list" && rest.len() <= 1 => {
             let prefix = rest.first().cloned().unwrap_or_default();
             return list_all(&c, &prefix).map(Some);
@@ -256,13 +277,75 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
     show(reply).map(Some)
 }
 
+fn now() -> Result<u64, String> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs())
+}
+
+/// A delete request signed with this admin's key, issued now. It waits for
+/// a second admin.
+fn delete(c: &Conn, name: SecretName) -> Result<VaultMsg, String> {
+    let issued_at = now()?;
+    let op = vaultd::ops::Op::Delete(name.clone())
+        .encode()
+        .map_err(|e| e.to_string())?;
+    let auth = sign(
+        c,
+        vaultd::ops::OP_LABEL,
+        &vaultd::ops::op_message(issued_at, &op),
+    )?;
+    Ok(VaultMsg::AdminDelete(AdminDelete {
+        request_id: rid(),
+        name,
+        issued_at,
+        auth,
+    }))
+}
+
+/// The second admin's step: show the pending operation and sign its ID and
+/// the review hash of exactly what was shown.
+fn approve_op(c: &Conn, id: &str) -> Result<(), String> {
+    let op_id = vaultd::pki::parse_hex16(id).ok_or("bad operation ID")?;
+    let mut client = connect(c)?;
+    let reply = client
+        .call(&VaultMsg::AdminOpsPending(AdminSimple {
+            request_id: rid(),
+        }))
+        .map_err(|e| e.to_string())?;
+    let VaultMsg::AdminOpList(list) = reply else {
+        return show(reply);
+    };
+    let entry = list
+        .entries
+        .iter()
+        .find(|e| e.op_id == op_id)
+        .ok_or("no pending operation with that ID")?;
+    eprintln!(
+        "approving: {} (requested by {})",
+        entry.summary, entry.requested_by
+    );
+    let auth = sign(
+        c,
+        vaultd::ops::APPROVE_OP_LABEL,
+        &vaultd::ops::approve_op_message(&op_id, &entry.review),
+    )?;
+    let reply = client
+        .call(&VaultMsg::AdminApprove(AdminApproveOp {
+            request_id: rid(),
+            op_id,
+            review: entry.review,
+            auth,
+        }))
+        .map_err(|e| e.to_string())?;
+    show(reply)
+}
+
 /// A policy push signed with this admin's key, issued now.
 fn policy_push(c: &Conn, file: &str) -> Result<VaultMsg, String> {
     let policy = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-    let issued_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
+    let issued_at = now()?;
     let auth = sign(
         c,
         vaultd::adminsig::POLICY_LABEL,
@@ -280,10 +363,7 @@ fn policy_push(c: &Conn, file: &str) -> Result<VaultMsg, String> {
 /// Hosts whose EK certificate chains to one of these can reach tier T1.
 fn ekca_push(c: &Conn, file: &str) -> Result<VaultMsg, String> {
     let bundle = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-    let issued_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
+    let issued_at = now()?;
     let auth = sign(
         c,
         vaultd::adminsig::EKCA_LABEL,

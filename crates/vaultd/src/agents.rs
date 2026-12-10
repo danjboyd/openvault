@@ -888,61 +888,70 @@ impl Agents {
         v.put(&name, &rec, [0; 32], now).map(drop)
     }
 
-    /// Store a new policy (admin). It must parse, secrets under `sys/` can't
-    /// be granted, and the admin's signature must cover its hash and an
-    /// issue time later than the stored policy's (no replay of an older
-    /// signed policy) and not more than [`POLICY_CLOCK_SKEW`] ahead.
-    /// Returns the names whose grants changed, so agents can drop them.
+    /// The first admin's half of a policy push (two-person, M3 step 6):
+    /// the admin's signature must cover the policy's hash and an issue time
+    /// later than the stored policy's (no replay of an older signed policy)
+    /// and within [`POLICY_CLOCK_SKEW`] of now (a frontend can't hold it
+    /// back). The policy process then checks that it parses and grants no
+    /// `sys/` secret. Returns the admin's name and the names whose grants
+    /// would change. Nothing is stored.
     ///
     /// # Errors
     /// [`ServiceError::Policy`] for a bad policy or issue time;
     /// [`ServiceError::AdminAuth`]; vault errors.
-    pub fn push_policy<S: Storage>(
+    pub fn policy_request<S: Storage>(
         &mut self,
         v: &mut Vault<S>,
         text: &[u8],
         issued_at: u64,
         auth: &AdminAuth,
         now: u64,
-    ) -> Result<Vec<SecretName>, ServiceError> {
+    ) -> Result<(String, Vec<SecretName>), ServiceError> {
         // The signature first: the policy process only ever parses
         // admin-signed text.
-        v.verify_admin(
+        let admin = v.verify_admin(
             auth,
             adminsig::POLICY_LABEL,
             &adminsig::policy_message(issued_at, text),
             now,
         )?;
-        let name = SecretName::new(POLICY_NAME).map_err(|_| ServiceError::Policy)?;
-        let last = match v.latest_version(&name) {
-            Some(ver) => Some((ver, stored_policy(v, &name, ver)?)),
-            None => None,
-        };
-        let last_issued = last.as_ref().map_or(0, |(_, (t, _))| *t);
-        // Not older than the stored policy (rollback), not far in the future,
-        // and fresh: a frontend can't hold a signed policy back and apply it
-        // later.
-        if issued_at <= last_issued
-            || issued_at > now.saturating_add(POLICY_CLOCK_SKEW)
+        if issued_at > now.saturating_add(POLICY_CLOCK_SKEW)
             || issued_at < now.saturating_sub(POLICY_CLOCK_SKEW)
         {
             return Err(ServiceError::Policy);
         }
-        // The policy process diffs against what it holds: make that the
-        // stored policy first.
-        match last {
-            Some((ver, (_, old))) => self.sync_to(Some(ver), &old)?,
-            None => self.sync_to(None, &[])?,
-        }
-        let changed = match self.authz.load(text) {
-            Ok(c) => c,
-            Err(e) => {
-                if e == authz::Reject::Unavailable {
-                    self.synced = Synced::Unknown;
-                }
-                return Err(ServiceError::Policy);
+        self.after_stored(v, issued_at)?;
+        let changed = self.authz.check(text).map_err(|e| {
+            if e == authz::Reject::Unavailable {
+                self.synced = Synced::Unknown;
             }
-        };
+            ServiceError::Policy
+        })?;
+        Ok((admin, changed))
+    }
+
+    /// The approved half: store `text` as the policy and make it current.
+    /// Its signature and freshness were checked by
+    /// [`Agents::policy_request`]; it must still be newer than the stored
+    /// policy. Returns the names whose grants changed, so agents can drop
+    /// them.
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] for a stale or bad policy; vault errors.
+    pub fn apply_policy<S: Storage>(
+        &mut self,
+        v: &mut Vault<S>,
+        text: &[u8],
+        issued_at: u64,
+        now: u64,
+    ) -> Result<Vec<SecretName>, ServiceError> {
+        let name = self.after_stored(v, issued_at)?;
+        let changed = self.authz.load(text).map_err(|e| {
+            if e == authz::Reject::Unavailable {
+                self.synced = Synced::Unknown;
+            }
+            ServiceError::Policy
+        })?;
         // It now holds a policy that is not stored yet.
         self.synced = Synced::Unknown;
         let mut rec = issued_at.to_be_bytes().to_vec();
@@ -950,6 +959,61 @@ impl Agents {
         let version = v.put(&name, &rec, [0; 32], now)?;
         self.synced = Synced::Version(version);
         Ok(changed)
+    }
+
+    /// Refuse a policy not newer than the stored one (rollback), and bring
+    /// the policy process up to the stored one so it diffs against it.
+    fn after_stored<S: Storage>(
+        &mut self,
+        v: &mut Vault<S>,
+        issued_at: u64,
+    ) -> Result<SecretName, ServiceError> {
+        let name = SecretName::new(POLICY_NAME).map_err(|_| ServiceError::Policy)?;
+        match v.latest_version(&name) {
+            Some(ver) => {
+                let (last, old) = stored_policy(v, &name, ver)?;
+                if issued_at <= last {
+                    return Err(ServiceError::Policy);
+                }
+                self.sync_to(Some(ver), &old)?;
+            }
+            None => self.sync_to(None, &[])?,
+        }
+        Ok(name)
+    }
+
+    /// Check `text` against the stored policy without applying it: the
+    /// names whose grants would change.
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] if it doesn't parse, or the policy process
+    /// can't answer; vault errors.
+    pub fn check_policy<S: Storage>(
+        &mut self,
+        v: &mut Vault<S>,
+        text: &[u8],
+    ) -> Result<Vec<SecretName>, ServiceError> {
+        self.sync(v)?;
+        self.authz.check(text).map_err(|e| {
+            if e == authz::Reject::Unavailable {
+                self.synced = Synced::Unknown;
+            }
+            ServiceError::Policy
+        })
+    }
+
+    /// Both halves at once, for tests of the single-admin parts.
+    #[cfg(test)]
+    pub(crate) fn push_policy<S: Storage>(
+        &mut self,
+        v: &mut Vault<S>,
+        text: &[u8],
+        issued_at: u64,
+        auth: &AdminAuth,
+        now: u64,
+    ) -> Result<Vec<SecretName>, ServiceError> {
+        self.policy_request(v, text, issued_at, auth, now)?;
+        self.apply_policy(v, text, issued_at, now)
     }
 
     /// Make the policy process hold record `ver` (whose text is `text`),
