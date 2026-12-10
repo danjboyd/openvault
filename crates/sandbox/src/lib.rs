@@ -4,20 +4,23 @@
 //! - [`harden`]: core dumps off (`RLIMIT_CORE = 0`, and on Linux
 //!   `PR_SET_DUMPABLE = 0`) and all memory locked (`mlockall`). Every vaultd
 //!   process calls it first.
-//! - [`unveil`] / [`unveil_lock`] / [`pledge`]: OpenBSD's filesystem and
-//!   syscall restriction. On other systems these return
-//!   [`Error::Unsupported`] so callers decide explicitly; vaultd treats that
-//!   as fatal on OpenBSD and as a logged warning elsewhere until the Linux
-//!   seccomp and Landlock layers arrive (docs/m1-plan.md).
+//! - [`unveil`] / [`unveil_lock`] / [`pledge`] / [`pledge_parent`]:
+//!   filesystem and syscall restriction. OpenBSD's own calls there; on
+//!   Linux a Landlock ruleset and a seccomp filter built from the same
+//!   promise names (`linux.rs`, DECISIONS N25). Elsewhere they return
+//!   [`Error::Unsupported`], and vaultd refuses to serve without `-D`.
 //!
 //! Every function fails closed: an error means the restriction is not in
 //! place, and the caller must not continue as if it were.
 #![allow(
     unsafe_code,
-    reason = "FFI to setrlimit, prctl, mlockall, pledge, unveil, SO_PEERCRED, getpwuid_r, dup2, fcntl"
+    reason = "FFI to setrlimit, prctl, mlockall, pledge, unveil, seccomp, Landlock, SO_PEERCRED, getpwuid_r, dup2, fcntl"
 )]
 
 use core::fmt;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Hardening failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,14 +153,20 @@ pub fn unveil(path: &str, permissions: &str) -> Result<(), Error> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::unveil(path, permissions)
+    }
+    #[cfg(not(any(target_os = "openbsd", target_os = "linux")))]
     {
         let _ = (path, permissions);
         Err(Error::Unsupported)
     }
 }
 
-/// Forbid further `unveil` calls.
+/// Forbid further `unveil` calls. On Linux this applies the Landlock
+/// ruleset, which binds only the calling thread: call it before starting
+/// any thread.
 ///
 /// # Errors
 /// [`Error::Unveil`], [`Error::Unsupported`].
@@ -170,12 +179,20 @@ pub fn unveil_lock() -> Result<(), Error> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::unveil_lock()
+    }
+    #[cfg(not(any(target_os = "openbsd", target_os = "linux")))]
     Err(Error::Unsupported)
 }
 
 /// Restrict this process to the system-call groups in `promises`
 /// (space-separated, e.g. `"stdio inet"`). `execpromises` stays unchanged.
+///
+/// On Linux: `stdio rpath wpath cpath flock inet unix proc exec sendfd
+/// recvfd` (others are refused), as a seccomp filter on every thread. A
+/// process with no filesystem promise also gets an empty Landlock ruleset.
 ///
 /// # Errors
 /// [`Error::Pledge`], [`Error::BadArgument`], [`Error::Unsupported`].
@@ -189,10 +206,35 @@ pub fn pledge(promises: &str) -> Result<(), Error> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::pledge(promises)
+    }
+    #[cfg(not(any(target_os = "openbsd", target_os = "linux")))]
     {
         let _ = promises;
         Err(Error::Unsupported)
+    }
+}
+
+/// [`pledge`] for a process that starts others, which restrict
+/// themselves. On OpenBSD, `pledge(promises, NULL)`: children start
+/// unrestricted. On Linux the filter outlives `exec`, so it also allows
+/// `children` (the union of the children's promises) and what a starting
+/// process needs (loader, hardening, installing its own filter); each
+/// child's filter then narrows it. `promises` must include `exec`.
+///
+/// # Errors
+/// As [`pledge`].
+pub fn pledge_parent(promises: &str, children: &str) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::pledge_parent(promises, children)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = children;
+        pledge(promises)
     }
 }
 
@@ -415,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(not(any(target_os = "openbsd", target_os = "linux")))]
     fn openbsd_calls_report_unsupported_elsewhere() {
         assert_eq!(pledge("stdio"), Err(Error::Unsupported));
         assert_eq!(unveil("/", "r"), Err(Error::Unsupported));

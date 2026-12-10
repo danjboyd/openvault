@@ -132,6 +132,15 @@ fn restrict(hardened: bool, dev: bool) -> Result<(), String> {
         eprintln!("vault-agent: WARNING: not sandboxed (-D without hardening)");
         return Ok(());
     }
+    if cfg!(target_os = "linux") {
+        // The agent's Linux filter needs its own trace first: it reads
+        // /proc for callers, the TPM device, and the resolver and passwd
+        // files (docs/m3-plan.md step 9).
+        if !dev {
+            eprintln!("vault-agent: note: no syscall sandbox on Linux yet");
+        }
+        return Ok(());
+    }
     let res = sandbox::unveil_lock().and_then(|()| sandbox::pledge("stdio inet dns unix getpw"));
     match res {
         Ok(()) => Ok(()),

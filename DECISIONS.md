@@ -307,7 +307,7 @@ behind its seam until the owner decides otherwise.
      starting a thread). `sandbox::lock_all_memory` now refuses on Linux
      unless the process is root or the limit is unlimited. The systemd unit
      already runs the agent as root with `LimitMEMLOCK=infinity`.
-  2. Open: vaultd and vault-agent have no Linux syscall or filesystem
+  2. Open (closed for vaultd by N25): vaultd and vault-agent have no Linux syscall or filesystem
      sandbox yet. The spec asks for seccomp and Landlock on both, and
      docs/m2-plan.md promised them for the agent. vaultd refuses to serve
      unsandboxed without `-D`, so the Linux smoke runs with `SMOKE_DEV=1`.
@@ -535,3 +535,47 @@ behind its seam until the owner decides otherwise.
      three admins, so that a compromised one can be removed. Recovering
      from lost admins (for example through the unseal quorum) is an open
      question for the owner.
+
+- **N25. vaultd's Linux sandbox (M3 step 9, 2026-12-10).** Closes N18.2
+  for vaultd; vault-agent follows. Design in docs/m3-plan.md step 9.
+  1. **Same calls as OpenBSD.** `sandbox::pledge`, `unveil` and
+     `unveil_lock` now work on Linux: the promise names become a seccomp
+     filter, and the unveiled paths a Landlock ruleset. Each vaultd
+     process's restriction is written once, in `privsep::confine`. It is
+     an approximation of pledge, not a port.
+  2. **No new dependency.** The classic-BPF filter is built in
+     `crates/sandbox/src/linux.rs`, and Landlock is three syscalls
+     through `libc`.
+  3. **Kill by default**, as pledge does. Two exceptions: `clone3`
+     returns `ENOSYS`, so glibc falls back to `clone`, whose flags can be
+     checked (threads only, unless `proc`); and path calls no promise
+     covers return `EACCES`, so library probes (aws-lc's `/dev/sysgenid`)
+     fail quietly. Argument checks: no `PROT_EXEC` mappings (and
+     `PR_SET_MDWE` where available), `prctl` only `PR_SET_NAME`, `socket`
+     by family, `openat` by access mode, `tgkill` only to our own
+     process, `prlimit64` only to read.
+  4. **The parent's filter outlives exec**, so `pledge_parent` also
+     allows the children's promises and what a starting process needs
+     (the loader, hardening, installing its own filter). Each child
+     narrows it with its own filter, and the kernel enforces both. Landlock
+     stacks the same way: the parent unveils `/` read/execute and the data
+     directory read/write/create (now on OpenBSD too), so no vaultd
+     process writes outside it.
+  5. **Threads.** The filter is synchronised to every thread (TSYNC), but
+     Landlock binds only the calling thread, so each child confines itself
+     before starting any (the parent-watch thread now starts after).
+  6. **Fail closed.** With no seccomp, or no Landlock (before Linux
+     5.13), `confine` reports `Unsupported` and vaultd refuses to serve
+     without `-D`, as before. The Linux smoke and the TPM test now run
+     vaultd sandboxed, without `-D`; each process shows `Seccomp: 2` and
+     `NoNewPrivs: 1`, and the kernel logged no kills.
+  7. **Tests.** The sandbox crate re-executes its test binary per case.
+     A forbidden socket, fork or executable mapping is killed with
+     `SIGSYS`. A path call with no promise gets `EACCES`. `rpath` reads
+     but doesn't write, and `inet` isn't `unix`. Landlock keeps a process
+     in its directory. A parent starts children but can't `ptrace`. vaultd
+     confines a copy of itself as each role and checks that one call the
+     role never needs kills it.
+  8. **Not yet:** the `dns` and `getpw` promises (refused for now), which
+     vault-agent needs, and vault-agent's own trace; aarch64 builds but is
+     untested.

@@ -5,13 +5,19 @@
 //! channels as stdin and stdout, and the keeper two more as descriptors 3
 //! and 4 (`sandbox::pass_fds`):
 //!
-//! | role     | stdin                 | stdout            | restrictions (OpenBSD) |
+//! | role     | stdin                 | stdout            | restrictions ([`confine`]) |
 //! | -------- | --------------------- | ----------------- | ---------------------- |
 //! | store    | channel to keeper     | /dev/null         | unveil data dir `rwc`; `pledge("stdio rpath wpath cpath flock")` |
 //! | attest   | channel to keeper     | /dev/null         | `pledge("stdio")` |
 //! | policy   | channel to keeper     | /dev/null         | `pledge("stdio")` |
 //! | keeper   | channel to frontend   | channel to store  | `pledge("stdio")` before reading anything |
 //! | frontend | listening TCP socket  | channel to keeper | reads its TLS files, then `pledge("stdio inet")` |
+//! | parent   | (its own)             | (its own)         | unveil `/` `rx` and data dir `rwc`; `pledge("stdio rpath proc exec")` |
+//!
+//! On Linux the same promises become seccomp filters and the unveils
+//! Landlock rulesets (`crates/sandbox`, DECISIONS N25). A Linux filter
+//! outlives `exec`, so the parent's also allows its children's promises;
+//! each child narrows it with its own.
 //!
 //! Every child disables core dumps and locks its memory first. If any child
 //! exits, the parent stops the others and starts a fresh set after a pause:
@@ -107,25 +113,60 @@ fn die_with_parent(role: &'static str) -> Res {
         .map_err(|e| format!("parent watch: {e}"))
 }
 
-/// Apply a pledge or unveil. Where the platform has none (everything but
-/// OpenBSD, until seccomp and Landlock exist), refuse to run unless `-D`
+/// Check a [`confine`]. Where the platform has no sandbox (not OpenBSD,
+/// and not Linux with seccomp and Landlock), refuse to run unless `-D`
 /// was given, and then say loudly that the process is unsandboxed.
 fn restrict(role: &str, dev: bool, res: Result<(), sandbox::Error>) -> Res {
     match res {
         Ok(()) => Ok(()),
         Err(sandbox::Error::Unsupported) if dev => {
             eprintln!(
-                "vaultd[{role}]: WARNING: no sandbox on this platform (pledge/unveil are \
-                 OpenBSD-only); running UNSANDBOXED because of -D (development only)"
+                "vaultd[{role}]: WARNING: no sandbox on this platform (it needs OpenBSD, \
+                 or Linux 5.13+ with seccomp and Landlock); running UNSANDBOXED because \
+                 of -D (development only)"
             );
             Ok(())
         }
         Err(sandbox::Error::Unsupported) => Err(
-            "no sandbox on this platform: vaultd runs sandboxed only on OpenBSD \
-             (-D runs unsandboxed, development only)"
+            "no sandbox on this platform: vaultd needs OpenBSD, or Linux 5.13+ with \
+             seccomp and Landlock (-D runs unsandboxed, development only)"
                 .into(),
         ),
         Err(e) => Err(format!("sandbox: {e}")),
+    }
+}
+
+/// What the parent's seccomp filter must also allow on Linux, where it
+/// outlives `exec`: every child's promises (each child then narrows it).
+const CHILD_PROMISES: &str = "stdio rpath wpath cpath flock inet";
+
+/// Each process's restriction, as the spec's process table lists it. On
+/// OpenBSD pledge and unveil; on Linux the same promises as a seccomp
+/// filter and the paths as Landlock (DECISIONS N25). `dir` is the data
+/// directory (parent and store). Call it before starting any thread.
+///
+/// # Errors
+/// The first restriction that could not be applied.
+pub fn confine(role: &str, dir: &str) -> Result<(), sandbox::Error> {
+    match role {
+        // The data directory only.
+        "store" => {
+            sandbox::unveil(dir, "rwc")?;
+            sandbox::unveil_lock()?;
+            sandbox::pledge("stdio rpath wpath cpath flock")
+        }
+        // No filesystem, no network: their channels only.
+        "keeper" | "attest" | "policy" => sandbox::pledge("stdio"),
+        // Accepted connections and its channel; no filesystem.
+        "frontend" => sandbox::pledge("stdio inet"),
+        // Starts the children; writes nowhere but the data directory.
+        "parent" => {
+            sandbox::unveil("/", "rx")?;
+            sandbox::unveil(dir, "rwc")?;
+            sandbox::unveil_lock()?;
+            sandbox::pledge_parent("stdio rpath proc exec", CHILD_PROMISES)
+        }
+        _ => Err(sandbox::Error::BadArgument),
     }
 }
 
@@ -149,18 +190,9 @@ fn stdout_fd() -> Result<OwnedFd, String> {
 /// Startup, sandbox or channel failures.
 pub fn run_store(dir: &Path, dev: bool) -> Res {
     harden("store", dev)?;
-    die_with_parent("store")?;
     let path = dir.to_str().ok_or("data directory path is not UTF-8")?;
-    restrict(
-        "store",
-        dev,
-        sandbox::unveil(path, "rwc").and_then(|()| sandbox::unveil_lock()),
-    )?;
-    restrict(
-        "store",
-        dev,
-        sandbox::pledge("stdio rpath wpath cpath flock"),
-    )?;
+    restrict("store", dev, confine("store", path))?;
+    die_with_parent("store")?;
     let pk = std::fs::read(dir.join(ROOT_PUB)).map_err(|e| format!("{ROOT_PUB}: {e}"))?;
     let pk = DualPublicKey::decode(&pk).map_err(|_| "root.pub is malformed")?;
     let mut store = Store::open(dir, &pk).map_err(|e| format!("store: {e}"))?;
@@ -176,10 +208,10 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
 /// Startup, sandbox or channel failures.
 pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
     harden("keeper", dev)?;
-    die_with_parent("keeper")?;
     let attest = sandbox::take_fd(3).map_err(|e| format!("keeper: attest channel: {e}"))?;
     let policy = sandbox::take_fd(4).map_err(|e| format!("keeper: policy channel: {e}"))?;
-    restrict("keeper", dev, sandbox::pledge("stdio"))?;
+    restrict("keeper", dev, confine("keeper", ""))?;
+    die_with_parent("keeper")?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
     let sealed = SealedVault::with_storage(store)
         .map_err(|e| format!("keeper: {e}"))?
@@ -205,8 +237,8 @@ pub fn run_keeper(dev: bool, admin_get: bool) -> Res {
 /// Startup, sandbox or channel failures.
 pub fn run_attest(dev: bool) -> Res {
     harden("attest", dev)?;
+    restrict("attest", dev, confine("attest", ""))?;
     die_with_parent("attest")?;
-    restrict("attest", dev, sandbox::pledge("stdio"))?;
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     crate::tpm_attest::serve_attest(&mut chan).map_err(|e| format!("attest channel: {e}"))
 }
@@ -219,8 +251,8 @@ pub fn run_attest(dev: bool) -> Res {
 /// Startup, sandbox or channel failures.
 pub fn run_policy(dev: bool) -> Res {
     harden("policy", dev)?;
+    restrict("policy", dev, confine("policy", ""))?;
     die_with_parent("policy")?;
-    restrict("policy", dev, sandbox::pledge("stdio"))?;
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     crate::authz::serve_policy(&mut chan).map_err(|e| format!("policy channel: {e}"))
 }
@@ -231,11 +263,11 @@ pub fn run_policy(dev: bool) -> Res {
 /// Startup, sandbox or TLS configuration failures.
 pub fn run_frontend(dir: &Path, dev: bool) -> Res {
     harden("frontend", dev)?;
-    die_with_parent("frontend")?;
     let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{f}: {e}"));
     let cfg = tls::server_config(&read(CA_CERT)?, &read(TLS_CERT)?, &read(TLS_KEY)?)
         .map_err(|e| e.to_string())?;
-    restrict("frontend", dev, sandbox::pledge("stdio inet"))?;
+    restrict("frontend", dev, confine("frontend", ""))?;
+    die_with_parent("frontend")?;
     let listener = TcpListener::from(stdin_fd()?);
     let keeper = Arc::new(Mutex::new(KeeperClient::new(
         UnixStream::from(stdout_fd()?),
@@ -373,7 +405,7 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
     // Before any spawn: std's exec-error pipe must not take a number
     // pass_fds overwrites in the child.
     sandbox::reserve_fds().map_err(|e| format!("reserve descriptors: {e}"))?;
-    restrict("parent", dev, sandbox::pledge("stdio rpath proc exec"))?;
+    restrict("parent", dev, confine("parent", dir_s))?;
     eprintln!(
         "vaultd: listening on {listen}; starting {} (sealed)",
         ROLES.join(", ")
@@ -408,3 +440,7 @@ pub fn run_parent(dir: &Path, listen: &str, dev: bool, admin_get: bool) -> Res {
         std::thread::sleep(RESTART_DELAY);
     }
 }
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod sandbox_tests;

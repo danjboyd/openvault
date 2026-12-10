@@ -3,8 +3,8 @@
 # vaultd serve (privsep), vaultctl enroll/approve/policy/rotate/delete/revoke,
 # vault-agent enroll + run, and a C program linked against libvaultclient.
 # Usage: tools/m2-smoke/run.sh TARGETDIR   (after cargo build --release --workspace)
-# On Linux vaultd has no sandbox yet; set SMOKE_DEV=1 to serve with -D
-# (unsandboxed development mode, loopback only). SMOKE_TCTI (for example
+# vaultd runs sandboxed (pledge/unveil on OpenBSD, seccomp/Landlock on
+# Linux). SMOKE_DEV=1 serves with -D (development mode, loopback only). SMOKE_TCTI (for example
 # swtpm:port=2321) enrolls the agent with its keys in that TPM.
 # SMOKE_WRAP (for example "strace -f -ff -o /some/dir/t") prefixes the
 # vaultd serve and vault-agent run commands, to trace their syscalls.

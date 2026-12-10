@@ -270,7 +270,7 @@ certificate fingerprint (SHA-256 of the DER).
 - Pending operations from a removed admin can no longer be approved, and
   a removed admin can't approve anything.
 
-### 9. Linux sandbox (carried over from M2, DECISIONS N18)
+### 9. Linux sandbox (carried over from M2, DECISIONS N18; vaultd done 2026-12-10, N25; vault-agent next)
 
 seccomp allowlists and Landlock rules for vaultd's children and for
 vault-agent, the Linux half of `crates/sandbox`, as the spec's process
@@ -315,8 +315,8 @@ Design (written 2026-12-10, before the code; syscall lists taken from
   outside it.
 * **Per process** (spec's table): store: `stdio rpath wpath cpath flock`,
   Landlock to the data directory; keeper, attest, policy: `stdio`, empty
-  Landlock (no filesystem at all); frontend: `stdio inet` (accepted
-  sockets only, no `socket`/`connect`), empty Landlock; parent: `stdio
+  Landlock (no filesystem at all); frontend: `stdio inet` (sockets of
+  the inet families only; it creates none), empty Landlock; parent: `stdio
   rpath proc exec` with the children's union as execpromises.
   `NO_NEW_PRIVS` is set first, and the filter is synchronised to every
   thread (`SECCOMP_FILTER_FLAG_TSYNC`). Landlock binds only the calling

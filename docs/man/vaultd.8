@@ -60,12 +60,19 @@ network.
 The keeper re-checks what the attest and policy processes report before
 it issues a certificate or releases a secret.
 If any child exits, all are restarted and the vault is sealed again.
-On
+Each process restricts itself before it reads any request: on
 .Ox
-each process runs under
+with
 .Xr pledge 2
 and
-.Xr unveil 2 .
+.Xr unveil 2 ,
+and on Linux with a seccomp filter and a Landlock ruleset built from the
+same promises and paths (Linux 5.13 or later).
+Without either,
+.Nm
+refuses to serve unless
+.Fl D
+is given.
 .Bl -tag -width Ds
 .It Fl D
 Development: run without memory locking or a sandbox where they are not
