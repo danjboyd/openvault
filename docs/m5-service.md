@@ -222,9 +222,10 @@ on hardware with a manufacturer certificate, check where it comes from.
 
 - Which PCR bank the PCP quotes (there is no hash-algorithm parameter);
   the vault accepts SHA-256 only, so a SHA-1 quote fails enrollment.
-- On a stop request the control handler calls `exit`, which runs DLL
-  detach under the loader lock while other threads may be in NCrypt or
-  TBS; if that misbehaves, signal the serving loop instead.
+- On a stop request the control handler returns at once and a thread
+  ends the process (calling `exit` inside the handler broke the SCM's
+  control call). `exit` still runs DLL detach while other threads may be
+  in NCrypt or TBS; if that misbehaves, signal the serving loop instead.
 
 - Whether a restricted service SID can use machine keys whose
   security descriptor names that SID (expected yes; W2 checks it).

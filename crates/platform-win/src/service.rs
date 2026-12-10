@@ -280,12 +280,20 @@ unsafe extern "system" fn handler(
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             report(SERVICE_STOP_PENDING, NO_ERROR);
-            if let Some(stop) = ON_STOP.get() {
-                stop();
-            }
-            report(SERVICE_STOPPED, NO_ERROR);
-            // The cache lives in locked memory the OS frees with us.
-            std::process::exit(0);
+            // Return to the SCM first: exiting inside the handler broke its
+            // control call, and `Stop-Service` reported a failure (found on
+            // the Windows host). The thread stops, reports STOPPED, and ends
+            // the process once this call has had time to return.
+            std::thread::spawn(|| {
+                if let Some(stop) = ON_STOP.get() {
+                    stop();
+                }
+                std::thread::sleep(core::time::Duration::from_millis(250));
+                report(SERVICE_STOPPED, NO_ERROR);
+                // The cache lives in locked memory the OS frees with us.
+                std::process::exit(0);
+            });
+            NO_ERROR
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
         _ => NOT_IMPLEMENTED,
