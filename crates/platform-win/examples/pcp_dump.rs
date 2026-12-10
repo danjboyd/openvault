@@ -21,8 +21,9 @@ fn main() {
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_OPAQUE_KEY_BLOB, BCRYPT_RSA_ALGORITHM, BCryptBuffer,
         BCryptBufferDesc, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT,
-        NCRYPT_CLAIM_PLATFORM, NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG,
-        NCRYPT_PCP_EKPUB_PROPERTY, NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
+        NCRYPT_CLAIM_AUTHORITY_ONLY, NCRYPT_CLAIM_PLATFORM, NCRYPT_CLAIM_SUBJECT_ONLY,
+        NCRYPT_LENGTH_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PCP_EKPUB_PROPERTY,
+        NCRYPT_PCP_IDENTITY_KEY, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
         NCRYPT_PCP_RSA_SCHEME_HASH_ALG_PROPERTY, NCRYPT_PCP_RSA_SCHEME_PROPERTY,
         NCRYPT_SILENT_FLAG, NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE,
         NCRYPTBUFFER_TPM_PLATFORM_CLAIM_NONCE, NCRYPTBUFFER_TPM_PLATFORM_CLAIM_PCR_MASK,
@@ -403,6 +404,84 @@ fn main() {
         let cb_pub = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
         std::fs::write(dir.join("ak-public.bin"), &blob[hdr..hdr + cb_pub]).unwrap();
         println!("wrote keyclaim-parts01.bin and ak-public.bin");
+    }
+    {
+        let export_pub = |k: usize| {
+            let mut n = 0u32;
+            unsafe {
+                NCryptExportKey(
+                    k,
+                    0,
+                    BCRYPT_OPAQUE_KEY_BLOB,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    0,
+                    &raw mut n,
+                    0,
+                )
+            };
+            let mut blob = vec![0u8; n as usize];
+            unsafe {
+                NCryptExportKey(
+                    k,
+                    0,
+                    BCRYPT_OPAQUE_KEY_BLOB,
+                    core::ptr::null(),
+                    blob.as_mut_ptr(),
+                    n,
+                    &raw mut n,
+                    0,
+                )
+            };
+            let hdr = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+            let cb = u32::from_le_bytes(blob[16..20].try_into().unwrap()) as usize;
+            blob[hdr + 2..hdr + cb].to_vec()
+        };
+        println!(
+            "names: subject {} ak {}",
+            hex(&crypto::tpm::object_name(&export_pub(subj))[..10]),
+            hex(&crypto::tpm::object_name(&export_pub(ak))[..10])
+        );
+        let mut n = 0u32;
+        let hr = unsafe {
+            NCryptCreateClaim(
+                subj,
+                0,
+                NCRYPT_CLAIM_AUTHORITY_AND_SUBJECT,
+                &raw const desc,
+                core::ptr::null_mut(),
+                0,
+                &raw mut n,
+                0,
+            )
+        };
+        println!("key claim with no authority: {hr:#x} size {n}");
+        let hr = unsafe {
+            NCryptCreateClaim(
+                subj,
+                ak,
+                NCRYPT_CLAIM_AUTHORITY_ONLY,
+                &raw const desc,
+                core::ptr::null_mut(),
+                0,
+                &raw mut n,
+                0,
+            )
+        };
+        println!("key claim AUTHORITY_ONLY: {hr:#x} size {n}");
+        let hr = unsafe {
+            NCryptCreateClaim(
+                subj,
+                ak,
+                NCRYPT_CLAIM_SUBJECT_ONLY,
+                &raw const desc,
+                core::ptr::null_mut(),
+                0,
+                &raw mut n,
+                0,
+            )
+        };
+        println!("key claim SUBJECT_ONLY: {hr:#x} size {n}");
     }
     let mut at = 28usize;
     for i in 0..3 {
