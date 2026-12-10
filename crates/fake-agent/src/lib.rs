@@ -4,6 +4,7 @@
 //! It serves the cases in `tests/shared/cases.txt`: no vault, no TLS, no
 //! caller check. Names under `fake/` make it misbehave on purpose. Test
 //! tool only: it holds its "secrets" in ordinary memory.
+#![forbid(unsafe_code)]
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
@@ -23,6 +24,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 pub enum Expect {
     /// The secret's bytes.
     Ok(Vec<u8>),
+    /// The secret's bytes, each inverted: the agent serves `!b`. Runners
+    /// compare without ever building the plain bytes (the memory-scan
+    /// marker).
+    OkInverted(Vec<u8>),
     /// The protocol error code.
     Refused(u16),
     /// A library-side failure of this kind: `bad-name`, `agent` or
@@ -45,6 +50,12 @@ fn hex(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| s.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
         .collect()
+}
+
+/// Decode hex (for runners that read one line themselves).
+#[must_use]
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    hex(s)
 }
 
 /// Parse the cases file. Names may contain single spaces; fields are
@@ -74,6 +85,7 @@ pub fn parse(text: &str) -> Result<Vec<Case>, String> {
                 let count: usize = count.parse().map_err(|_| bad())?;
                 Expect::Ok(b.repeat(count))
             }
+            ["ok-inverted", h] => Expect::OkInverted(hex(h).ok_or_else(bad)?),
             ["refused", c] => Expect::Refused(c.parse().map_err(|_| bad())?),
             ["error", k @ ("bad-name" | "agent" | "protocol")] => Expect::Error((*k).to_owned()),
             _ => return Err(bad()),
@@ -181,6 +193,10 @@ fn handle(mut s: UnixStream, table: &HashMap<String, Expect>) -> std::io::Result
             }
             _ => match table.get(&name) {
                 Some(Expect::Ok(v)) => ok(v)?,
+                Some(Expect::OkInverted(inv)) => {
+                    let v: Vec<u8> = inv.iter().map(|b| !b).collect();
+                    ok(&v)?
+                }
                 Some(Expect::Refused(c)) => encode(&LocalMsg::Err(LocalErr {
                     request_id: rid,
                     code: ErrorCode(*c),

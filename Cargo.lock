@@ -905,7 +905,9 @@ dependencies = [
 name = "openvault-fake-agent"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "openvault-client",
+ "openvault-client-ffi",
  "openvault-proto",
 ]
 

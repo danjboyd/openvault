@@ -699,3 +699,21 @@ behind its seam until the owner decides otherwise.
     feature) isn't written yet. Python's runs in an executor and needs
     nothing from the core. A Rust one is added only if a runner needs it,
     and then without a tokio dependency if possible.
+- **N29. M4 step 2: memory scan and fork tests (2026-12-10).**
+  - The marker (`scan/marker` in `tests/shared/cases.txt`) is stored
+    inverted. Runners hold only the inverted bytes and compare by inverting
+    on the fly, so a runner's own copy can never match. Only the fake agent
+    (another process) builds the plain bytes.
+  - The Rust runner (`crates/fake-agent/tests/memory.rs`) checks four
+    things: 0 matches before the fetch, at least 1 during `expose` (so the
+    scanner sees locked pages), 0 after release, and at least 1 after
+    `expose_as_str_unsafe` (control). `tests/shared/scan.c` is the same
+    scanner for the C-based runners, with a self-test in m4-suite.
+  - **Fork guard in the C ABI:** a `vault_secret` remembers the fetching
+    process. `vault_with_bytes` in a forked child returns -1 and never
+    calls the callback; the child's copy of the buffer reads as zeros
+    anyway (wipe-on-fork). The Rust `expose` in a child sees zeros (it
+    can't return an error without changing the spec's signature); the
+    Python binding will raise, using the same check.
+  - The scan is Linux-only (no `/proc` on OpenBSD). The fork tests run on
+    both.

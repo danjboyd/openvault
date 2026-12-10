@@ -1,5 +1,6 @@
 //! `vault-fake-agent SOCKET CASES`: serve the shared test cases on SOCKET
 //! until killed. Test tool only (docs/m4-plan.md step 1).
+#![forbid(unsafe_code)]
 
 use std::os::unix::net::UnixListener;
 use std::process::ExitCode;

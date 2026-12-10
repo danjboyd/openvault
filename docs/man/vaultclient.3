@@ -72,7 +72,11 @@ returns 0, or \-1 if
 .Fa s
 or
 .Fa fn
-is NULL.
+is NULL, or if
+.Fa s
+was fetched by another process: a child created by
+.Xr fork 2
+gets an error, never the bytes, and its copy of the buffer reads as zeros.
 .Sh EXAMPLES
 .Bd -literal -offset indent
 static void

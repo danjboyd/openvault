@@ -6,6 +6,8 @@
 #   NAME     a secret name; "" is the empty name
 #   EXPECT   ok HEX                 the secret's bytes
 #            ok repeat HEXBYTE N    N copies of one byte
+#            ok-inverted HEX        the bytes are ~HEX; runners keep only
+#                                   the inverted form (memory-scan marker)
 #            refused CODE           the protocol error code (vaultclient.h)
 #            error bad-name         refused by the library before sending
 #            error agent            connection failed or cut off
@@ -15,12 +17,14 @@
 # kind as -1, so the C-based runners check only that much for "error".
 # Names under fake/ make vault-fake-agent misbehave (crates/fake-agent).
 # Any name not listed here is refused with 2 (DENIED), like the real agent.
+# scan/marker is printable ASCII, so expose_as_str_unsafe works on it.
 
 app/simple		ok 68756e74657232
 app/one-byte		ok 2a
 app/nuls		ok 00ff000102fe00
 app/utf8		ok e382b5e382afe383aae38383e38388
 app/max			ok repeat a5 65536
+scan/marker		ok-inverted d885d4b6bcb88ba9a7c4a8a9dbd085a0cbd2a59bb8b6bb93cfd48596bfd5d2c2
 app/denied		refused 2
 app/not-found		refused 3
 app/sealed		refused 4

@@ -63,6 +63,9 @@ fn shared_cases() {
                     && !dbg.contains("hunter")
                     && dbg.contains("redacted")
             }
+            (Expect::OkInverted(inv), Ok(s)) => {
+                s.len() == inv.len() && s.expose(|b| b.iter().zip(inv).all(|(x, y)| *x == !*y))
+            }
             (Expect::Refused(want), Err(Error::Refused(code))) => want == code,
             (Expect::Error(k), Err(e)) => matches!(
                 (k.as_str(), e),

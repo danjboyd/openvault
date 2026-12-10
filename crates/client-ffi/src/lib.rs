@@ -17,6 +17,9 @@ use vault_client::{Error, Secret};
 /// The opaque secret handed to C.
 pub struct VaultSecret {
     inner: Mutex<Option<Secret>>,
+    /// The process that fetched it. A forked child sees only zeros (the
+    /// buffer is wipe-on-fork) and gets an error instead of them.
+    pid: u32,
 }
 
 impl core::fmt::Debug for VaultSecret {
@@ -81,6 +84,7 @@ pub unsafe extern "C" fn vault_fetch(
         let secret = vault_client::fetch(name).map_err(|e| (code_of(&e), e.to_string()))?;
         let handle = Arc::new(VaultSecret {
             inner: Mutex::new(Some(secret)),
+            pid: std::process::id(),
         });
         // SAFETY: as above.
         unsafe { out.write(Arc::into_raw(handle).cast_mut()) };
@@ -125,6 +129,9 @@ pub unsafe extern "C" fn vault_with_bytes(
             Arc::increment_strong_count(s.cast_const());
             Arc::from_raw(s.cast_const())
         };
+        if s.pid != std::process::id() {
+            return -1;
+        }
         let guard = s
             .inner
             .lock()

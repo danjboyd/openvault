@@ -39,7 +39,9 @@ int  vault_fetch(const char *name, vault_secret **out, char *err, size_t errlen)
 
 /*
  * Call FN with the secret's bytes. P and LEN are valid only during the call;
- * FN must not keep them or unwind. Returns 0, or -1 if S is NULL.
+ * FN must not keep them or unwind. Returns 0, or -1 if S is NULL or was
+ * fetched by another process (a forked child gets an error, never the
+ * bytes; its copy of the buffer reads as zeros).
  */
 int  vault_with_bytes(vault_secret *s,
                       void (*fn)(const uint8_t *p, size_t len, void *ctx), void *ctx);

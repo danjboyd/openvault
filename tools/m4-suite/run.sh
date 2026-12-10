@@ -24,8 +24,15 @@ cd "$root"
 echo "== build"
 CARGO_TARGET_DIR=$target cargo build -q --release -p openvault-fake-agent -p openvault-client-ffi
 
-echo "== rust runner"
-CARGO_TARGET_DIR=$target cargo test -q --release -p openvault-fake-agent --test rust_runner
+echo "== rust runner (shared cases; memory scan and fork)"
+CARGO_TARGET_DIR=$target cargo test -q --release -p openvault-fake-agent --test rust_runner --test memory
+
+if [ "$(uname -s)" = Linux ]; then
+	echo "== C memory scanner self-test"
+	${CC:-cc} -O1 -Wall -Werror -o "$work/scan_test" \
+	    "$root/tests/shared/scan_test.c" "$root/tests/shared/scan.c"
+	"$work/scan_test"
+fi
 
 "$target/release/vault-fake-agent" "$sock" "$cases" > "$work/agent.out" &
 agent_pid=$!

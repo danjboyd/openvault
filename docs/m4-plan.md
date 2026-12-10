@@ -61,12 +61,15 @@ drift test.
 - `tools/m4-suite/run.sh` builds everything, starts the fake agent and runs
   the four runners. CI-style: exit non-zero on any failure.
 
+**Result:** done (e63b670): `crates/fake-agent`, the shared cases, the Rust
+runner, and `tools/m4-suite/run.sh`.
+
 ### 2. Memory scan and fork tests
 
 - **Memory scan** (spec): fetch a random 32-byte marker, use it, release
   it, then scan the process's readable mappings (`/proc/self/maps` +
   `/proc/self/mem`) for the marker. It fails if the marker is found. The
-  scanner is a C helper (`tests/shared/scan.c`, also callable from Rust)
+  scanner is a C helper (`tests/shared/scan.c`; the Rust runner has a twin)
   that each runner calls in-process, so it scans the language runtime's
   own heap too. Expected result: found zero times after release. A run
   that calls `expose_as_str_unsafe` is expected to find it; that proves
@@ -79,6 +82,10 @@ drift test.
   Linux-only. The fork test on OpenBSD checks `MAP_CONCEAL` and
   `minherit(MAP_INHERIT_ZERO)`, which `memlock` would need to add (to be
   checked in step 0).
+
+**Result (DECISIONS N29):** the Rust runner passes the scan (0 before, at
+least 1 during, 0 after release, control found) and both fork tests
+(Rust core: zeros; C ABI: error). `scan.c` passes its self-test.
 
 ### 3. Objective-C (GNUstep)
 
