@@ -448,7 +448,7 @@ compromised frontend? Dan said yes, in M3, on 2026-12-09. M3 also does this:
 - About one day of work, done alongside step 7, since both change vaultctl's
   signing and pinning.
 
-### Design (written 2026-12-10, before the code)
+### Design (written 2026-12-10, before the code; built the same day, N26 — receipts became one signature over the request hash on every `ADMIN_OK`)
 
 Threat: the frontend is compromised. Today it sees put/rotate values,
 unseal shares and break-glass replies in plaintext, and it can tell

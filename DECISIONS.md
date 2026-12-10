@@ -621,4 +621,17 @@ behind its seam until the owner decides otherwise.
      op ID, name, version). The m2 smoke now runs with `-g` and
      collects one, checking that another admin can't and that it can't be
      collected twice.
-  6. Still to come: keeper-signed receipts.
+  6. Receipts: every `ADMIN_OK` from an unsealed vault carries the
+     keeper's dual signature (root signing key, label `admin-receipt`)
+     over `"openvault/receipt/v1" | SHA-512/256(request frame)`. The
+     encoding is canonical, so the keeper re-encodes what it decoded, and
+     vaultctl hashes what it sent. vaultctl checks this on every `ok`
+     against the pinned root key, and otherwise reports that the operation
+     is not done. This covers put, rotate, revoke, enroll approve, EK CA
+     push and approvals: a frontend can't drop, change or fake one and
+     still show success. It is simpler than the plan's per-kind bodies, and
+     covers more. Replies that return data (`list`, `status`, `ops`,
+     enrollment lists) are not signed: they are read-only, and approval
+     already checks the record itself.
+  7. Not covered: names and versions stay visible to the frontend, which
+     routes by them.

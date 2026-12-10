@@ -118,6 +118,9 @@ impl fmt::Debug for DualPublicKey {
     }
 }
 
+/// An encoded [`DualSignature`]: Ed25519 then ML-DSA-65.
+pub const DUAL_SIG_LEN: usize = ED25519_SIG_LEN + MLDSA65_SIG_LEN;
+
 /// An Ed25519 signature and an ML-DSA-65 signature over the same bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DualSignature {
@@ -125,6 +128,32 @@ pub struct DualSignature {
     pub ed25519: [u8; ED25519_SIG_LEN],
     /// ML-DSA-65 signature.
     pub mldsa65: Vec<u8>,
+}
+
+impl DualSignature {
+    /// `ed25519(64) || mldsa65(3309)`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(DUAL_SIG_LEN);
+        out.extend_from_slice(&self.ed25519);
+        out.extend_from_slice(&self.mldsa65);
+        out
+    }
+
+    /// Parse [`encode`](Self::encode)'s output.
+    ///
+    /// # Errors
+    /// [`Error::InvalidInput`] unless exactly [`DUAL_SIG_LEN`] bytes.
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() != DUAL_SIG_LEN {
+            return Err(Error::InvalidInput);
+        }
+        let (ed, ml) = b.split_at(ED25519_SIG_LEN);
+        Ok(Self {
+            ed25519: ed.try_into().map_err(|_| Error::InvalidInput)?,
+            mldsa65: ml.to_vec(),
+        })
+    }
 }
 
 impl DualSigningKey {

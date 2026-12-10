@@ -38,7 +38,16 @@ keeper with the public keys in
 written by
 .Xr vaultd 8
 .Cm init ,
-so the vault's network-facing frontend never sees them.
+so the vault's network-facing frontend never sees them; a break-glass
+value comes back sealed to a key made for that request alone.
+Every
+.Dq ok
+carries the keeper's signature over the request it carried out, checked
+against the root key in
+.Pa keeper.pub ;
+without one,
+.Nm
+reports the operation as not done.
 Without
 .Fl P
 or

@@ -139,6 +139,26 @@ impl Conn {
     }
 }
 
+/// Calls that check the keeper's receipt on every `ADMIN_OK` (N26).
+trait Checked {
+    fn call_checked(&mut self, c: &Conn, req: &VaultMsg) -> Result<VaultMsg, String>;
+}
+
+impl Checked for Client {
+    fn call_checked(&mut self, c: &Conn, req: &VaultMsg) -> Result<VaultMsg, String> {
+        let reply = self.call(req).map_err(|e| e.to_string())?;
+        if let VaultMsg::AdminOk(ok) = &reply
+            && !adminseal::receipt_valid(&c.keeper()?.root, req, ok)
+        {
+            return Err(
+                "the vault said ok without the keeper's receipt: treat the operation as not done"
+                    .into(),
+            );
+        }
+        Ok(reply)
+    }
+}
+
 /// Seal a `put` or `rotate` value for request `request_id`.
 fn sealed_put(c: &Conn, request_id: [u8; 16], name: SecretName) -> Result<AdminPut, String> {
     let k = c.keeper()?;
@@ -153,18 +173,15 @@ fn unseal(c: &Conn) -> Result<(), String> {
     let text = std::str::from_utf8(&input).map_err(|_| "share is not hex")?;
     let share = unhex(text).ok_or("share is not hex")?;
     let mut client = connect(c)?;
-    let status = client
-        .call(&VaultMsg::AdminStatus(AdminSimple { request_id: rid() }))
-        .map_err(|e| e.to_string())?;
+    let status =
+        client.call_checked(c, &VaultMsg::AdminStatus(AdminSimple { request_id: rid() }))?;
     let nonce = match status {
         VaultMsg::AdminStatusInfo(s) if s.sealed => s.unseal_nonce,
         VaultMsg::AdminStatusInfo(_) => return show(status),
         other => return show(other),
     };
     let m = adminseal::unseal_message(&k, rid(), &nonce, &share).map_err(|e| e.to_string())?;
-    let reply = client
-        .call(&VaultMsg::AdminUnseal(m))
-        .map_err(|e| e.to_string())?;
+    let reply = client.call_checked(c, &VaultMsg::AdminUnseal(m))?;
     show(reply)
 }
 
@@ -311,7 +328,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         _ => return Ok(None),
     };
     let mut client = connect(&c)?;
-    let reply = client.call(&req).map_err(|e| e.to_string())?;
+    let reply = client.call_checked(&c, &req)?;
     show(reply).map(Some)
 }
 
@@ -336,9 +353,10 @@ fn admin_cmd(c: &Conn, sub: &str, rest: &[String]) -> Result<(), String> {
     let req = match (sub, rest) {
         ("list" | "cert", _) => {
             let mut client = connect(c)?;
-            let reply = client
-                .call(&VaultMsg::AdminAdminList(AdminSimple { request_id: rid() }))
-                .map_err(|e| e.to_string())?;
+            let reply = client.call_checked(
+                c,
+                &VaultMsg::AdminAdminList(AdminSimple { request_id: rid() }),
+            )?;
             let VaultMsg::AdminAdmins(l) = reply else {
                 return show(reply);
             };
@@ -388,7 +406,7 @@ fn admin_cmd(c: &Conn, sub: &str, rest: &[String]) -> Result<(), String> {
         _ => return Err("usage: admin list | cert NAME | add NAME SPKI | remove NAME".into()),
     };
     let mut client = connect(c)?;
-    let reply = client.call(&req).map_err(|e| e.to_string())?;
+    let reply = client.call_checked(c, &req)?;
     show(reply)
 }
 
@@ -441,7 +459,7 @@ fn collect(c: &Conn, id: &str, name: &SecretName) -> Result<(), String> {
         auth,
         reply_key,
     });
-    let reply = connect(c)?.call(&req).map_err(|e| e.to_string())?;
+    let reply = connect(c)?.call_checked(c, &req)?;
     let VaultMsg::AdminSecretValue(v) = reply else {
         return show(reply);
     };
@@ -488,12 +506,13 @@ fn approve_op(c: &Conn, id: &str, yes: bool) -> Result<(), String> {
     use vaultd::ops::{Op, Pending, hex32, review_of};
     let op_id = vaultd::pki::parse_hex16(id).ok_or("bad operation ID")?;
     let mut client = connect(c)?;
-    let reply = client
-        .call(&VaultMsg::AdminOpGet(AdminOpGet {
+    let reply = client.call_checked(
+        c,
+        &VaultMsg::AdminOpGet(AdminOpGet {
             request_id: rid(),
             op_id,
-        }))
-        .map_err(|e| e.to_string())?;
+        }),
+    )?;
     let VaultMsg::AdminOpRecord(rec) = reply else {
         return show(reply);
     };
@@ -538,14 +557,15 @@ fn approve_op(c: &Conn, id: &str, yes: bool) -> Result<(), String> {
         vaultd::ops::APPROVE_OP_LABEL,
         &vaultd::ops::approve_op_message(&op_id, &review),
     )?;
-    let reply = client
-        .call(&VaultMsg::AdminApprove(AdminApproveOp {
+    let reply = client.call_checked(
+        c,
+        &VaultMsg::AdminApprove(AdminApproveOp {
             request_id: rid(),
             op_id,
             review,
             auth,
-        }))
-        .map_err(|e| e.to_string())?;
+        }),
+    )?;
     show(reply)
 }
 
@@ -631,11 +651,10 @@ fn approve(c: &Conn, id: &str, fp: &str, host: &str, tier: Tier) -> Result<(), S
         .collect::<String>()
         .to_ascii_lowercase();
     let mut client = connect(c)?;
-    let reply = client
-        .call(&VaultMsg::AdminEnrollPending(AdminSimple {
-            request_id: rid(),
-        }))
-        .map_err(|e| e.to_string())?;
+    let reply = client.call_checked(
+        c,
+        &VaultMsg::AdminEnrollPending(AdminSimple { request_id: rid() }),
+    )?;
     let VaultMsg::AdminEnrollList(list) = reply else {
         return show(reply);
     };
@@ -661,14 +680,15 @@ fn approve(c: &Conn, id: &str, fp: &str, host: &str, tier: Tier) -> Result<(), S
         vaultd::adminsig::APPROVE_LABEL,
         &vaultd::adminsig::approve_message(&id, &fpr, host, tier, &entry.review),
     )?;
-    let reply = client
-        .call(&VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
+    let reply = client.call_checked(
+        c,
+        &VaultMsg::AdminEnrollApprove(AdminEnrollApproval {
             request_id: rid(),
             id,
             key_fingerprint: fpr,
             auth,
-        }))
-        .map_err(|e| e.to_string())?;
+        }),
+    )?;
     show(reply)
 }
 
@@ -682,7 +702,7 @@ fn list_all(c: &Conn, prefix: &str) -> Result<(), String> {
             prefix: prefix.to_owned(),
             after: after.take(),
         });
-        match client.call(&req).map_err(|e| e.to_string())? {
+        match client.call_checked(c, &req)? {
             VaultMsg::AdminListResult(l) => {
                 for e in &l.entries {
                     println!("{}\t{}", e.name.as_str(), e.latest_version);

@@ -1046,6 +1046,9 @@ impl Message for AdminRekeyShares {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminOk {
     pub request_id: RequestId,
+    /// The keeper's signature over the request it carried out (vaultd
+    /// `adminseal::receipt_message`); empty only from a sealed vault.
+    pub receipt: Vec<u8>,
 }
 
 impl Message for AdminOk {
@@ -1053,12 +1056,13 @@ impl Message for AdminOk {
 
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         encode_rid_only(&self.request_id, out);
-        Ok(())
+        put_blob(out, &self.receipt, crate::RECEIPT_LEN)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             request_id: read_rid(r)?,
+            receipt: r.blob(crate::RECEIPT_LEN)?.to_vec(),
         })
     }
 }
@@ -2158,7 +2162,10 @@ mod tests {
             }),
             VaultMsg::AdminRotateMaster(simple.clone()),
             VaultMsg::AdminPromote(simple),
-            VaultMsg::AdminOk(AdminOk { request_id: RID }),
+            VaultMsg::AdminOk(AdminOk {
+                request_id: RID,
+                receipt: vec![5; crate::RECEIPT_LEN],
+            }),
             VaultMsg::AdminPendingOp(AdminPendingOp {
                 request_id: RID,
                 op_id: [2; 16],

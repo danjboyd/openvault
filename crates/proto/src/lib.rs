@@ -43,6 +43,10 @@ pub const MAX_SECRET: usize = 64 * 1024;
 /// X-Wing ciphertext, nonce, tag); vaultd's tests check the two agree.
 pub const SEAL_OVERHEAD: usize = 1 + 1120 + 24 + 16;
 
+/// A keeper receipt's length: an Ed25519 and an ML-DSA-65 signature
+/// (`crypto::sign::DUAL_SIG_LEN`).
+pub const RECEIPT_LEN: usize = 64 + 3309;
+
 /// An X-Wing public key's length (`crypto::e2e::PUBLIC_KEY_LEN`).
 pub const KEM_PUBLIC_LEN: usize = 1216;
 

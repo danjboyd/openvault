@@ -45,6 +45,14 @@ pub enum State<S: Storage = Store> {
     Poisoned,
 }
 
+/// `ADMIN_OK`; [`State::admin`] adds the receipt.
+fn ok_reply(request_id: [u8; 16]) -> VaultMsg {
+    VaultMsg::AdminOk(AdminOk {
+        request_id,
+        receipt: Vec::new(),
+    })
+}
+
 fn err(request_id: [u8; 16], code: ErrorCode) -> VaultMsg {
     VaultMsg::Error(ErrMsg { request_id, code })
 }
@@ -125,7 +133,21 @@ impl<S: Storage> State<S> {
         }
     }
 
+    /// [`Self::admin_inner`], then the keeper signs a receipt into every
+    /// `ADMIN_OK` while unsealed (N26).
     fn admin(&mut self, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
+        let copy = req.clone();
+        let (mut reply, pushes) = self.admin_inner(req, now);
+        if let (VaultMsg::AdminOk(ok), Self::Unsealed(v, _)) = (&mut reply, &*self) {
+            match v.sign_receipt(&copy) {
+                Ok(r) => ok.receipt = r,
+                Err(_) => return (err(ok.request_id, ErrorCode::INTERNAL), pushes),
+            }
+        }
+        (reply, pushes)
+    }
+
+    fn admin_inner(&mut self, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
         let rid = *req.request_id();
         if let Some(name) = admin_target_name(&req)
             && is_reserved(name)
@@ -146,20 +168,19 @@ impl<S: Storage> State<S> {
             let reply = self.two_person(req, now, &mut pushes);
             return (reply, pushes);
         }
-        let ok = || VaultMsg::AdminOk(AdminOk { request_id: rid });
         let reply = match req {
             VaultMsg::AdminStatus(m) => self.status(m.request_id),
             VaultMsg::AdminUnseal(m) => self.unseal(m.request_id, m.kind, m.material.expose()),
             VaultMsg::AdminPut(m) => self.with_vault(rid, |v, _| {
                 let value = v.open_put(&rid, &m.name, m.value.expose())?;
                 v.put(&m.name, value.as_slice(), NO_POLICY, now)
-                    .map(|_| ok())
+                    .map(|_| ok_reply(rid))
             }),
             VaultMsg::AdminRotate(m) => {
                 let r = self.with_vault(rid, |v, _| {
                     let value = v.open_put(&rid, &m.name, m.value.expose())?;
                     v.put(&m.name, value.as_slice(), NO_POLICY, now)
-                        .map(|_| ok())
+                        .map(|_| ok_reply(rid))
                 });
                 if matches!(r, VaultMsg::AdminOk(_)) {
                     pushes.extend(invalidate_pushes(core::slice::from_ref(&m.name)));
@@ -191,7 +212,7 @@ impl<S: Storage> State<S> {
                 }))
             }),
             VaultMsg::AdminEkcaPush(m) => self.with_vault(rid, |v, _| {
-                Agents::push_ekca(v, &m.bundle, m.issued_at, &m.auth, now).map(|()| ok())
+                Agents::push_ekca(v, &m.bundle, m.issued_at, &m.auth, now).map(|()| ok_reply(rid))
             }),
             VaultMsg::AdminEnrollBegin(m) => self.with_vault(rid, |v, a| {
                 a.begin(v, &m.hostname, m.max_tier, now).map(|e| {
@@ -212,10 +233,12 @@ impl<S: Storage> State<S> {
                 })
             }),
             VaultMsg::AdminEnrollApprove(m) => self.with_vault(rid, |v, _| {
-                Agents::approve(v, &m.id, &m.key_fingerprint, &m.auth, now).map(|()| ok())
+                Agents::approve(v, &m.id, &m.key_fingerprint, &m.auth, now).map(|()| ok_reply(rid))
             }),
             VaultMsg::AdminEnrollRevoke(m) => {
-                let r = self.with_vault(rid, |v, _| Agents::revoke(v, &m.id, now).map(|()| ok()));
+                let r = self.with_vault(rid, |v, _| {
+                    Agents::revoke(v, &m.id, now).map(|()| ok_reply(rid))
+                });
                 if matches!(r, VaultMsg::AdminOk(_)) {
                     pushes.extend(revoked_push(m.id));
                 }
@@ -298,7 +321,7 @@ impl<S: Storage> State<S> {
                 let mut done = None;
                 let r = self.with_vault(rid, |v, a| {
                     done = Some(ops::approve(a, v, &m.op_id, &m.review, &m.auth, now)?);
-                    Ok(VaultMsg::AdminOk(AdminOk { request_id: rid }))
+                    Ok(ok_reply(rid))
                 });
                 // Agents drop what changed at once.
                 match done {
@@ -455,7 +478,7 @@ impl<S: Storage> State<S> {
             return err(rid, ErrorCode::UNAVAILABLE);
         }
         let Self::Sealed(sv, _) = self else {
-            return VaultMsg::AdminOk(AdminOk { request_id: rid });
+            return ok_reply(rid);
         };
         let share = match sv.open_share(&rid, material) {
             Ok(s) => s,
@@ -699,7 +722,18 @@ mod tests {
             matches!(st.handle("alice", VaultMsg::AdminPut(bad), 3), VaultMsg::Error(e) if e.code == ErrorCode::DENIED)
         );
 
-        assert!(matches!(st.handle("alice", put(), 3), VaultMsg::AdminOk(_)));
+        // The keeper signs a receipt for exactly the request it carried out.
+        let req = put();
+        let VaultMsg::AdminOk(ok) = st.handle("alice", req.clone(), 3) else {
+            panic!("put refused")
+        };
+        assert!(crate::adminseal::receipt_valid(&kp.root, &req, &ok));
+        assert!(!crate::adminseal::receipt_valid(&kp.root, &put(), &ok));
+        let forged = AdminOk {
+            request_id: [1; 16],
+            receipt: Vec::new(),
+        };
+        assert!(!crate::adminseal::receipt_valid(&kp.root, &req, &forged));
         let op = Op::Get {
             name: name.clone(),
             version: None,

@@ -372,6 +372,15 @@ impl<S: Storage> Vault<S> {
             .map_err(|_| ServiceError::AdminAuth)
     }
 
+    /// The keeper's receipt for an admin request it carried out.
+    ///
+    /// # Errors
+    /// Signing failure.
+    pub fn sign_receipt(&self, request: &proto::vault::VaultMsg) -> Result<Vec<u8>> {
+        let msg = adminseal::receipt_message(request)?;
+        Ok(self.keeper.sign_receipt(&msg)?.encode())
+    }
+
     /// Whether a failed write has halted the vault.
     #[must_use]
     pub fn is_halted(&self) -> bool {

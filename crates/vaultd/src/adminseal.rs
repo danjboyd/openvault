@@ -21,8 +21,8 @@
 //!   the keys blob under RK, with the signing seeds.
 
 use crypto::e2e::{self, PUBLIC_KEY_LEN};
-use crypto::sign::{DUAL_PUBLIC_LEN, DualPublicKey};
-use proto::vault::{AdminPut, AdminUnseal, UnsealKind};
+use crypto::sign::{self as dsign, DUAL_PUBLIC_LEN, DualPublicKey, DualSignature};
+use proto::vault::{AdminOk, AdminPut, AdminUnseal, UnsealKind, VaultMsg};
 use proto::{SecretBytes, SecretName};
 
 /// The pinned public keys, in the data directory and `init -o`'s output.
@@ -177,6 +177,35 @@ pub fn unseal_message(
     })
 }
 
+/// Label for keeper receipts, signed with the root signing key.
+pub const RECEIPT_LABEL: &str = "admin-receipt";
+
+/// What a receipt signs: the SHA-512/256 of the request frame exactly as
+/// the keeper decoded it (the encoding is canonical), so vaultctl, which
+/// knows what it sent, learns that the keeper itself carried out *that*
+/// request. A frontend that drops, changes or fakes the request can't
+/// produce one.
+///
+/// # Errors
+/// A request that doesn't encode (never for one that was decoded).
+pub fn receipt_message(request: &VaultMsg) -> Result<Vec<u8>, crypto::Error> {
+    let frame = request
+        .encode_frame()
+        .map_err(|_| crypto::Error::InvalidInput)?;
+    let mut m = b"openvault/receipt/v1".to_vec();
+    m.extend_from_slice(&crypto::hash::sha512_256(&[&frame]));
+    Ok(m)
+}
+
+/// Whether `ok` carries the keeper's receipt for `request`.
+#[must_use]
+pub fn receipt_valid(root: &DualPublicKey, request: &VaultMsg, ok: &AdminOk) -> bool {
+    let (Ok(msg), Ok(sig)) = (receipt_message(request), DualSignature::decode(&ok.receipt)) else {
+        return false;
+    };
+    ok.request_id == *request.request_id() && dsign::verify(root, RECEIPT_LABEL, &msg, &sig).is_ok()
+}
+
 /// Seal `plaintext` to one of the pinned keys under `info`.
 ///
 /// # Errors
@@ -212,6 +241,7 @@ mod tests {
     fn the_seal_overhead_matches_the_wire_limits() {
         assert_eq!(e2e::OVERHEAD, proto::SEAL_OVERHEAD);
         assert_eq!(e2e::PUBLIC_KEY_LEN, proto::KEM_PUBLIC_LEN);
+        assert_eq!(dsign::DUAL_SIG_LEN, proto::RECEIPT_LEN);
     }
 
     #[test]

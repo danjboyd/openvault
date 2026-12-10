@@ -379,6 +379,14 @@ impl Unsealed {
         Ok(crypto::e2e::open_with(&self.admin_seal, info, blob)?)
     }
 
+    /// Sign a receipt for an admin request ([`crate::adminseal`]).
+    ///
+    /// # Errors
+    /// Signing failure.
+    pub fn sign_receipt(&self, msg: &[u8]) -> Result<crypto::sign::DualSignature> {
+        Ok(self.root_key.sign(crate::adminseal::RECEIPT_LABEL, msg)?)
+    }
+
     /// The audit-signing public key.
     #[must_use]
     pub fn audit_public(&self) -> &DualPublicKey {
