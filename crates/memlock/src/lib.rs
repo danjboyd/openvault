@@ -295,10 +295,11 @@ mod sys {
 mod sys {
     use super::Error;
 
-    /// Windows support (VirtualAlloc + VirtualLock) arrives with M5. Until
-    /// then construction fails closed.
+    /// Windows support (`VirtualAlloc` + `VirtualLock`) arrives with M5.
+    /// Until then construction fails closed.
     pub(super) struct Mapping;
 
+    #[allow(clippy::unused_self, reason = "same signatures as the Unix mapping")]
     impl Mapping {
         pub(super) fn new(_len: usize) -> Result<Self, Error> {
             Err(Error::Unsupported)

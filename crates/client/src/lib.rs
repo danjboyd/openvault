@@ -25,7 +25,17 @@ use proto::frame::{self, HEADER_LEN, MsgType};
 use proto::local::{LocalFetch, LocalMsg};
 use proto::{MAX_SECRET, SecretName};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+
+/// The connection to the agent. On Windows this becomes the named pipe
+/// `\\.\pipe\vault-agent`, with a check that the pipe's server is the
+/// agent's service (docs/m5-plan.md step 3). Until then, connecting there
+/// fails closed.
+#[cfg(unix)]
+type Stream = UnixStream;
+#[cfg(not(unix))]
+type Stream = std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,7 +211,7 @@ pub fn fetch(name: &str) -> Result<Secret, Error> {
 /// several threads take turns on the one connection.
 #[derive(Debug)]
 pub struct Client {
-    stream: Mutex<UnixStream>,
+    stream: Mutex<Stream>,
     /// Set after an I/O or protocol error: the stream may be mid-frame, so
     /// every later call on this client fails fast (connect again).
     broken: AtomicBool,
@@ -212,6 +222,19 @@ impl Client {
     ///
     /// # Errors
     /// [`Error::Agent`].
+    #[cfg(not(unix))]
+    pub fn connect(path: &Path) -> Result<Self, Error> {
+        let _ = (path, TIMEOUT);
+        Err(Error::Agent(
+            "the Windows agent transport is not built yet".into(),
+        ))
+    }
+
+    /// Connect to the agent's socket.
+    ///
+    /// # Errors
+    /// [`Error::Agent`].
+    #[cfg(unix)]
     pub fn connect(path: &Path) -> Result<Self, Error> {
         let stream = UnixStream::connect(path)
             .map_err(|e| Error::Agent(format!("{}: {e}", path.display())))?;
@@ -225,7 +248,7 @@ impl Client {
         })
     }
 
-    fn stream(&self) -> Result<std::sync::MutexGuard<'_, UnixStream>, Error> {
+    fn stream(&self) -> Result<std::sync::MutexGuard<'_, Stream>, Error> {
         // A poisoned lock means a fetch panicked mid-frame: treat the
         // connection as broken.
         let g = self.stream.lock().map_err(|_| {
@@ -280,7 +303,7 @@ impl Client {
         self.check(r)
     }
 
-    fn ping_on(stream: &mut UnixStream) -> Result<(), Error> {
+    fn ping_on(stream: &mut Stream) -> Result<(), Error> {
         let mut rid = [0u8; 16];
         getrandom::fill(&mut rid).map_err(|_| Error::Memory)?;
         let req = LocalMsg::Ping(proto::local::LocalPing { request_id: rid })
@@ -302,7 +325,7 @@ impl Client {
     }
 }
 
-fn read_reply(stream: &mut UnixStream, rid: &[u8; 16]) -> Result<Secret, Error> {
+fn read_reply(stream: &mut Stream, rid: &[u8; 16]) -> Result<Secret, Error> {
     let io = |e: std::io::Error| Error::Agent(e.to_string());
     let mut header = [0u8; HEADER_LEN];
     stream.read_exact(&mut header).map_err(io)?;
@@ -340,7 +363,10 @@ fn read_reply(stream: &mut UnixStream, rid: &[u8; 16]) -> Result<Secret, Error> 
     }
 }
 
+// The fake agents below are Unix sockets; Windows gets its own with the
+// named-pipe transport (docs/m5-plan.md step 3).
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use proto::SecretBytes;

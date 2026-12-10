@@ -68,6 +68,12 @@ check is the first thing step 1 does on real hardware.
 - Add `windows-sys` with only the features used. Update cargo-deny and
   cargo-vet.
 
+**Progress (2026-12-10):** memlock, proto, the client core and the C ABI
+pass `cargo check` and clippy for `x86_64-pc-windows-gnu`. On Windows
+they fail closed: no locked memory, and no transport yet. The agent,
+crypto and vaultd crates need a MinGW C cross compiler for aws-lc, which
+the Linux build host doesn't have; they'll be checked on the Windows host.
+
 ### 1. Platform Crypto Provider back end (`crates/platform-win`)
 
 The same interface as `platform-tpm`:
@@ -105,6 +111,12 @@ activates through PCP.
   advisory `app`), forwarded with each FETCH as on Linux.
 - Client core: open the pipe instead of the socket. The frame format and
   the read-straight-into-the-locked-buffer path stay the same.
+- Before sending a request, the client checks who serves the pipe
+  (`GetNamedPipeServerProcessId`, then that process's token must be the
+  agent's service SID). Otherwise any local process that created
+  `\\.\pipe\vault-agent` first could collect requests and serve fake
+  secrets (pipe squatting). Reads and writes use overlapped I/O with the
+  same timeouts as the Unix socket.
 
 ### 4. Locked memory on Windows (`crates/memlock`)
 
