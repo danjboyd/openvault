@@ -50,6 +50,55 @@ impl From<std::io::Error> for FileError {
     }
 }
 
+/// What [`parse_log`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parsed {
+    /// Offset just past the last whole entry.
+    pub end: usize,
+    /// Whether bytes after `end` were a torn (incomplete) last entry.
+    pub torn: bool,
+}
+
+/// Parse a log file's bytes without writing anything: check the header,
+/// then hand each whole entry and its offset to `each`, in order. A torn
+/// last entry is reported, not an error; anything else that doesn't parse
+/// is. Used by [`AuditFile::open`] and by offline checks of a copied log.
+///
+/// # Errors
+/// [`AuditError::Malformed`] for a bad header or entry, or what `each`
+/// returns.
+pub fn parse_log(
+    bytes: &[u8],
+    mut each: impl FnMut(usize, Stored) -> Result<(), AuditError>,
+) -> Result<Parsed, AuditError> {
+    let hdr = header();
+    if bytes.get(..hdr.len()) != Some(hdr.as_slice()) {
+        return Err(AuditError::Malformed);
+    }
+    let mut at = hdr.len();
+    loop {
+        let rest = bytes.get(at..).unwrap_or(&[]);
+        if rest.is_empty() {
+            return Ok(Parsed {
+                end: at,
+                torn: false,
+            });
+        }
+        match Stored::decode_prefix(rest)? {
+            Some((s, used)) => {
+                each(at, s)?;
+                at = at.saturating_add(used);
+            }
+            None => {
+                return Ok(Parsed {
+                    end: at,
+                    torn: true,
+                });
+            }
+        }
+    }
+}
+
 /// The open log.
 #[derive(Debug)]
 pub struct AuditFile {
@@ -93,29 +142,16 @@ impl AuditFile {
         let mut bytes = Vec::new();
         file.seek(SeekFrom::Start(0))?;
         file.read_to_end(&mut bytes)?;
-        let hdr = header();
-        if bytes.get(..hdr.len()) != Some(hdr.as_slice()) {
-            return Err(FileError::Corrupt(AuditError::Malformed));
-        }
         let mut head = Head::EMPTY;
         let mut offsets = Vec::new();
-        let mut at = hdr.len();
-        loop {
-            let rest = bytes.get(at..).unwrap_or(&[]);
-            if rest.is_empty() {
-                break;
-            }
-            match Stored::decode_prefix(rest).map_err(FileError::Corrupt)? {
-                Some((s, used)) => {
-                    head.append(&s.entry).map_err(FileError::Corrupt)?;
-                    offsets.push(u64::try_from(at).map_err(|_| io_other("offset"))?);
-                    at = at.saturating_add(used);
-                }
-                // A torn last entry: cut it off.
-                None => break,
-            }
-        }
-        let end = u64::try_from(at).map_err(|_| io_other("offset"))?;
+        let parsed = parse_log(&bytes, |at, s| {
+            head.append(&s.entry)?;
+            offsets.push(u64::try_from(at).map_err(|_| AuditError::Malformed)?);
+            Ok(())
+        })
+        .map_err(FileError::Corrupt)?;
+        // A torn last entry (parsed.end short of the length): cut it off.
+        let end = u64::try_from(parsed.end).map_err(|_| io_other("offset"))?;
         if end != u64::try_from(bytes.len()).map_err(|_| io_other("length"))? {
             file.set_len(end)?;
             file.sync_all()?;

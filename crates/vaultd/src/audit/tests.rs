@@ -240,3 +240,49 @@ fn head_refuses_wrong_seq_or_prev() {
         Err(AuditError::Chain(1))
     );
 }
+
+/// The sample as a log file's bytes.
+fn file_bytes(log: &[Stored]) -> Vec<u8> {
+    let mut b = b"OVAUDIT\0\x00\x01".to_vec();
+    for s in log {
+        b.extend(s.encode().unwrap());
+    }
+    b
+}
+
+#[test]
+fn verify_file_checks_a_copied_log_offline() {
+    let k = keys();
+    let log = sample(&k);
+    let bytes = file_bytes(&log);
+    let (apk, rpk) = (k.audit.public(), k.root.public());
+    let want = verify(&log, apk, rpk).unwrap();
+    assert_eq!(verify_file(&bytes, apk, rpk).unwrap(), (want, false));
+
+    // A crash can stop a write at any byte: every prefix past the header is
+    // a sound log, torn unless it ends on an entry boundary.
+    let mut bounds = vec![10];
+    for s in &log {
+        bounds.push(bounds.last().unwrap() + s.encode().unwrap().len());
+    }
+    for n in 0..bytes.len() {
+        let got = verify_file(&bytes[..n], apk, rpk);
+        if n < 10 {
+            assert!(got.is_err(), "prefix {n}");
+            continue;
+        }
+        let (rep, torn) = got.unwrap_or_else(|e| panic!("prefix {n}: {e}"));
+        let whole = bounds.iter().filter(|&&b| b <= n).count() - 1;
+        assert_eq!(rep.entries, u64::try_from(whole).unwrap(), "prefix {n}");
+        assert_eq!(torn, !bounds.contains(&n), "prefix {n}");
+    }
+
+    // Another key, or a changed signature: refused.
+    let other = keys();
+    assert!(verify_file(&bytes, other.audit.public(), rpk).is_err());
+    assert!(verify_file(&bytes, apk, other.root.public()).is_err());
+    let sig_at = bounds[2] - 1; // last byte of entry 1's signature
+    let mut bad = bytes.clone();
+    bad[sig_at] ^= 1;
+    assert!(verify_file(&bad, apk, rpk).is_err());
+}

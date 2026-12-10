@@ -450,6 +450,24 @@ pub fn verify<'a>(
     Ok(v.report())
 }
 
+/// Verify a copied log file's bytes offline, with only the public keys
+/// (`audit.pub`, and the root key from `keeper.pub`): nothing from the
+/// running vault is trusted. Returns the report and whether the file ends
+/// in a torn entry (a crash mid-append; the logger cuts it at its next
+/// start).
+///
+/// # Errors
+/// The first problem found.
+pub fn verify_file(
+    bytes: &[u8],
+    audit_pk: &DualPublicKey,
+    root_pk: &DualPublicKey,
+) -> Result<(Report, bool), AuditError> {
+    let mut v = Verifier::new(audit_pk, root_pk);
+    let parsed = file::parse_log(bytes, |_, s| v.push(&s))?;
+    Ok((v.report(), parsed.torn))
+}
+
 /// A root entry's detail and version, from a signed root.
 #[must_use]
 pub fn root_detail(r: &SignedRoot) -> (Vec<u8>, u64) {
