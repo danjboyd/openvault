@@ -345,6 +345,23 @@ fn main() {
         out.len(),
         hex(&out[..out.len().min(64)])
     );
+    // Where the attest (TPM_GENERATED) and an RSASSA signature start, and
+    // each part's first bytes (public structures only, no private parts).
+    let find = |pat: &[u8]| out.windows(pat.len()).position(|w| w == pat);
+    println!(
+        "TPM_GENERATED at {:?}; RSASSA/SHA256/0x100 at {:?}",
+        find(&[0xff, 0x54, 0x43, 0x47]),
+        find(&[0x00, 0x14, 0x00, 0x0b, 0x01, 0x00])
+    );
+    let mut at = 28usize;
+    for i in 0..3 {
+        let len = u32::from_le_bytes(out[16 + 4 * i..20 + 4 * i].try_into().unwrap()) as usize;
+        println!(
+            "part {i} at {at} len {len}: {}",
+            hex(&out[at..at + len.min(12)])
+        );
+        at += len;
+    }
     println!("subject delete: {:#x}", unsafe { NCryptDeleteKey(subj, 0) });
     println!("rsa delete: {:#x}", unsafe { NCryptDeleteKey(ak, 0) });
 }
