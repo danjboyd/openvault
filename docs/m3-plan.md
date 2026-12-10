@@ -422,6 +422,21 @@ the new ones.
   removed admin's signature is refused; fuzz targets for the TPM structure
   parsers and the pending-operation records.
 
+## M3 result (2026-12-10)
+
+All three "done when" criteria pass on swtpm (`tools/m3-tpm/run.sh`, Linux,
+under sudo): T1 enrollment and a T1-only fetch; PCR 7 extended, the host
+suspended and fetches refused until re-approval; a copied state directory
+can't start on another TPM. The vault side builds and passes its tests and
+the m2 smoke on OpenBSD.
+
+Every step is built: 0 to 6, 8 and 9 as planned; 7 as a seam (the YubiKey
+back end waits for hardware, N27); and #11617 (N26), which went through an
+independent review and fixes. Fuzz targets cover the new parsers
+(pending-op and admin records, the policy and attest process handlers), and
+found nothing in 10-minute runs each. Owner questions still open are listed
+below and in the end-of-day report.
+
 ## Owner questions this milestone touches
 
 Two Before-M3 checks from the spec's Loose ends are for the owner. Neither
