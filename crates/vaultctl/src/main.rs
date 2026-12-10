@@ -36,10 +36,12 @@
 //! keeper's pinned keys, so the vault's TLS frontend never sees them
 //! (`vaultd::adminseal`, DECISIONS N26).
 //!
-//! In M1 the admin key is a software P-256 key; YubiKey PIV comes later and
-//! changes only where the key lives.
+//! The admin key is a software P-256 key; a YubiKey PIV back end changes
+//! only where the key lives ([`signer`], M3 step 7).
 
 use proto::SecretName;
+mod signer;
+
 use proto::vault::{
     AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminById, AdminDelete, AdminEkcaPush,
     AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet, AdminPolicyPush,
@@ -190,12 +192,10 @@ fn env(k: &str) -> String {
 }
 
 fn connect(c: &Conn) -> Result<Client, String> {
-    let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
-    let key = Zeroizing::new(read(&c.key)?);
-    let cfg = vaultd::tls::client_config(&read(&c.ca)?, &read(&c.cert)?, &key)
-        .map_err(|e| e.to_string())?;
+    let ca = std::fs::read(&c.ca).map_err(|e| format!("{}: {e}", c.ca))?;
+    let signer = signer::open(&c.key, &c.cert)?;
     let tcp = TcpStream::connect(&c.addr).map_err(|e| format!("{}: {e}", c.addr))?;
-    Client::connect(tcp, cfg, &c.name).map_err(|e| format!("handshake: {e}"))
+    signer.connect(&ca, tcp, &c.name)
 }
 
 fn show(reply: VaultMsg) -> Result<(), String> {
@@ -624,9 +624,7 @@ fn ekca_push(c: &Conn, file: &str) -> Result<VaultMsg, String> {
 
 /// Sign with this admin's key (the keeper checks it itself; DECISIONS N13).
 fn sign(c: &Conn, label: &str, msg: &[u8]) -> Result<proto::vault::AdminAuth, String> {
-    let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
-    let key = Zeroizing::new(read(&c.key)?);
-    vaultd::adminsig::sign(&key, &read(&c.cert)?, label, msg).map_err(|e| e.to_string())
+    signer::open(&c.key, &c.cert)?.sign(label, msg)
 }
 
 /// A tier argument; T3 when absent.

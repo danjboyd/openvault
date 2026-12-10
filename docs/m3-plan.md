@@ -227,7 +227,7 @@ Step 8's allowlist makes removal immediate.
 approve ID FP HOST [TIER]`. Bare `approve ID` is the second admin's step.
 The smoke and m3-tpm scripts get a second admin.
 
-### 7. Admin keys: YubiKey PIV seam
+### 7. Admin keys: YubiKey PIV seam (seam done 2026-12-10, DECISIONS N27; PIV back end waits for hardware)
 
 - vaultctl signs through a small `AdminSigner` trait. The software key from
   M2 stays as the default until hardware is in hand. The PIV back end goes

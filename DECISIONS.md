@@ -635,3 +635,13 @@ behind its seam until the owner decides otherwise.
      already checks the record itself.
   7. Not covered: names and versions stay visible to the frontend, which
      routes by them.
+- **N27. Admin key seam (M3 step 7, 2026-12-10).** vaultctl reaches the
+  admin key only through `AdminSigner` (`crates/vaultctl/src/signer.rs`).
+  It has two methods: sign an operation, and open the TLS connection as
+  the admin. The software PKCS#8 key from M1 is the only back end. A
+  `-K piv:...` path is reserved and refused with "not built yet". The
+  YubiKey PIV back end (PC/SC: slot 9a for TLS, 9c for signatures; the
+  `pcsc` crate justified when added) is written when a YubiKey is
+  available to test it. That will be a hands-on ask to the owner at that
+  point, not before. vaultd needs no change: it verifies the same P-256
+  certificates and signatures.
