@@ -1,0 +1,166 @@
+# M6 plan: replication, rollback protection, backups, scrub, audit
+
+Spec acceptance for M6: **a standby takeover drill; a rollback refused;
+a backup restore that verifies.**
+
+Spec sources: § Integrity, replication and backup (write path, detection,
+rollback protection, replication, backups, audit log), § vaultd server
+(the logger process; children restart every 24 hours), § vaultctl
+(`status`, `audit tail / verify`, `backup now / verify`,
+`restore --allow-rollback`), open decisions 13 (manual failover) and 15
+(off-box audit and backup target).
+
+A draft, written while M5 waits for its Windows host. Nothing here is
+built yet.
+
+## What already exists
+
+- The write path's steps 1–4 and 6–7 on one node (M1): the key check
+  value, the double DEK wrap, append and `fsync`, read-back and
+  constant-time compare, then a new signed root (Ed25519 + ML-DSA-65)
+  with counter + 1. Crash tests abort at every step.
+- The store: an append-only record log, an RFC 6962 Merkle frontier
+  (SHA-512/256), compacted snapshots, record MACs.
+- The keeper's ledger (N-notes from M1): the keeper keeps its own
+  frontier and counter, so a compromised store can't get a reordered,
+  truncated or replayed history signed.
+- An audit signing key, generated with the root key at the ceremony and
+  sealed with it (`keys.blob`), and never used yet.
+- Two-person operations (M3): pending op, a second admin approves within
+  24 hours.
+- No logger process, no standby, no backups, no scrub.
+
+## Decisions to record before code
+
+Each follows the spec's recommendation, behind a seam (DECISIONS.md):
+
+1. **Failover is manual** (open decision 13): `vaultctl promote` on the
+   standby. I'd make `promote` a two-person operation even though the
+   spec's table doesn't list it, because a wrong promotion is a split
+   brain; the spec's "after confirming the primary is down" is exactly
+   the judgment a second admin should share.
+2. **Off-box targets** (open decision 15): backups to object storage with
+   a retention rule (ciphertext only); the live audit stream to a local
+   log host. The seam: vaultd writes **bundles to a spool directory**
+   and a separate, unprivileged shipper sends them. vaultd's own
+   processes never get outbound internet, and the storage provider's API
+   client stays out of the vault.
+3. **The off-box collector is also a rollback witness.** The audit
+   stream carries every signed root, so the collector knows the highest
+   counter it has seen. A small `vault-collect` (ours) stores entries and
+   roots append-only and answers "highest root you've seen". It holds no
+   keys: vaultd verifies the root's signatures itself.
+4. **TPM NV counter on Linux servers** (spec): through `platform-tpm`
+   (`tss-esapi`), an NV index of type counter, bumped with every root.
+   OpenBSD has no TPM stack, so there the witnesses are the standby and
+   the collector.
+
+## Pieces, in build order
+
+### 0. Audit log (the logger process)
+
+- A seventh child, `logger`: appends hash-chained entries to its log
+  directory (unveiled alone; `pledge("stdio wpath cpath")` here, plus
+  `inet` only if it ships directly, which decision 2 avoids).
+- Entry: `seq, prev_hash, time, request_id, who, op, name, version,
+  decision`, never values; signed by the keeper's audit key (the keeper
+  signs a digest; the logger never holds the key).
+- Every signed root is also an entry, so the chain and the roots
+  interlock.
+- `vaultctl audit tail [n]` and `audit verify` (chain, signatures, roots
+  in order).
+- Tests: chain breaks, a dropped, reordered or edited entry, a forged
+  signature; crash at every logger step.
+
+### 1. Shipping and the collector
+
+- The logger copies each entry, as written, to a spool directory; a
+  shipper (`vault-ship`, unprivileged, its own user) streams the spool to
+  `vault-collect` over TLS (the same hybrid PQ rustls configuration as
+  the vault protocol; mutual auth with certificates from the internal
+  CA).
+- `vault-collect`: append-only store; refuses an entry that doesn't chain;
+  answers `LATEST_ROOT` with the newest signed root.
+- Backups use the same spool and shipper with a second target (piece 5).
+
+### 2. Rollback protection
+
+- At unseal, before serving, the keeper collects witnesses: the
+  standby's latest root, the collector's latest root (through the
+  frontend, verified by the keeper), and on Linux the TPM NV counter.
+- Refuse to serve (stay sealed, say why in `status`) if the local root's
+  counter is below any witness. An unreachable witness is reported; the
+  rule when **all** are unreachable needs your decision before code (my
+  recommendation: refuse, unless an admin pair approves a one-time
+  `unseal --without-witnesses`, logged).
+- `vaultctl restore --allow-rollback BUNDLE`: two-person; installs an
+  older database, bumps the counter past every witness (a rollback is
+  then a new, higher root), logs both counters.
+- Drill: copy the data directory, write more, restore the copy, start:
+  refused.
+
+### 3. Replication and the standby
+
+- `vaultd standby`: the same binary and process layout, a standby role.
+  It accepts replication while sealed (records and roots are
+  ciphertext).
+- Write path step 5: after the primary's read-back, the record goes to
+  the standby, which appends, `fsync`s, recomputes the Merkle root and
+  confirms the root and size; only then does the keeper sign. Synchronous:
+  no standby, no write (fail closed). `status` shows the standby's lag
+  and state.
+- The signed root goes to the standby after signing; the standby
+  refuses a root whose counter isn't exactly one more than its last.
+- Transport: the vault protocol framing over mutual TLS, a node
+  certificate for each side from the internal CA.
+- `vaultctl promote` (two-person, decision 1): the standby becomes
+  primary, needs a quorum unseal (no HSM in v1), and the old primary must
+  be fenced by the operator (runbook).
+- Crash tests extend to the standby: abort the primary or the standby at
+  each new step; a write is confirmed only if both have it.
+- Drill: kill the primary mid-load, promote, unseal, fetch every secret,
+  write, and check `audit verify` across the takeover.
+
+### 4. Scrub and restarts
+
+- Every 24 hours: the store re-reads every record and checks its MAC and
+  the Merkle root against the signed root; when unsealed, the keeper
+  checks every inner AEAD tag. Any failure stops the vault (no repair in
+  memory) and is logged; `status` shows the last scrub and its result.
+- Children restart every 24 hours to re-read state from disk (staggered
+  so the keeper restart, which reseals, is a planned event: the spec's
+  unseal mode decides how disruptive that is; with quorum-only until M8
+  it means a daily unseal, which I'd flag to you before turning it on).
+- In-memory MACs on long-lived structures (policy, enrollments, Merkle
+  frontier), checked on use: a flipped bit stops the process.
+
+### 5. Backups
+
+- Nightly: snapshot plus signed root, already encrypted, written as a
+  bundle to the spool; the shipper uploads it to the object store with a
+  retention rule (write-once, 90 days by default).
+- `vaultctl backup now` and `backup verify`: restore the newest bundle
+  into a scratch directory and check every MAC and the root; weekly.
+- Restore uses piece 2's `restore --allow-rollback`.
+- Drill: back up, destroy the data directory, restore, unseal with real
+  shares, verify.
+
+### 6. Docs and runbooks
+
+- vaultd(8), vaultctl(8) and vault-collect(8) updates; runbooks for
+  takeover, restore, a failed scrub and a refused unseal.
+
+## What M6 needs that I don't have yet
+
+- Your answer on the all-witnesses-unreachable rule (piece 2).
+- Your go before daily keeper restarts reseal the vault (piece 4).
+- For the drills: two hosts or two loopback instances (tests use
+  loopback; the real drill wants two machines), and an object-storage
+  bucket with a retention rule for the backup target (spend: yours to
+  approve when we get there).
+
+## Not in M6
+
+- Automatic failover (decision 13: manual in v1).
+- HSM-backed unseal (M8).
+- macOS agent (M7).
