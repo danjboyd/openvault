@@ -287,9 +287,24 @@ impl<S: Storage> SealedVault<S> {
     }
 
     /// Run as a standby (M6 piece 3): apply the primary's replication;
-    /// serve no secrets until promoted.
+    /// serve no secrets until promoted. A vault once promoted is never a
+    /// standby again, whatever its flags say: replication from its old
+    /// primary would be a split brain.
     #[must_use]
     pub fn with_standby(mut self, standby: bool) -> Self {
+        if standby
+            && !matches!(
+                self.storage.read_file(crate::storage::KeyFile::Promoted),
+                Ok(None)
+            )
+        {
+            eprintln!(
+                "vaultd: this vault was promoted (or its marker can't be read): \
+                 serving as a primary; --standby ignored"
+            );
+            self.standby = false;
+            return self;
+        }
         self.standby = standby;
         self
     }
@@ -491,7 +506,12 @@ pub struct Vault<S: Storage = Store> {
     /// A primary's link to its standby (`-R`): every write goes there
     /// before the root is signed.
     link: Option<crate::replica::Linked>,
+    /// A standby's first promote vote: the admin's key and when (N44).
+    promote_vote: Option<([u8; 32], u64)>,
 }
+
+/// How long a first promote vote waits for the second admin's.
+pub const PROMOTE_WINDOW: u64 = 15 * 60;
 
 /// Signed one-admin requests remembered per freshness window.
 const MAX_RECENT: usize = 4096;
@@ -508,6 +528,7 @@ impl<S: Storage> Vault<S> {
             new_roots: Vec::new(),
             standby: false,
             link: None,
+            promote_vote: None,
         }
     }
 
@@ -624,6 +645,35 @@ impl<S: Storage> Vault<S> {
     #[must_use]
     pub fn is_standby(&self) -> bool {
         self.standby
+    }
+
+    /// One admin's vote to promote this standby (N44): the first is
+    /// remembered for [`PROMOTE_WINDOW`]; a second from a different admin
+    /// in that time promotes it, durably. Returns whether it promoted.
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] if this is not a standby; store errors.
+    pub fn promote(&mut self, who: &AdminId, now: u64) -> Result<bool> {
+        if !self.standby {
+            return Err(ServiceError::Policy);
+        }
+        let first = self
+            .promote_vote
+            .filter(|(_, t)| now.saturating_sub(*t) <= PROMOTE_WINDOW);
+        match first {
+            Some((key, _)) if key != who.key => {
+                self.store.mark_promoted()?;
+                self.standby = false;
+                self.promote_vote = None;
+                self.refresh_ledger()?;
+                Ok(true)
+            }
+            // The same admin again only renews the vote.
+            _ => {
+                self.promote_vote = Some((who.key, now));
+                Ok(false)
+            }
+        }
     }
 
     /// Replicate every write to a standby over `link` (M6 piece 3).

@@ -190,7 +190,9 @@ pub fn auth_mut(req: &mut VaultMsg) -> Option<(&mut AdminAuth, u64)> {
     match req {
         VaultMsg::AdminPut(m) | VaultMsg::AdminRotate(m) => Some((&mut m.auth, m.issued_at)),
         VaultMsg::AdminEnrollBegin(m) => Some((&mut m.auth, m.issued_at)),
-        VaultMsg::AdminEnrollRevoke(m) => Some((&mut m.auth, m.issued_at)),
+        VaultMsg::AdminEnrollRevoke(m) | VaultMsg::AdminPromote(m) => {
+            Some((&mut m.auth, m.issued_at))
+        }
         _ => None,
     }
 }

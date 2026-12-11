@@ -11,6 +11,9 @@ use crate::store::{Store, StoreError, fsutil};
 use crypto::hash::Hash;
 use proto::SecretName;
 
+/// See [`KeyFile::Promoted`].
+pub const PROMOTED: &str = "promoted";
+
 /// Files outside the log that the keeper needs; the store reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyFile {
@@ -24,6 +27,9 @@ pub enum KeyFile {
     CaCert,
     /// The unseal key's seed (sealed admin traffic, N26).
     UnsealKey,
+    /// Written when a standby is promoted (M6 piece 3): from then on it
+    /// is a primary, whatever its flags say.
+    Promoted,
 }
 
 impl KeyFile {
@@ -36,6 +42,7 @@ impl KeyFile {
             Self::RootPub => crate::service::ROOT_PUB,
             Self::CaCert => crate::service::CA_CERT,
             Self::UnsealKey => crate::adminseal::UNSEAL_KEY,
+            Self::Promoted => PROMOTED,
         }
     }
 
@@ -48,6 +55,7 @@ impl KeyFile {
             Self::RootPub => 3,
             Self::CaCert => 4,
             Self::UnsealKey => 5,
+            Self::Promoted => 6,
         }
     }
 
@@ -60,6 +68,7 @@ impl KeyFile {
             3 => Self::RootPub,
             4 => Self::CaCert,
             5 => Self::UnsealKey,
+            6 => Self::Promoted,
             _ => return None,
         })
     }
@@ -153,6 +162,13 @@ pub trait Storage {
     fn catch_up_record(&mut self, _rec: &Record) -> Result<(), StoreError> {
         Err(StoreError::Invalid)
     }
+    /// Record, durably, that this standby was promoted.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn mark_promoted(&mut self) -> Result<(), StoreError> {
+        Err(StoreError::Invalid)
+    }
     /// See [`Store::discard_pending`].
     ///
     /// # Errors
@@ -181,6 +197,9 @@ impl Storage for Store {
     }
     fn discard_pending(&mut self) -> Result<(), StoreError> {
         Self::discard_pending(self)
+    }
+    fn mark_promoted(&mut self) -> Result<(), StoreError> {
+        fsutil::replace(self.dir(), PROMOTED, b"promoted\n")
     }
     fn append(&mut self, rec: &Record) -> Result<u64, StoreError> {
         Store::append(self, rec)

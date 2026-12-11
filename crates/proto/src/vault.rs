@@ -1847,7 +1847,9 @@ pub enum VaultMsg {
     AdminRestore(AdminRestore),
     AdminRekeyShares(AdminRekeyShares),
     AdminRotateMaster(AdminSimple),
-    AdminPromote(AdminSimple),
+    /// Signed by the admin; `id` is zero. Two different admins make a
+    /// standby the primary (N44).
+    AdminPromote(AdminById),
     AdminOk(AdminOk),
     AdminPendingOp(AdminPendingOp),
     AdminStatusInfo(AdminStatusInfo),
@@ -1947,8 +1949,7 @@ impl VaultMsg {
             | Self::AdminAuditVerify(m)
             | Self::AdminBackupNow(m)
             | Self::AdminBackupVerify(m)
-            | Self::AdminRotateMaster(m)
-            | Self::AdminPromote(m) => &m.request_id,
+            | Self::AdminRotateMaster(m) => &m.request_id,
             Self::AdminUnseal(m) => &m.request_id,
             Self::AdminPut(m) | Self::AdminRotate(m) => &m.request_id,
             Self::AdminDelete(m) => &m.request_id,
@@ -1959,7 +1960,7 @@ impl VaultMsg {
             Self::AttestCredential(m) => &m.request_id,
             Self::AdminEnrollBegin(m) => &m.request_id,
             Self::AdminEnrollApprove(m) => &m.request_id,
-            Self::AdminEnrollRevoke(m) => &m.request_id,
+            Self::AdminEnrollRevoke(m) | Self::AdminPromote(m) => &m.request_id,
             Self::AdminApprove(m) => &m.request_id,
             Self::AdminEnrollMigrate(m) => &m.request_id,
             Self::AdminAuditTail(m) => &m.request_id,
@@ -2009,8 +2010,7 @@ impl VaultMsg {
             | Self::AdminAuditVerify(m)
             | Self::AdminBackupNow(m)
             | Self::AdminBackupVerify(m)
-            | Self::AdminRotateMaster(m)
-            | Self::AdminPromote(m) => {
+            | Self::AdminRotateMaster(m) => {
                 m.encode_body(out);
                 Ok(())
             }
@@ -2024,7 +2024,7 @@ impl VaultMsg {
             Self::AttestCredential(m) => m.encode_body(out),
             Self::AdminEnrollBegin(m) => m.encode_body(out),
             Self::AdminEnrollApprove(m) => m.encode_body(out),
-            Self::AdminEnrollRevoke(m) => m.encode_body(out),
+            Self::AdminEnrollRevoke(m) | Self::AdminPromote(m) => m.encode_body(out),
             Self::AdminApprove(m) => m.encode_body(out),
             Self::AdminEnrollMigrate(m) => m.encode_body(out),
             Self::AdminAuditTail(m) => m.encode_body(out),
@@ -2111,7 +2111,7 @@ impl VaultMsg {
             MsgType::AdminRestore => Self::AdminRestore(AdminRestore::decode(payload)?),
             MsgType::AdminRekeyShares => Self::AdminRekeyShares(AdminRekeyShares::decode(payload)?),
             MsgType::AdminRotateMaster => Self::AdminRotateMaster(AdminSimple::decode(payload)?),
-            MsgType::AdminPromote => Self::AdminPromote(AdminSimple::decode(payload)?),
+            MsgType::AdminPromote => Self::AdminPromote(AdminById::decode(payload)?),
             MsgType::AdminOk => Self::AdminOk(AdminOk::decode(payload)?),
             MsgType::AdminPendingOp => Self::AdminPendingOp(AdminPendingOp::decode(payload)?),
             MsgType::AdminStatusInfo => Self::AdminStatusInfo(AdminStatusInfo::decode(payload)?),
@@ -2379,8 +2379,8 @@ mod tests {
                 threshold: 3,
                 shares: 5,
             }),
-            VaultMsg::AdminRotateMaster(simple.clone()),
-            VaultMsg::AdminPromote(simple),
+            VaultMsg::AdminRotateMaster(simple),
+            VaultMsg::AdminPromote(by_id),
             VaultMsg::AdminOk(AdminOk {
                 request_id: RID,
                 receipt: vec![5; crate::RECEIPT_LEN],

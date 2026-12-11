@@ -157,7 +157,9 @@ The parent resolves
 once, at start.
 .It Fl -standby
 Run as a standby: apply what the primary's node certificate sends, sealed
-or not, and serve nothing else but status and unseal.
+or not, and serve nothing else but status, unseal and
+.Nm vaultctl Cm promote .
+A promoted vault ignores this flag (it says so in its log).
 The standby checks every root against the root key, so it holds nothing
 the vault did not sign.
 .It Fl N

@@ -142,7 +142,11 @@ impl<S: Storage> State<S> {
         }
         // A standby serves no secrets and takes no writes: only status
         // and unseal (and promote, M6 piece 3d) until it is promoted.
-        if self.is_standby() && !matches!(req, VaultMsg::AdminStatus(_) | VaultMsg::AdminUnseal(_))
+        if self.is_standby()
+            && !matches!(
+                req,
+                VaultMsg::AdminStatus(_) | VaultMsg::AdminUnseal(_) | VaultMsg::AdminPromote(_)
+            )
         {
             return (err(*req.request_id(), ErrorCode::UNAVAILABLE), Vec::new());
         }
@@ -184,13 +188,19 @@ impl<S: Storage> State<S> {
         let mut copy = req.clone();
         // One-admin requests that act at once carry the admin's own
         // signature, so the frontend can't make them up (N26.8).
+        let mut signer = None;
         if crate::adminseal::auth_mut(&mut copy).is_some()
             && let Self::Unsealed(v, _) = self
-            && let Err(e) = v.check_signed_request(&req, now)
         {
-            return (err(*req.request_id(), code_for(e)), Vec::new());
+            match v.check_signed_request(&req, now) {
+                Ok(who) => signer = Some(who),
+                Err(e) => return (err(*req.request_id(), code_for(e)), Vec::new()),
+            }
         }
-        let (mut reply, pushes) = self.admin_inner(req, now);
+        let (mut reply, pushes) = match &req {
+            VaultMsg::AdminPromote(m) => (self.promote(m, signer.as_ref(), now), Vec::new()),
+            _ => self.admin_inner(req, now),
+        };
         if let Self::Unsealed(v, _) = &*self
             && crate::adminseal::receipt_mut(&mut reply).is_some()
         {
@@ -202,6 +212,32 @@ impl<S: Storage> State<S> {
             }
         }
         (reply, pushes)
+    }
+
+    /// `vaultctl promote` on a standby: two different admins (N44), each
+    /// signing their own request; the vault must be unsealed (a quorum
+    /// unseal, the spec's step before promotion).
+    fn promote(
+        &mut self,
+        m: &proto::vault::AdminById,
+        signer: Option<&crate::service::AdminId>,
+        now: u64,
+    ) -> VaultMsg {
+        let rid = m.request_id;
+        if m.id != [0; 16] {
+            return err(rid, ErrorCode::BAD_REQUEST);
+        }
+        let (Self::Unsealed(v, _), Some(who)) = (&mut *self, signer) else {
+            return err(rid, ErrorCode::SEALED);
+        };
+        match v.promote(who, now) {
+            Ok(true) => {
+                eprintln!("vaultd: promoted to primary (second admin: {})", who.name);
+                ok_reply(rid)
+            }
+            Ok(false) => err(rid, ErrorCode::NEEDS_APPROVAL),
+            Err(e) => err(rid, code_for(e)),
+        }
     }
 
     fn admin_inner(&mut self, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
@@ -666,10 +702,9 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         | VaultMsg::AdminAuditVerify(x)
         | VaultMsg::AdminBackupNow(x)
         | VaultMsg::AdminBackupVerify(x)
-        | VaultMsg::AdminRotateMaster(x)
-        | VaultMsg::AdminPromote(x) => x.request_id,
+        | VaultMsg::AdminRotateMaster(x) => x.request_id,
         VaultMsg::AdminEnrollApprove(x) => x.request_id,
-        VaultMsg::AdminEnrollRevoke(x) => x.request_id,
+        VaultMsg::AdminEnrollRevoke(x) | VaultMsg::AdminPromote(x) => x.request_id,
         VaultMsg::AdminApprove(x) => x.request_id,
         VaultMsg::AdminOpGet(x) => x.request_id,
         VaultMsg::AdminAdminAdd(x) => x.request_id,
@@ -779,6 +814,103 @@ mod tests {
             sb.dispatch(&admin, status, 4).0,
             VaultMsg::AdminStatusInfo(_)
         ));
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
+    }
+
+    #[test]
+    fn two_admins_promote_an_unsealed_standby_for_good() {
+        use proto::vault::{AdminById, ReplHello};
+        let (a, b) = (tmp(), tmp());
+        let (shares, mut v) =
+            service::initialise(&a, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+        let mut admin = |name: &str| {
+            let (key, spki) = crate::pki::generate_admin_key().unwrap();
+            (v.issue_admin(name, &spki, 1).unwrap(), key)
+        };
+        let (acert, akey) = admin("alice");
+        let (bcert, bkey) = admin("bob");
+        crate::admins::create(
+            &mut v,
+            &[
+                ("alice".into(), acert.clone()),
+                ("bob".into(), bcert.clone()),
+            ],
+            2,
+        )
+        .unwrap();
+        drop(v);
+        for e in std::fs::read_dir(&a).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_file() {
+                std::fs::copy(e.path(), b.join(e.file_name())).unwrap();
+            }
+        }
+        let unsealed = |d: &std::path::Path, standby: bool| {
+            let mut sv = SealedVault::open(d).unwrap().with_standby(standby);
+            sv.submit(shares[0].as_slice()).unwrap();
+            sv.submit(shares[1].as_slice()).unwrap();
+            State::Unsealed(sv.unseal().map_err(|e| e.1).unwrap(), Agents::new())
+        };
+        let vote = |st: &mut State, cert: &[u8], key: &[u8], rid: u8, t: u64| {
+            let mut m = VaultMsg::AdminPromote(AdminById {
+                request_id: [rid; 16],
+                id: [0; 16],
+                issued_at: t,
+                auth: crate::adminseal::unsigned(),
+            });
+            crate::adminseal::sign_request(&mut m, |label, msg| {
+                crate::adminsig::sign(key, cert, label, msg)
+            })
+            .unwrap();
+            let who = Principal::Admin {
+                name: "x".into(),
+                cert: crate::admins::fingerprint(cert),
+            };
+            st.dispatch(&who, m, t).0
+        };
+        let code = |m: &VaultMsg| match m {
+            VaultMsg::Error(e) => Some(e.code),
+            _ => None,
+        };
+        // A primary is never promoted.
+        let mut pri = unsealed(&a, false);
+        assert_eq!(
+            code(&vote(&mut pri, &acert, &akey, 1, 100)),
+            Some(ErrorCode::BAD_REQUEST)
+        );
+        drop(pri);
+        let mut st = unsealed(&b, true);
+        assert!(st.is_standby());
+        // One admin twice is one vote; a vote expires.
+        let n = Some(ErrorCode::NEEDS_APPROVAL);
+        assert_eq!(code(&vote(&mut st, &acert, &akey, 2, 100)), n);
+        assert_eq!(code(&vote(&mut st, &acert, &akey, 3, 101)), n);
+        let late = 101 + service::PROMOTE_WINDOW + 1;
+        assert_eq!(code(&vote(&mut st, &bcert, &bkey, 4, late)), n);
+        assert!(st.is_standby());
+        // A second admin in time promotes it.
+        assert!(matches!(
+            vote(&mut st, &acert, &akey, 5, late + 1),
+            VaultMsg::AdminOk(_)
+        ));
+        assert!(!st.is_standby());
+        // The old primary's replication is refused from now on.
+        let hello = VaultMsg::ReplHello(ReplHello {
+            request_id: [6; 16],
+        });
+        assert_eq!(
+            code(&st.dispatch(&Principal::Node, hello, late + 2).0),
+            Some(ErrorCode::DENIED)
+        );
+        drop(st);
+        // Restarted with --standby by mistake: still the primary.
+        assert!(
+            !SealedVault::open(&b)
+                .unwrap()
+                .with_standby(true)
+                .is_standby()
+        );
         std::fs::remove_dir_all(a).unwrap();
         std::fs::remove_dir_all(b).unwrap();
     }

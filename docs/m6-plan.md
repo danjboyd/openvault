@@ -238,7 +238,16 @@ Status (2026-12-10, overnight):
   sockets, which the children's filters refuse). Drill:
   `tools/m6-replicate/run.sh` (writes, standby down, catch-up, the
   standby refuses secrets, the same root byte for byte).
-- (d) promote, (e) the takeover drill: next.
+- (d) done (N51): `vaultctl promote` on an unsealed standby, two
+  different admins within 15 minutes, each signing their own request;
+  the `promoted` marker keeps it primary across restarts, and it refuses
+  replication from then on (the old primary can no longer write).
+- (e) done: the drill kills the primary in the middle of writes (70 of
+  70 confirmed writes on the standby), promotes with two admins, writes,
+  `audit verify`s, and shows the old primary can't write.
+- Left for later: the standby's own audit log records replicated
+  records, not the primary's roots (each vault's log is its own);
+  `status` doesn't show the standby's lag yet; `-R` takes one standby.
 
 ### 4. Scrub and restarts
 

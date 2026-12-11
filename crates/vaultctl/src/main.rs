@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG"
     );
     ExitCode::from(2)
 }
@@ -184,6 +184,23 @@ fn signed(c: &Conn, mut req: VaultMsg) -> Result<VaultMsg, String> {
     adminseal::sign_request(&mut req, |label, msg| sign(c, label, msg).map_err(Error))
         .map_err(|Error(e)| e)?;
     Ok(req)
+}
+
+/// A signed one-admin request that names an ID (`revoke`, `promote`).
+fn signed_by_id(
+    c: &Conn,
+    kind: fn(AdminById) -> VaultMsg,
+    id: [u8; 16],
+) -> Result<VaultMsg, String> {
+    signed(
+        c,
+        kind(AdminById {
+            request_id: rid(),
+            id,
+            issued_at: now()?,
+            auth: adminseal::unsigned(),
+        }),
+    )
 }
 
 /// A `String` error that a crypto error converts into.
@@ -426,15 +443,14 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd, sub, rest @ ..] if cmd == "admin" => return admin_cmd(&c, sub, rest).map(Some),
         [cmd, id] if cmd == "approve" => return approve_op(&c, id, false).map(Some),
         [cmd, y, id] if cmd == "approve" && y == "-y" => return approve_op(&c, id, true).map(Some),
-        [cmd, id] if cmd == "revoke" => {
-            let req = VaultMsg::AdminEnrollRevoke(AdminById {
-                request_id: rid(),
-                id: vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
-                issued_at: now()?,
-                auth: adminseal::unsigned(),
-            });
-            signed(&c, req)?
-        }
+        [cmd, id] if cmd == "revoke" => signed_by_id(
+            &c,
+            VaultMsg::AdminEnrollRevoke,
+            vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?,
+        )?,
+        // On an unsealed standby; a second, different admin must run it
+        // too (N44).
+        [cmd] if cmd == "promote" => signed_by_id(&c, VaultMsg::AdminPromote, [0; 16])?,
         [cmd, file] if cmd == "policy" => policy_push(&c, file)?,
         [cmd, file] if cmd == "ekca" => ekca_push(&c, file)?,
         [cmd, n] if cmd == "delete" => delete(&c, name(n)?)?,

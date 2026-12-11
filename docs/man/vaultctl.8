@@ -185,6 +185,16 @@ showed it: the vault refuses if it holds a different key, hostname, tier
 or evidence, so an approval can't be replayed later.
 .It Cm revoke Ar id
 Revoke a host; its agent purges its cache and is refused from then on.
+.It Cm promote
+Make an unsealed standby the primary
+.Pq Xr vaultd 8 Fl -standby .
+Two different administrators must each run it within 15 minutes; the
+first is told a second is needed.
+From then on the vault refuses replication, serves secrets and takes
+writes, and stays a primary across restarts.
+Confirm first that the old primary is down, and keep it from coming back
+as a primary (fence it): it can no longer write through this vault, but
+it would still serve reads.
 .It Cm audit tail Op Ar n
 Print the last
 .Ar n

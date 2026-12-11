@@ -2,8 +2,11 @@
 # M6 piece 3 drill (docs/m6-plan.md): a primary replicates every write to
 # a standby before confirming it. With the standby down, writes are
 # refused (no standby, no write) and the primary keeps serving; with it
-# back, the next write catches it up. At the end both hold the same
-# signed root, byte for byte.
+# back, the next write catches it up; both hold the same signed root,
+# byte for byte. Then the takeover: the primary is killed in the middle
+# of a stream of writes, two admins promote the standby, every write the
+# primary confirmed is there, the new primary takes writes and its audit
+# log verifies, and the old primary, back, can no longer write.
 #   sh tools/m6-replicate/run.sh target/release
 # Needs root (doas or sudo) for memory locking. SMOKE_DEV=1 adds -D.
 set -eu
@@ -49,7 +52,8 @@ unseal() {
 }
 
 "$B/vaultctl" keygen alice >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -o "$W/out" -S 127.0.0.1 > init.out
+"$B/vaultctl" keygen bob >/dev/null
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" -S 127.0.0.1 > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
@@ -88,4 +92,48 @@ stop data
 stop sdata
 $SUDO cmp data/root sdata/root || { echo "FAIL: the standby's root differs"; exit 1; }
 echo "both at root $($SUDO od -An -tx1 -N8 data/root | tr -d ' ')..."
+
+echo "--- takeover: the primary dies in the middle of writes"
+start_standby
+start_primary
+unseal
+: > confirmed
+( i=0; while [ $i -lt 400 ]; do
+    i=$((i + 1))
+    if printf 'v%s' $i | "$B/vaultctl" put load/k$i 2>/dev/null >/dev/null; then echo load/k$i >> confirmed; fi
+  done ) &
+LOAD=$!
+sleep 3
+$SUDO pkill -KILL -f "vaultd (serve|role [a-z]+) -d $W/data( |\$)" || true
+wait $LOAD || true
+stop data
+echo "$(wc -l < confirmed) writes confirmed before the kill"
+[ -s confirmed ] || { echo "FAIL: no write confirmed before the kill"; exit 1; }
+
+echo "--- promote the standby: unseal, then two admins"
+export OPENVAULT_ADDR=127.0.0.1:$SPORT OPENVAULT_NAME=127.0.0.1
+unseal
+if "$B/vaultctl" promote 2> promote.err; then echo "FAIL: one admin promoted"; exit 1; fi
+cat promote.err
+grep -q "second admin" promote.err || { echo "FAIL: not asked for a second admin"; exit 1; }
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" promote
+"$B/vaultctl" list load/ | cut -f1 | sort > held
+sort confirmed > want
+missing=$(comm -23 want held | wc -l)
+[ "$missing" = 0 ] || { echo "FAIL: $missing confirmed writes missing after takeover"; comm -23 want held | head; exit 1; }
+echo "every confirmed write is on the new primary ($(wc -l < held) held)"
+printf 'after' | "$B/vaultctl" put app/after
+"$B/vaultctl" audit verify
+
+echo "--- the old primary, back, can no longer write"
+export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost
+start_primary
+unseal
+if printf 'x' | "$B/vaultctl" put app/split 2> split.err; then echo "FAIL: the old primary wrote after the takeover"; exit 1; fi
+cat split.err
+stop data
+stop sdata
+echo "--- restarted with --standby by mistake, the new primary stays primary"
+start_standby
+grep -q "was promoted" standby.log || { echo "FAIL: the promoted vault took --standby"; exit 1; }
 echo "m6-replicate: PASS"

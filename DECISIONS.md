@@ -1088,3 +1088,18 @@ behind its seam until the owner decides otherwise.
      confinement) is listed for M9 hardening.
   Also added: a round-trip test of every witness answer through the
   logger channel.
+
+- **N51. Promote: quorum unseal, then two admins' signed votes (M6,
+  2026-12-10).** N44 makes `vaultctl promote` two-person. The keeper
+  checks an admin's signature only when unsealed (the CA and allowlist
+  are verified with keys it holds), so a standby is unsealed first, by
+  the share quorum, as the spec's promote step has it. Then two
+  different admins (by key) each send a signed `ADMIN_PROMOTE` within 15
+  minutes; the first vote is held in memory (a restart forgets it, which
+  fails safe). The standby can't use the stored two-person operations:
+  they write records, and a standby writes nothing of its own. Promotion
+  writes a `promoted` marker before the vault acts as a primary; with it,
+  `--standby` is ignored, so a restart can't turn it back into a
+  standby that would take its old primary's replication (split brain).
+  Fencing the old primary stays the operator's (runbook); it can no
+  longer write, because the promoted vault refuses its replication.
