@@ -71,17 +71,26 @@ echo "--- writes reach both"
 printf 'one' | "$B/vaultctl" put app/a
 printf 'two' | "$B/vaultctl" put app/b
 printf 'three' | "$B/vaultctl" rotate app/a
+"$B/vaultctl" status | tee st.out
+grep -q "standby=current" st.out || { echo "FAIL: the primary doesn't show its standby current"; exit 1; }
+pc=$(sed 's/.*counter=\([0-9]*\).*/\1/' st.out)
+OPENVAULT_ADDR=127.0.0.1:$SPORT OPENVAULT_NAME=127.0.0.1 "$B/vaultctl" status | tee sst.out
+grep -q "role=standby" sst.out || { echo "FAIL: the standby doesn't say so"; exit 1; }
+grep -q "counter=$pc " sst.out || grep -q "counter=$pc\$" sst.out || { echo "FAIL: the standby isn't at the primary's counter $pc"; exit 1; }
 
 echo "--- standby down: refused, and the primary keeps serving"
 stop sdata
 if printf 'x' | "$B/vaultctl" put app/c 2> put.err; then echo "FAIL: a write with no standby"; exit 1; fi
 cat put.err
-"$B/vaultctl" status | grep -q unsealed || { echo "FAIL: the primary stopped serving"; exit 1; }
+"$B/vaultctl" status | tee st.out
+grep -q "^unsealed" st.out || { echo "FAIL: the primary stopped serving"; exit 1; }
+grep -q "standby=behind" st.out || { echo "FAIL: the primary doesn't show its standby behind"; exit 1; }
 
 echo "--- the standby back: the next write catches it up"
 start_standby
 printf 'four' | "$B/vaultctl" put app/c
 printf 'five' | "$B/vaultctl" put app/d
+"$B/vaultctl" status | grep -q "standby=current" || { echo "FAIL: not current after catch-up"; exit 1; }
 
 echo "--- the standby serves no secrets"
 if OPENVAULT_ADDR=127.0.0.1:$SPORT OPENVAULT_NAME=127.0.0.1 "$B/vaultctl" list 2> ls.err; then echo "FAIL: the standby listed secrets"; exit 1; fi

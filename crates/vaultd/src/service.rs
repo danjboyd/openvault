@@ -676,6 +676,13 @@ impl<S: Storage> Vault<S> {
         }
     }
 
+    /// A primary's standby, for `status`: `None` without one; whether it
+    /// is known to hold our root.
+    #[must_use]
+    pub fn standby_current(&self) -> Option<bool> {
+        self.link.as_ref().map(|l| l.current)
+    }
+
     /// Replicate every write to a standby over `link` (M6 piece 3).
     pub fn set_link(&mut self, link: Box<dyn crate::replica::Link + Send>) {
         self.link = Some(crate::replica::Linked {

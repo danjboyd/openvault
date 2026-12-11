@@ -560,23 +560,41 @@ impl<S: Storage> State<S> {
     }
 
     fn status(&mut self, request_id: [u8; 16]) -> VaultMsg {
-        let (sealed, counter, unseal_nonce) = match self {
+        let role = if self.is_standby() {
+            NodeRole::Standby
+        } else {
+            NodeRole::Primary
+        };
+        let (sealed, counter, unseal_nonce, standby_current) = match self {
             Self::Unsealed(v, _) => (
                 false,
                 v.root().ok().flatten().map_or(0, |r| r.body.counter),
                 [0; 16],
+                v.standby_current(),
             ),
-            Self::Sealed(sv, _) => (true, 0, sv.unseal_nonce()),
-            Self::Poisoned => (true, 0, [0; 16]),
+            // Sealed, the store's counter as it stands (not yet checked
+            // against the root key): how far a standby has replicated.
+            Self::Sealed(sv, _) => (
+                true,
+                sv.storage_mut()
+                    .root()
+                    .ok()
+                    .flatten()
+                    .map_or(0, |r| r.body.counter),
+                sv.unseal_nonce(),
+                None,
+            ),
+            Self::Poisoned => (true, 0, [0; 16], None),
         };
         VaultMsg::AdminStatusInfo(AdminStatusInfo {
             request_id,
             sealed,
-            role: NodeRole::Primary,
+            role,
             counter,
             last_scrub: 0,
             unseal_nonce,
             receipt: Vec::new(),
+            standby_current,
         })
     }
 

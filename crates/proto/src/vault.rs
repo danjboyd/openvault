@@ -1549,6 +1549,10 @@ pub struct AdminStatusInfo {
     pub unseal_nonce: [u8; 16],
     /// The keeper's receipt; empty while sealed (no signing key yet).
     pub receipt: Vec<u8>,
+    /// A primary's standby: `None` without one; `Some(true)` when it is
+    /// known to hold the primary's root, `Some(false)` when it is behind
+    /// or unreachable (the next write catches it up or is refused).
+    pub standby_current: Option<bool>,
 }
 
 impl Message for AdminStatusInfo {
@@ -1561,7 +1565,16 @@ impl Message for AdminStatusInfo {
         put_u64(out, self.counter);
         put_u64(out, self.last_scrub);
         out.extend_from_slice(&self.unseal_nonce);
-        put_blob(out, &self.receipt, crate::RECEIPT_LEN)
+        put_blob(out, &self.receipt, crate::RECEIPT_LEN)?;
+        put_u8(
+            out,
+            match self.standby_current {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            },
+        );
+        Ok(())
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
@@ -1573,6 +1586,12 @@ impl Message for AdminStatusInfo {
             last_scrub: r.u64()?,
             unseal_nonce: r.array()?,
             receipt: r.blob(crate::RECEIPT_LEN)?.to_vec(),
+            standby_current: match r.u8()? {
+                0 => None,
+                1 => Some(true),
+                2 => Some(false),
+                _ => return Err(ProtoError::BadValue),
+            },
         })
     }
 }
@@ -2399,6 +2418,7 @@ mod tests {
                 last_scrub: 0,
                 unseal_nonce: [7; 16],
                 receipt: Vec::new(),
+                standby_current: Some(false),
             }),
             VaultMsg::AdminListResult(AdminListResult {
                 request_id: RID,

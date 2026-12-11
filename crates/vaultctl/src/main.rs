@@ -275,9 +275,19 @@ fn show(reply: VaultMsg) -> Result<(), String> {
     match reply {
         VaultMsg::AdminOk(_) => println!("ok"),
         VaultMsg::AdminStatusInfo(s) => println!(
-            "{} counter={}",
+            "{} counter={}{}{}",
             if s.sealed { "sealed" } else { "unsealed" },
-            s.counter
+            s.counter,
+            if s.role == proto::vault::NodeRole::Standby {
+                " role=standby"
+            } else {
+                ""
+            },
+            match s.standby_current {
+                None => "",
+                Some(true) => " standby=current",
+                Some(false) => " standby=behind",
+            }
         ),
         VaultMsg::AdminListResult(l) => {
             for e in l.entries {
