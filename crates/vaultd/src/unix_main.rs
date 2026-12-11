@@ -1,8 +1,8 @@
 //! vaultd: the vault server.
 //!
 //! ```text
-//! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR]
-//! vaultd serve -d DIR -l ADDR:PORT [-g] [-D]
+//! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C NAMES] [-S NAMES]]
+//! vaultd serve -d DIR -l ADDR:PORT [-L HOST:PORT | -N] [-R HOST:PORT | --standby] [-g] [-D]
 //! ```
 //!
 //! `init` runs the key ceremony, prints one share per line (hand each to its
@@ -24,7 +24,7 @@ use vaultd::service::{self, CA_CERT};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-g] [-D]"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-R STANDBY:PORT | --standby] [-g] [-D]"
     );
     ExitCode::from(2)
 }
@@ -51,6 +51,8 @@ struct Opts {
     listen: Option<String>,
     collector: Option<String>,
     collector_names: Vec<String>,
+    standby_names: Vec<String>,
+    node: privsep::Node,
     dev: bool,
     admin_get: bool,
     no_witness: bool,
@@ -63,6 +65,7 @@ impl Opts {
             admin_get: self.admin_get,
             collector: self.collector.clone(),
             no_witness: self.no_witness,
+            node: self.node.clone(),
         }
     }
 }
@@ -83,6 +86,13 @@ fn parse(args: &[String]) -> Option<Opts> {
             o.no_witness = true;
             continue;
         }
+        if flag == "--standby" {
+            if o.node != privsep::Node::Alone {
+                return None;
+            }
+            o.node = privsep::Node::Standby;
+            continue;
+        }
         let val = it.next()?;
         match flag.as_str() {
             "-d" => o.dir = Some(PathBuf::from(val)),
@@ -101,6 +111,12 @@ fn parse(args: &[String]) -> Option<Opts> {
             "-C" => o
                 .collector_names
                 .extend(val.split(',').filter(|s| !s.is_empty()).map(str::to_owned)),
+            "-S" => o
+                .standby_names
+                .extend(val.split(',').filter(|s| !s.is_empty()).map(str::to_owned)),
+            "-R" if o.node == privsep::Node::Alone => {
+                o.node = privsep::Node::Primary(val.clone());
+            }
             _ => return None,
         }
     }
@@ -162,6 +178,9 @@ fn init(o: &Opts) -> Result<(), String> {
     if !o.collector_names.is_empty() && o.out.is_none() {
         return Err("init -C needs -o: the collector's key and certificate go there".into());
     }
+    if !o.standby_names.is_empty() && o.out.is_none() {
+        return Err("init -S needs -o: the standby's key and certificate go there".into());
+    }
     let (shares, mut vault) =
         service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string())?;
     // The logger's client certificate, for shipping to a collector (N45).
@@ -170,6 +189,14 @@ fn init(o: &Opts) -> Result<(), String> {
         .map_err(|e| format!("logger certificate: {e}"))?;
     write_private(&dir.join(service::LOGGER_KEY), &lk.key_pkcs8)?;
     write_private(&dir.join(service::LOGGER_CERT), &lk.cert_der)?;
+    // With a standby (M6 piece 3): the primary's node certificate, here.
+    if !o.standby_names.is_empty() {
+        let nk = vault
+            .issue_node(t)
+            .map_err(|e| format!("node certificate: {e}"))?;
+        write_private(&dir.join(service::NODE_KEY), &nk.key_pkcs8)?;
+        write_private(&dir.join(service::NODE_CERT), &nk.cert_der)?;
+    }
     if let Some(out) = &o.out {
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;
@@ -182,6 +209,15 @@ fn init(o: &Opts) -> Result<(), String> {
                 .map_err(|e| format!("collector certificate: {e}"))?;
             write_private(&out.join(service::COLLECT_KEY), &ck.key_pkcs8)?;
             write_private(&out.join(service::COLLECT_CERT), &ck.cert_der)?;
+        }
+        // The standby's server certificate: installed there as its
+        // tls.crt and tls.key (vaultd(8), init -S).
+        if !o.standby_names.is_empty() {
+            let sk = vault
+                .issue_collector(&o.standby_names, t)
+                .map_err(|e| format!("standby certificate: {e}"))?;
+            write_private(&out.join(service::STANDBY_KEY), &sk.key_pkcs8)?;
+            write_private(&out.join(service::STANDBY_CERT), &sk.cert_der)?;
         }
         let mut listed = Vec::new();
         for (name, spki) in &spkis {
@@ -224,6 +260,10 @@ fn role(name: &str, o: &Opts) -> Result<(), String> {
         ("policy", _) => privsep::run_policy(o.dev),
         ("logger", Some(dir)) => privsep::run_logger(dir, o.dev, o.collector.as_deref()),
         ("frontend", Some(dir)) => privsep::run_frontend(dir, o.dev),
+        ("replica", Some(dir)) => match &o.node {
+            privsep::Node::Primary(r) => privsep::run_replica(dir, o.dev, r),
+            _ => Err("replica needs -R".into()),
+        },
         _ => Err(format!("unknown role {name}")),
     }
 }

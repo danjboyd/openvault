@@ -235,7 +235,10 @@ fn error_text(code: proto::vault::ErrorCode) -> String {
         C::NOT_FOUND => "not found",
         C::SEALED => "the vault is sealed",
         C::REVOKED => "revoked",
-        C::UNAVAILABLE => "not available",
+        C::UNAVAILABLE => {
+            "not available (a standby serves no secrets; on a primary, the standby \
+             did not confirm the write: see the vault's log)"
+        }
         C::INTERNAL => "internal error (see the vault's log)",
         C::NEEDS_APPROVAL => "needs a second admin's approval",
         C::ATTESTATION_FAILED => "attestation failed",

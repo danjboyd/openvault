@@ -220,6 +220,26 @@ tested; (b) the `Replica` seam in `Vault::commit` with a channel client,
 crash-tested; (c) the processes, certificates and flags; (d) promote;
 (e) the drill.
 
+Status (2026-12-10, overnight):
+- (a) done: `replica::apply` on a standby (sealed or not), from
+  `Principal::Node` only; catch-up as a stream; a record the primary
+  never signed is dropped when it writes that index again
+  (`Store::discard_pending`). A standby serves only status and unseal.
+- (b) done: `replica::Link` and `Vault::set_link`. Hello and catch-up
+  before a write when the standby isn't known current; the record before
+  signing; the root after. No standby, no write: the primary undoes its
+  own append and refuses (UNAVAILABLE) without halting. A standby ahead
+  is a rollback (refused); same counter, other root is divergence (never
+  written over). Crash tests run with a standby at every step.
+- (c) done: `init -S`, `serve -R` (the `replica` child, `stdio inet`,
+  keeper channel 6), `serve --standby`; the frontend maps the node
+  certificate to `Principal::Node`. The parent resolves `-L` and `-R`
+  before it confines itself (glibc's resolver opens netlink and Unix
+  sockets, which the children's filters refuse). Drill:
+  `tools/m6-replicate/run.sh` (writes, standby down, catch-up, the
+  standby refuses secrets, the same root byte for byte).
+- (d) promote, (e) the takeover drill: next.
+
 ### 4. Scrub and restarts
 
 - Every 24 hours: the store re-reads every record and checks its MAC and

@@ -134,6 +134,13 @@ pub fn is_logger(cert_der: &[u8]) -> bool {
     only_uri(cert_der).is_some_and(|u| u == crate::pki::LOGGER_URI)
 }
 
+/// A verified client certificate is a primary's node certificate:
+/// exactly one URI SAN, [`crate::pki::NODE_URI`].
+#[must_use]
+pub fn is_node(cert_der: &[u8]) -> bool {
+    only_uri(cert_der).is_some_and(|u| u == crate::pki::NODE_URI)
+}
+
 /// Client configuration for vaultctl: trusts only the internal CA.
 ///
 /// # Errors
@@ -484,6 +491,10 @@ fn principal_of(conn: &ServerConnection) -> std::io::Result<Principal> {
     if let Some(id) = agent_id(cert) {
         return Ok(Principal::Agent(id));
     }
+    // The keeper refuses it unless this vault is a standby.
+    if is_node(cert) {
+        return Ok(Principal::Node);
+    }
     // A CA-signed certificate that is neither: refuse.
     Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
 }
@@ -746,6 +757,16 @@ mod tests {
         let pt = spki[26..].to_vec();
         let agent = ca.issue_agent(&[1; 16], &pt, 1_800_000_000).unwrap();
         assert!(!is_logger(&agent));
+        // The node certificate is the node, and nothing else.
+        let node = ca.issue_node(1_800_000_000).unwrap();
+        assert!(is_node(&node.cert_der));
+        assert!(!is_logger(&node.cert_der));
+        assert!(!is_node(&logger.cert_der));
+        assert_eq!(admin_name(&node.cert_der), None);
+        assert_eq!(agent_id(&node.cert_der), None);
+        for other in [&admin, &srv.cert_der, &agent] {
+            assert!(!is_node(other));
+        }
     }
 
     #[test]

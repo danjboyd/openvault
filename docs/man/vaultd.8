@@ -13,12 +13,13 @@
 .Fl n Ar shares
 .Fl s Ar name Ns Op , Ns Ar name ...
 .Op Fl a Ar admin Ns = Ns Ar spki ...
-.Op Fl o Ar outdir Op Fl C Ar name Ns Op , Ns Ar name ...
+.Op Fl o Ar outdir Op Fl C Ar name Ns Op , Ns Ar name ... Op Fl S Ar name Ns Op , Ns Ar name ...
 .Nm vaultd
 .Cm serve
 .Fl d Ar dir
 .Fl l Ar address : Ns Ar port
 .Op Fl L Ar host : Ns Ar port | Fl N
+.Op Fl R Ar host : Ns Ar port | Fl -standby
 .Op Fl Dg
 .Sh DESCRIPTION
 .Nm
@@ -58,17 +59,42 @@ as
 .Pa collect.key
 and
 .Pa collect.crt .
+.Fl S
+sets up a standby with these names: the primary's node certificate goes
+to
+.Ar dir
+as
+.Pa node.key
+and
+.Pa node.crt ,
+and the standby's server key and certificate to
+.Ar outdir
+as
+.Pa standby.key
+and
+.Pa standby.crt .
+To make the standby, copy
+.Ar dir
+to the standby host (it holds only ciphertext and public keys; leave out
+the node key), and install the standby key and certificate there as
+.Pa tls.key
+and
+.Pa tls.crt .
 .Pp
 .Cm serve
 starts sealed and listens on
 .Ar address : Ns Ar port .
-It runs as seven processes: the parent, which restarts the others; the
+It runs as seven processes, eight with a standby: the parent, which
+restarts the others; the
 store, which alone touches the database in
 .Ar dir ;
 the keeper, which holds the keys and enrollments and signs; the attest
 process, which checks TPM evidence; the policy process, which parses the
 policy and decides each fetch; the logger, which alone writes the audit
-log, and ships it; and the frontend, which faces clients.
+log, and ships it; the frontend, which faces clients; and, on a primary
+with
+.Fl R ,
+the replica, which alone holds the connection to the standby.
 The keeper writes every request to the audit log before it replies: if
 the log can't be written, there is no reply.
 The keeper re-checks what the attest and policy processes report before
@@ -102,7 +128,7 @@ at
 .Ar host : Ns Ar port ,
 which must present the certificate made by
 .Cm init Fl C .
-The logger resolves
+The parent resolves
 .Ar host
 once, at start.
 It resumes where the collector's copy ends, so an outage loses nothing;
@@ -113,6 +139,27 @@ asks it for the newest database root it has seen, checks that root's
 signature, and refuses to unseal if it is newer than the local database
 .Pq Dq rolled back ,
 if it differs at the same counter, or if no witness answers.
+.It Fl R Ar host : Ns Ar port
+Replicate to the standby at
+.Ar host : Ns Ar port ,
+which must present the certificate made by
+.Cm init Fl S .
+Every write goes to the standby, which writes it to disk and answers its
+database's size and Merkle root; only if they match the primary's is the
+write signed and confirmed.
+If the standby can't be reached, writes are refused and undone, and
+reads go on.
+A standby that was down is caught up by the next write.
+A standby holding a newer root than the primary means the primary was
+rolled back: writes are refused.
+The parent resolves
+.Ar host
+once, at start.
+.It Fl -standby
+Run as a standby: apply what the primary's node certificate sends, sealed
+or not, and serve nothing else but status and unseal.
+The standby checks every root against the root key, so it holds nothing
+the vault did not sign.
 .It Fl N
 Serve with no rollback witness.
 Without
@@ -147,6 +194,9 @@ the keeper's public keys, which administrators pin
 .It Ar dir Ns /logger.key , Ar dir Ns /logger.crt
 the logger's key and client certificate, for
 .Fl L
+.It Ar dir Ns /node.key , Ar dir Ns /node.crt
+the primary's key and client certificate, for
+.Fl R
 .It Ar dir Ns /audit.pub
 the audit signing key's public half, for
 .Nm vaultctl Cm audit check

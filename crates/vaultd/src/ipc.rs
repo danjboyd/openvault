@@ -118,7 +118,7 @@ impl<T: Read + Write> Channel<T> {
         Ok(Some((op, buf)))
     }
 
-    fn call(&mut self, op: u8, body: &[u8]) -> Result<Frame, IpcError> {
+    pub(crate) fn call(&mut self, op: u8, body: &[u8]) -> Result<Frame, IpcError> {
         self.send(op, body)?;
         self.recv()?.ok_or(IpcError::Io)
     }

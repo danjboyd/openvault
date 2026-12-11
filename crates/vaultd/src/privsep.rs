@@ -56,6 +56,16 @@ const THREAD_STACK: usize = 256 * 1024;
 const MAX_CONNECTIONS: usize = 256;
 /// The children, in the order `start_set` starts them.
 const ROLES: [&str; 6] = ["store", "attest", "policy", "logger", "keeper", "frontend"];
+
+/// The children `start_set` starts, in its order: [`ROLES`], with the
+/// replica before the keeper on a primary with a standby.
+fn roles(o: &ServeOpts) -> Vec<&'static str> {
+    let mut r = ROLES.to_vec();
+    if o.replica().is_some() {
+        r.insert(4, "replica");
+    }
+    r
+}
 /// Pause before restarting the process set.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -144,6 +154,8 @@ pub fn restrict(role: &str, dev: bool, res: Result<(), sandbox::Error>) -> Res {
 
 /// What the parent's seccomp filter must also allow on Linux, where it
 /// outlives `exec`: every child's promises (each child then narrows it).
+/// No `dns`: the parent resolves the logger's and the replica's peers
+/// before it confines itself ([`pin`]), so no child ever resolves a name.
 const CHILD_PROMISES: &str = "stdio rpath wpath cpath flock inet";
 
 /// Each process's restriction, as the spec's process table lists it. On
@@ -174,8 +186,9 @@ pub fn confine(role: &str, dir: &str) -> Result<(), sandbox::Error> {
         }
         // No filesystem, no network: their channels only.
         "keeper" | "attest" | "policy" => sandbox::pledge("stdio"),
-        // Accepted connections and its channel; no filesystem.
-        "frontend" => sandbox::pledge("stdio inet"),
+        // Accepted connections and its channel; no filesystem. The
+        // replica: its connection to the standby, resolved before.
+        "frontend" | "replica" => sandbox::pledge("stdio inet"),
         // Starts the children; writes nowhere but the data directory.
         "parent" => {
             sandbox::unveil("/", "rx")?;
@@ -279,28 +292,112 @@ struct ShipTarget {
 
 /// Read the logger's TLS files and resolve `collector` (`HOST:PORT`).
 fn ship_target(dir: &Path, collector: &str) -> Result<ShipTarget, String> {
+    tls_target(
+        dir,
+        collector,
+        crate::service::LOGGER_CERT,
+        crate::service::LOGGER_KEY,
+        "logger",
+    )
+}
+
+/// Read a client certificate and key from `dir` and resolve `target`
+/// (`HOST:PORT`), before confinement.
+fn tls_target(
+    dir: &Path,
+    target: &str,
+    cert: &str,
+    key: &str,
+    who: &str,
+) -> Result<ShipTarget, String> {
     use std::net::ToSocketAddrs;
-    let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("logger: {f}: {e}"));
-    let key = zeroize::Zeroizing::new(read(crate::service::LOGGER_KEY)?);
-    let tls = tls::client_config(&read(CA_CERT)?, &read(crate::service::LOGGER_CERT)?, &key)
-        .map_err(|e| format!("logger: {e}"))?;
-    let (host, _) = collector
+    // HOST:PORT@ADDR from the parent (pinned); HOST:PORT resolved here
+    // only when run by hand.
+    let (target, pinned) = target
+        .split_once('@')
+        .map_or((target, None), |(t, a)| (t, Some(a)));
+    let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{who}: {f}: {e}"));
+    let key = zeroize::Zeroizing::new(read(key)?);
+    let tls = tls::client_config(&read(CA_CERT)?, &read(cert)?, &key)
+        .map_err(|e| format!("{who}: {e}"))?;
+    let (host, _) = target
         .rsplit_once(':')
-        .ok_or_else(|| format!("collector {collector}: want HOST:PORT"))?;
+        .ok_or_else(|| format!("{target}: want HOST:PORT"))?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .map_err(|_| format!("collector {collector}: bad host name"))?;
-    let addr = collector
-        .to_socket_addrs()
-        .map_err(|e| format!("collector {collector}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("collector {collector}: no address"))?;
+        .map_err(|_| format!("{target}: bad host name"))?;
+    let addr = match pinned {
+        Some(a) => a
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| format!("{target}: bad address {a}"))?,
+        None => target
+            .to_socket_addrs()
+            .map_err(|e| format!("{target}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("{target}: no address"))?,
+    };
     Ok(ShipTarget {
         tls,
         addr,
         name,
-        shown: collector.to_owned(),
+        shown: target.to_owned(),
     })
+}
+
+/// The replica child (M6 piece 3): holds the TLS connection to the
+/// standby, with the node certificate, and forwards the keeper's
+/// replication frames over it. No filesystem after start; its only
+/// network is that connection.
+///
+/// # Errors
+/// Startup, sandbox or channel failures.
+pub fn run_replica(dir: &Path, dev: bool, standby: &str) -> Res {
+    use std::io::Write;
+    harden("replica", dev)?;
+    let target = tls_target(
+        dir,
+        standby,
+        crate::service::NODE_CERT,
+        crate::service::NODE_KEY,
+        "replica",
+    )?;
+    restrict("replica", dev, confine("replica", ""))?;
+    die_with_parent("replica")?;
+    let mut conn = None;
+    let mut forward = |frame: &[u8]| -> Result<Vec<u8>, String> {
+        // A connection idle past the standby's timeout is gone: one
+        // retry on a fresh one. Replication requests can be repeated
+        // (the standby drops a record it already holds pending).
+        let mut last = String::new();
+        for _ in 0..2 {
+            if conn.is_none() {
+                conn = Some(target.connect().map_err(|e| e.to_string())?);
+            }
+            let Some(s) = conn.as_mut() else { continue };
+            let r = s
+                .write_all(frame)
+                .and_then(|()| s.flush())
+                .and_then(|()| tls::read_frame(s));
+            match r {
+                Ok(Some(reply)) => return Ok(reply.to_vec()),
+                Ok(None) => last = "connection closed".into(),
+                Err(e) => last = e.to_string(),
+            }
+            conn = None;
+        }
+        Err(last)
+    };
+    let mut said = String::new();
+    let mut report = |e: &str| {
+        // Once per change, not once per write.
+        if e != said {
+            eprintln!("vaultd replica: standby {}: {e}", target.shown);
+            e.clone_into(&mut said);
+        }
+    };
+    let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
+    crate::replica::serve_replica(&mut chan, &mut forward, &mut report)
+        .map_err(|e| format!("replica channel: {e}"))
 }
 
 /// How long the keeper waits for the collector's newest root at unseal.
@@ -360,7 +457,8 @@ impl ShipTarget {
 
 /// The keeper child: no filesystem, no network, ever. Standard input is
 /// the frontend, standard output the store, descriptor 3 the attest
-/// process, 4 the policy process and 5 the logger.
+/// process, 4 the policy process, 5 the logger and, on a primary with a
+/// standby, 6 the replica process.
 ///
 /// # Errors
 /// Startup, sandbox or channel failures.
@@ -382,13 +480,23 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
             crate::audit::chan::LoggerClient::new(dup),
         )));
     }
+    let replica = if o.replica().is_some() {
+        let fd = sandbox::take_fd(6).map_err(|e| format!("keeper: replica channel: {e}"))?;
+        Some(crate::replica::ReplicaClient::new(UnixStream::from(fd)))
+    } else {
+        None
+    };
     restrict("keeper", dev, confine("keeper", ""))?;
     die_with_parent("keeper")?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
-    let sealed = SealedVault::with_storage(store)
+    let mut sealed = SealedVault::with_storage(store)
         .map_err(|e| format!("keeper: {e}"))?
         .allow_admin_get(o.admin_get)
-        .with_witnesses(crate::witness::Witnesses::new(witnesses, o.no_witness));
+        .with_witnesses(crate::witness::Witnesses::new(witnesses, o.no_witness))
+        .with_standby(o.node == Node::Standby);
+    if let Some(r) = replica {
+        sealed = sealed.with_link(Box::new(r));
+    }
     let checker = crate::tpm_attest::AttestClient::new(UnixStream::from(attest));
     let authz = crate::authz::AuthzClient::new(UnixStream::from(policy));
     let mut state = State::Sealed(sealed, Agents::with(Box::new(checker), Box::new(authz)));
@@ -512,6 +620,50 @@ pub struct ServeOpts {
     pub collector: Option<String>,
     /// `-N`: serve with no rollback witness configured (N49).
     pub no_witness: bool,
+    /// Replication (M6 piece 3).
+    pub node: Node,
+}
+
+/// A vault's part in replication.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Node {
+    /// No standby.
+    #[default]
+    Alone,
+    /// `-R HOST:PORT`: a primary; every write goes to this standby.
+    Primary(String),
+    /// `--standby`: applies a primary's replication, serves no secrets.
+    Standby,
+}
+
+impl ServeOpts {
+    fn replica(&self) -> Option<&str> {
+        match &self.node {
+            Node::Primary(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// The keeper's arguments: what it needs to know of `serve`'s options.
+fn keeper_args(o: &ServeOpts, with: &dyn Fn(&[&str]) -> Vec<String>) -> Vec<String> {
+    let mut keeper_args = with(&["role", "keeper"]);
+    if o.admin_get {
+        keeper_args.push("-g".to_owned());
+    }
+    if o.no_witness {
+        keeper_args.push("-N".to_owned());
+    }
+    if let Some(c) = &o.collector {
+        keeper_args.extend(["-L".to_owned(), c.clone()]);
+    }
+    if let Some(r) = o.replica() {
+        keeper_args.extend(["-R".to_owned(), r.to_owned()]);
+    }
+    if o.node == Node::Standby {
+        keeper_args.push("--standby".to_owned());
+    }
+    keeper_args
 }
 
 fn start_set(
@@ -536,16 +688,7 @@ fn start_set(
             .collect()
     };
     let store_args = with(&["role", "store", "-d", dir]);
-    let mut keeper_args = with(&["role", "keeper"]);
-    if o.admin_get {
-        keeper_args.push("-g".to_owned());
-    }
-    if o.no_witness {
-        keeper_args.push("-N".to_owned());
-    }
-    if let Some(c) = &o.collector {
-        keeper_args.extend(["-L".to_owned(), c.clone()]);
-    }
+    let keeper_args = keeper_args(o, &with);
     let front_args = with(&["role", "frontend", "-d", dir]);
     let attest_args = with(&["role", "attest"]);
     let policy_args = with(&["role", "policy"]);
@@ -558,7 +701,7 @@ fn start_set(
     let null2 = Stdio::from(devnull.try_clone().map_err(io)?);
     let null3 = Stdio::from(devnull.try_clone().map_err(io)?);
     let null4 = Stdio::from(devnull.try_clone().map_err(io)?);
-    // Order matches ROLES.
+    // Order matches roles().
     kids.push(spawn(
         exe,
         &store_args,
@@ -587,16 +730,30 @@ fn start_set(
         null4,
         Vec::new(),
     )?);
+    let mut keeper_fds = vec![
+        OwnedFd::from(keeper_a),
+        OwnedFd::from(keeper_p),
+        OwnedFd::from(keeper_l),
+    ];
+    if let Some(r) = o.replica() {
+        let (keeper_r, replica_k) = UnixStream::pair().map_err(io)?;
+        let args = with(&["role", "replica", "-d", dir, "-R", r]);
+        let null5 = Stdio::from(devnull.try_clone().map_err(io)?);
+        kids.push(spawn(
+            exe,
+            &args,
+            OwnedFd::from(replica_k),
+            null5,
+            Vec::new(),
+        )?);
+        keeper_fds.push(OwnedFd::from(keeper_r));
+    }
     kids.push(spawn(
         exe,
         &keeper_args,
         OwnedFd::from(keeper_f),
         Stdio::from(OwnedFd::from(keeper_s)),
-        vec![
-            OwnedFd::from(keeper_a),
-            OwnedFd::from(keeper_p),
-            OwnedFd::from(keeper_l),
-        ],
+        keeper_fds,
     )?);
     let lfd = OwnedFd::from(listener.try_clone().map_err(io)?);
     kids.push(spawn(
@@ -618,6 +775,19 @@ fn stop_set(kids: &mut [Child]) {
     }
 }
 
+/// Resolve `HOST:PORT` now, while the parent may still: `HOST:PORT@ADDR`.
+/// The children's filters then need no resolver (glibc's opens netlink
+/// and Unix sockets), and every restart reaches the same address.
+fn pin(target: &str) -> Result<String, String> {
+    use std::net::ToSocketAddrs;
+    let addr = target
+        .to_socket_addrs()
+        .map_err(|e| format!("{target}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("{target}: no address"))?;
+    Ok(format!("{target}@{addr}"))
+}
+
 /// The parent: start the children and restart the set when any exits.
 ///
 /// # Errors
@@ -625,6 +795,14 @@ fn stop_set(kids: &mut [Child]) {
 pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
     let dev = o.dev;
     harden("parent", dev)?;
+    let mut o = o.clone();
+    if let Some(c) = &o.collector {
+        o.collector = Some(pin(c)?);
+    }
+    if let Node::Primary(r) = &o.node {
+        o.node = Node::Primary(pin(r)?);
+    }
+    let o = &o;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     let dir_s = dir.to_str().ok_or("data directory path is not UTF-8")?;
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
@@ -640,7 +818,7 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
     restrict("parent", dev, confine("parent", dir_s))?;
     eprintln!(
         "vaultd: listening on {listen}; starting {} (sealed)",
-        ROLES.join(", ")
+        roles(o).join(", ")
     );
     loop {
         let mut kids = start_set(&exe, dir_s, &listener, &devnull, o)?;
@@ -655,7 +833,7 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
         }
         // Let a cascade settle so the log names everything that went down.
         std::thread::sleep(Duration::from_millis(200));
-        let gone: Vec<String> = ROLES
+        let gone: Vec<String> = roles(o)
             .iter()
             .zip(kids.iter_mut())
             .filter_map(|(role, c)| match c.try_wait() {

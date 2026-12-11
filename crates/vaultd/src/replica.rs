@@ -121,6 +121,70 @@ pub fn is_repl_msg(req: &VaultMsg) -> bool {
     )
 }
 
+// ---- keeper ↔ replica process ----
+
+/// Keeper to replica: forward this vault frame to the standby.
+const R_CALL: u8 = 1;
+/// Replica to keeper: the standby's reply frame follows.
+const R_OK: u8 = 0;
+/// Replica to keeper: the standby couldn't be reached.
+const R_DOWN: u8 = 1;
+
+/// The keeper's handle on the replica process (keeper channel 6), which
+/// holds the TLS connection to the standby.
+#[derive(Debug)]
+pub struct ReplicaClient<T> {
+    chan: crate::ipc::Channel<T>,
+}
+
+impl<T: std::io::Read + std::io::Write> ReplicaClient<T> {
+    /// Wrap the keeper's end of the replica channel.
+    pub fn new(io: T) -> Self {
+        Self {
+            chan: crate::ipc::Channel::new(io),
+        }
+    }
+}
+
+impl<T: std::io::Read + std::io::Write + core::fmt::Debug> Link for ReplicaClient<T> {
+    fn call(&mut self, req: &VaultMsg) -> Result<VaultMsg, LinkDown> {
+        let frame = req.encode_frame().map_err(|_| LinkDown)?;
+        match self.chan.call(R_CALL, &frame) {
+            Ok((R_OK, body)) => VaultMsg::decode_frame(&body).map_err(|_| LinkDown),
+            _ => Err(LinkDown),
+        }
+    }
+}
+
+/// Forward one frame to the standby; its reply, or why it failed.
+pub type Forward<'a> = dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + 'a;
+
+/// The replica process's loop: forward each frame with `forward` (which
+/// reconnects as it needs) and return the reply, or report the standby
+/// down. Ends when the keeper closes the channel.
+///
+/// # Errors
+/// [`crate::ipc::IpcError`] when the keeper's channel breaks.
+pub fn serve_replica<T: std::io::Read + std::io::Write>(
+    chan: &mut crate::ipc::Channel<T>,
+    forward: &mut Forward<'_>,
+    report: &mut dyn FnMut(&str),
+) -> Result<(), crate::ipc::IpcError> {
+    while let Some((op, body)) = chan.recv()? {
+        if op != R_CALL {
+            return Err(crate::ipc::IpcError::Protocol);
+        }
+        match forward(&body) {
+            Ok(reply) => chan.send(R_OK, &reply)?,
+            Err(e) => {
+                report(&e);
+                chan.send(R_DOWN, &[])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 

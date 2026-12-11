@@ -31,6 +31,9 @@ pub const AGENT_URI_PREFIX: &str = "urn:openvault:agent:";
 /// The URI SAN of the logger's client certificate, which the collector
 /// requires (DECISIONS N45).
 pub const LOGGER_URI: &str = "urn:openvault:logger";
+/// The URI SAN of a primary's node certificate, for replicating to its
+/// standby (M6 piece 3).
+pub const NODE_URI: &str = "urn:openvault:node";
 const CA_CN: &str = "OpenVault internal CA";
 const CA_YEARS: u64 = 20;
 const SERVER_DAYS: u64 = 397;
@@ -274,14 +277,26 @@ impl Ca {
     /// # Errors
     /// Key or certificate errors.
     pub fn issue_logger(&self, now: u64) -> Result<KeyAndCert, PkiError> {
+        self.issue_service_client("vaultd logger", LOGGER_URI, now)
+    }
+
+    /// Issue a primary's node client certificate (one URI SAN,
+    /// [`NODE_URI`]), for replicating to its standby.
+    ///
+    /// # Errors
+    /// Key or certificate errors.
+    pub fn issue_node(&self, now: u64) -> Result<KeyAndCert, PkiError> {
+        self.issue_service_client("vaultd node", NODE_URI, now)
+    }
+
+    fn issue_service_client(&self, cn: &str, uri: &str, now: u64) -> Result<KeyAndCert, PkiError> {
         let key = new_key()?;
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "vaultd logger");
+        dn.push(DnType::CommonName, cn);
         params.distinguished_name = dn;
-        params.subject_alt_names = vec![SanType::URI(
-            LOGGER_URI.try_into().map_err(|_| PkiError::Invalid)?,
-        )];
+        params.subject_alt_names =
+            vec![SanType::URI(uri.try_into().map_err(|_| PkiError::Invalid)?)];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.serial_number = Some(serial());

@@ -41,6 +41,15 @@ pub const TLS_CERT: &str = "tls.crt";
 pub const TLS_KEY: &str = "tls.key";
 /// The logger's client certificate for the collector (N45).
 pub const LOGGER_CERT: &str = "logger.crt";
+/// A primary's node certificate and key, for replicating to its standby.
+pub const NODE_CERT: &str = "node.crt";
+/// See [`NODE_CERT`].
+pub const NODE_KEY: &str = "node.key";
+/// The standby's server certificate and key, written to `init -o`; the
+/// operator installs them as the standby's `tls.crt` and `tls.key`.
+pub const STANDBY_CERT: &str = "standby.crt";
+/// See [`STANDBY_CERT`].
+pub const STANDBY_KEY: &str = "standby.key";
 /// The logger's key (PKCS#8, unencrypted, 0600, like [`TLS_KEY`]).
 pub const LOGGER_KEY: &str = "logger.key";
 /// The collector's server certificate, in `vaultd init -o`'s output.
@@ -222,6 +231,8 @@ pub struct SealedVault<S: Storage = Store> {
     witnesses: crate::witness::Witnesses,
     /// A standby: applies the primary's replication, serves no secrets.
     standby: bool,
+    /// A primary's link to its standby, handed to the vault at unseal.
+    link: Option<Box<dyn crate::replica::Link + Send>>,
 }
 
 /// Shares accepted per keeper start before it refuses more (a restart
@@ -271,6 +282,7 @@ impl<S: Storage> SealedVault<S> {
             used_rids: Vec::new(),
             witnesses: crate::witness::Witnesses::none_needed(),
             standby: false,
+            link: None,
         })
     }
 
@@ -286,6 +298,13 @@ impl<S: Storage> SealedVault<S> {
     #[must_use]
     pub fn is_standby(&self) -> bool {
         self.standby
+    }
+
+    /// Replicate every write to a standby over `link`, once unsealed.
+    #[must_use]
+    pub fn with_link(mut self, link: Box<dyn crate::replica::Link + Send>) -> Self {
+        self.link = Some(link);
+        self
     }
 
     /// The store, for a standby's replication (records and roots are
@@ -419,6 +438,9 @@ impl<S: Storage> SealedVault<S> {
                 let mut v = Vault::new(self.storage, keeper, ledger);
                 v.admin_get = self.admin_get;
                 v.standby = self.standby;
+                if let Some(link) = self.link {
+                    v.set_link(link);
+                }
                 Ok(v)
             }
             Ok(_) => Err(Box::new((
@@ -736,6 +758,14 @@ impl<S: Storage> Vault<S> {
     /// [`ServiceError::Pki`], or a missing `ca.crt`.
     pub fn issue_logger(&mut self, now: u64) -> Result<crate::pki::KeyAndCert> {
         Ok(self.ca()?.issue_logger(now)?)
+    }
+
+    /// Issue the primary's node client certificate (replication).
+    ///
+    /// # Errors
+    /// [`ServiceError::Pki`], or a missing `ca.crt`.
+    pub fn issue_node(&mut self, now: u64) -> Result<crate::pki::KeyAndCert> {
+        Ok(self.ca()?.issue_node(now)?)
     }
 
     /// Issue a collector's key and server certificate for `names`.
