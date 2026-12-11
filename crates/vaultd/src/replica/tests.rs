@@ -430,3 +430,130 @@ mod primary {
         assert_eq!(standing(r2.as_ref(), other.as_ref()), Standing::Diverged);
     }
 }
+
+/// A standby fed a random mix of valid, stale, reordered and corrupted
+/// replication messages: after every step it holds only a root the
+/// primary signed (or none), it reopens cleanly, and at the end the
+/// primary's ordinary catch-up brings it level.
+#[test]
+fn a_standby_survives_any_order_of_messages() {
+    let (_p, sdir, key, mut pri, _) = pair("chaos");
+    let mut recs = Vec::new();
+    let mut roots = Vec::new();
+    for i in 0..6u64 {
+        let name = format!("n{}", i % 3);
+        let v = pri.next_version(&crate::store::tests::name(&name));
+        let r = rec(&name, v, format!("v{i}").as_bytes());
+        pri.append(&r).unwrap();
+        let sr = sign(&pri, &key);
+        pri.commit_root(&sr).unwrap();
+        recs.push(r);
+        roots.push(sr);
+    }
+    let pk = key.public().clone();
+    let seed: [u8; 8] = crypto::rng::array();
+    let mut state = u64::from_be_bytes(seed) | 1;
+    let mut next = |n: usize| {
+        // xorshift: reproducible from the printed seed.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % n as u64).unwrap()
+    };
+    let corrupt = |mut b: Vec<u8>, at: usize| {
+        let i = at % b.len();
+        b[i] ^= 0x40;
+        b
+    };
+    let mut sb = Store::open(&sdir.0, &pk).unwrap();
+    for step in 0..400 {
+        let ri = next(recs.len());
+        let rj = next(roots.len());
+        let msg = match next(9) {
+            0 => append(ri as u64, &recs[ri], false),
+            1 => append(ri as u64, &recs[ri], true),
+            2 => append(next(8) as u64, &recs[ri], false),
+            3 => root(ReplPhase::Commit, &roots[rj]),
+            4 => root(ReplPhase::CatchupBegin, &roots[rj]),
+            5 => root(ReplPhase::CatchupFinish, &roots[rj]),
+            6 => VaultMsg::ReplHello(ReplHello { request_id: RID }),
+            7 => VaultMsg::ReplRoot(ReplRoot {
+                request_id: RID,
+                phase: ReplPhase::Commit,
+                root: corrupt(roots[rj].encode(), next(4000)),
+            }),
+            _ => VaultMsg::ReplAppend(ReplAppend {
+                request_id: RID,
+                index: ri as u64,
+                catchup: next(2) == 0,
+                record: corrupt(recs[ri].encode(), next(4000)),
+            }),
+        };
+        apply(&mut sb, &msg);
+        if let Some(r) = sb.root() {
+            assert!(
+                roots.contains(r),
+                "seed {seed:?} step {step}: a root never signed"
+            );
+        }
+        if step % 40 == 39 {
+            drop(sb);
+            sb = Store::open(&sdir.0, &pk)
+                .unwrap_or_else(|e| panic!("seed {seed:?} step {step}: reopen: {e:?}"));
+        }
+    }
+    // The primary's catch-up, as sync_standby runs it.
+    let target = roots.last().unwrap();
+    let from = sb.root().map_or(0, |r| r.body.tree_size);
+    let ok = |m: VaultMsg, sb: &mut Store| {
+        let (reply, _) = apply(sb, &m);
+        assert!(
+            matches!(reply, VaultMsg::ReplState(_)),
+            "seed {seed:?}: catch-up refused: {reply:?}"
+        );
+    };
+    ok(root(ReplPhase::CatchupBegin, target), &mut sb);
+    for (idx, r) in recs.iter().enumerate().skip(usize::try_from(from).unwrap()) {
+        ok(append(idx as u64, r, true), &mut sb);
+    }
+    ok(root(ReplPhase::CatchupFinish, target), &mut sb);
+    assert_eq!(sb.root(), Some(target));
+}
+
+#[test]
+fn a_catch_up_cut_short_by_the_primary_does_not_wedge_the_standby() {
+    let (_p, _s, k, mut pri, mut sb) = pair("wedge");
+    let recs = [
+        rec("a", 1, b"one"),
+        rec("b", 1, b"two"),
+        rec("c", 1, b"three"),
+    ];
+    for r in &recs {
+        pri.append(r).unwrap();
+        let sr = sign(&pri, &k);
+        pri.commit_root(&sr).unwrap();
+    }
+    let target = pri.root().unwrap().clone();
+    // The primary begins a catch-up, sends one record and dies.
+    ok_state(&apply(&mut sb, &root(ReplPhase::CatchupBegin, &target)).0);
+    ok_state(&apply(&mut sb, &append(0, &recs[0], true)).0);
+    // Restarted, it says hello and begins again: the standby must follow.
+    ok_state(&apply(&mut sb, &VaultMsg::ReplHello(ReplHello { request_id: RID })).0);
+    let (reply, _) = apply(&mut sb, &root(ReplPhase::CatchupBegin, &target));
+    ok_state(&reply);
+    for (i, r) in recs.iter().enumerate() {
+        ok_state(&apply(&mut sb, &append(i as u64, r, true)).0);
+    }
+    ok_state(&apply(&mut sb, &root(ReplPhase::CatchupFinish, &target)).0);
+    assert_eq!(sb.root(), Some(&target));
+    // And an ordinary write after a catch-up cut short works too.
+    let (_p2, _s2, k2, mut pri2, mut sb2) = pair("wedge2");
+    let r = rec("a", 1, b"one");
+    pri2.append(&r).unwrap();
+    let sr = sign(&pri2, &k2);
+    pri2.commit_root(&sr).unwrap();
+    ok_state(&apply(&mut sb2, &root(ReplPhase::CatchupBegin, &sr)).0);
+    // The primary gave up on the catch-up and writes record 0 itself.
+    let (reply, _) = apply(&mut sb2, &append(0, &r, false));
+    ok_state(&reply);
+}

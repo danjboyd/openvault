@@ -244,7 +244,10 @@ impl Store {
         let mut tail: Vec<log::Entry> = log_entries.collect();
         let tree_size = match &root {
             Some(r) => to_usize(r.body.tree_size)?,
-            None if snap_len == 0 && tail.is_empty() => 0,
+            // No root yet: nothing is committed, and what follows is held
+            // to the same one-pending rule as below (a crash in the first
+            // write, or a standby's first record before its first root).
+            None if snap_len == 0 => 0,
             None => return Err(StoreError::Corrupt),
         };
         if tree_size < snap_len || tree_size > snap_len.saturating_add(tail.len()) {
@@ -582,15 +585,17 @@ impl Store {
         self.index_through(self.records.len())
     }
 
-    /// A standby drops its pending record: the primary crashed after
-    /// sending it and never signed a root over it (it was discarded there
-    /// at restart, so the next write may differ). Nothing pending: no-op.
+    /// A standby drops whatever it holds uncommitted: a catch-up the
+    /// primary began and never finished, or a record it sent and never
+    /// signed a root over (the primary crashed between; it discarded the
+    /// record at restart, so the next write may differ). Nothing
+    /// uncommitted: no-op.
     ///
     /// # Errors
-    /// [`StoreError::Conflict`] during a catch-up; [`StoreError::Io`].
+    /// [`StoreError::Io`].
     pub fn discard_pending(&mut self) -> Result<(), StoreError> {
         if self.catchup.is_some() {
-            return Err(StoreError::Conflict);
+            return self.catch_up_abandon();
         }
         if !self.has_pending() {
             return Ok(());
