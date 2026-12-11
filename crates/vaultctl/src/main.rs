@@ -254,7 +254,8 @@ fn error_text(code: proto::vault::ErrorCode) -> String {
         C::REVOKED => "revoked",
         C::UNAVAILABLE => {
             "not available (a standby serves no secrets; on a primary, the standby \
-             did not confirm the write: see the vault's log)"
+             did not confirm the write, which may be in place here all the same: \
+             read it back before writing again; see the vault's log)"
         }
         C::INTERNAL => "internal error (see the vault's log)",
         C::NEEDS_APPROVAL => "needs a second admin's approval",

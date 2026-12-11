@@ -43,6 +43,8 @@ pub enum State<S: Storage = Store> {
     Unsealed(Vault<S>, Agents),
     /// Transitional placeholder while ownership moves; never observed.
     Poisoned,
+    /// A sealed standby whose store failed: it restarts (sealed).
+    Halted,
 }
 
 /// `ADMIN_OK`; [`State::admin`] adds the receipt.
@@ -68,7 +70,9 @@ fn code_for(e: ServiceError) -> ErrorCode {
         ServiceError::NotInitialised => ErrorCode::SEALED,
         ServiceError::RolledBack => ErrorCode::ROLLED_BACK,
         ServiceError::NoWitness => ErrorCode::NO_WITNESS,
-        ServiceError::StandbyUnavailable | ServiceError::StandbyDiverged => ErrorCode::UNAVAILABLE,
+        ServiceError::StandbyUnavailable
+        | ServiceError::StandbyDiverged
+        | ServiceError::NotReplicated => ErrorCode::UNAVAILABLE,
         _ => ErrorCode::INTERNAL,
     }
 }
@@ -83,7 +87,7 @@ impl<S: Storage> State<S> {
     /// Whether a write failed after its append and the vault must restart.
     #[must_use]
     pub fn is_halted(&self) -> bool {
-        matches!(self, Self::Unsealed(v, _) if v.is_halted())
+        matches!(self, Self::Halted) || matches!(self, Self::Unsealed(v, _) if v.is_halted())
     }
 
     /// The unsealed vault, if any (tests and in-process callers).
@@ -111,6 +115,8 @@ impl<S: Storage> State<S> {
             Self::Sealed(sv, _) => sv.is_standby(),
             Self::Unsealed(v, _) => v.is_standby(),
             Self::Poisoned => false,
+            // Only a standby halts this way; it serves nothing either way.
+            Self::Halted => true,
         }
     }
 
@@ -118,12 +124,22 @@ impl<S: Storage> State<S> {
     fn replicate(&mut self, req: &VaultMsg) -> VaultMsg {
         use crate::replica::{Applied, apply};
         match self {
-            Self::Sealed(sv, _) if sv.is_standby() => apply(sv.storage_mut(), req).0,
+            Self::Sealed(sv, _) if sv.is_standby() => {
+                let (reply, applied) = apply(sv.storage_mut(), req);
+                // A failed store refuses everything until reopened: restart
+                // rather than refuse the primary's every write.
+                if applied == Applied::Failed {
+                    *self = Self::Halted;
+                }
+                reply
+            }
             Self::Unsealed(v, _) if v.is_standby() => {
                 let (reply, applied) = apply(v.storage_mut(), req);
                 // The ledger follows the store; if it can't, the standby
                 // restarts (sealed) rather than serve a stale view.
-                if applied == Applied::Root && v.refresh_ledger().is_err() {
+                if applied == Applied::Failed
+                    || (applied == Applied::Root && v.refresh_ledger().is_err())
+                {
                     v.halt();
                 }
                 reply
@@ -584,7 +600,7 @@ impl<S: Storage> State<S> {
                 sv.unseal_nonce(),
                 None,
             ),
-            Self::Poisoned => (true, 0, [0; 16], None),
+            Self::Poisoned | Self::Halted => (true, 0, [0; 16], None),
         };
         VaultMsg::AdminStatusInfo(AdminStatusInfo {
             request_id,
@@ -836,6 +852,57 @@ mod tests {
         std::fs::remove_dir_all(b).unwrap();
     }
 
+    /// Records reach the standby; roots never do. Captures the appends.
+    #[derive(Debug)]
+    struct LoseRoots(crate::store::Store, Vec<VaultMsg>);
+
+    impl crate::replica::Link for LoseRoots {
+        fn call(&mut self, req: &VaultMsg) -> Result<VaultMsg, crate::replica::LinkDown> {
+            match req {
+                VaultMsg::ReplRoot(_) => Err(crate::replica::LinkDown),
+                VaultMsg::ReplAppend(_) => {
+                    self.1.push(req.clone());
+                    Ok(crate::replica::apply(&mut self.0, req).0)
+                }
+                _ => Ok(crate::replica::apply(&mut self.0, req).0),
+            }
+        }
+    }
+
+    /// The vault in `a` writes `secret` with its standby in `b`, which
+    /// gets the record but not the root; the write isn't confirmed.
+    /// Returns the replication message that carried the record.
+    fn write_unrooted(
+        a: &std::path::Path,
+        b: &std::path::Path,
+        shares: &[memlock::LockedBuf],
+        secret: &SecretName,
+    ) -> VaultMsg {
+        let mut sv = SealedVault::open(a).unwrap();
+        sv.submit(shares[0].as_slice()).unwrap();
+        sv.submit(shares[1].as_slice()).unwrap();
+        let mut pv = sv.unseal().map_err(|e| e.1).unwrap();
+        let link = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sb = crate::store::Store::open(b, pv.root_public()).unwrap();
+        pv.set_link(Box::new(Shared(link.clone())));
+        *link.lock().unwrap() = Some(LoseRoots(sb, Vec::new()));
+        assert!(matches!(
+            pv.put(secret, b"confirmed?", [0; 32], 50),
+            Err(ServiceError::NotReplicated)
+        ));
+        let got = link.lock().unwrap().take().unwrap();
+        got.1.into_iter().last().unwrap()
+    }
+
+    #[derive(Debug)]
+    struct Shared(std::sync::Arc<std::sync::Mutex<Option<LoseRoots>>>);
+
+    impl crate::replica::Link for Shared {
+        fn call(&mut self, req: &VaultMsg) -> Result<VaultMsg, crate::replica::LinkDown> {
+            self.0.lock().unwrap().as_mut().unwrap().call(req)
+        }
+    }
+
     #[test]
     fn two_admins_promote_an_unsealed_standby_for_good() {
         use proto::vault::{AdminById, ReplHello};
@@ -898,8 +965,16 @@ mod tests {
             Some(ErrorCode::BAD_REQUEST)
         );
         drop(pri);
+        // The primary writes; its standby gets the record, never the root
+        // (the primary dies): not confirmed, but kept at promotion.
+        let secret = SecretName::new("app/last").unwrap();
+        let append = write_unrooted(&a, &b, &shares, &secret);
         let mut st = unsealed(&b, true);
         assert!(st.is_standby());
+        // The standby restarted since (dropping the record); it arrives
+        // again, and the primary dies for good.
+        let (reply, _) = st.dispatch(&Principal::Node, append, 99);
+        assert!(matches!(reply, VaultMsg::ReplState(_)), "{reply:?}");
         // One admin twice is one vote; a vote expires.
         let n = Some(ErrorCode::NEEDS_APPROVAL);
         assert_eq!(code(&vote(&mut st, &acert, &akey, 2, 100)), n);
@@ -913,6 +988,15 @@ mod tests {
             VaultMsg::AdminOk(_)
         ));
         assert!(!st.is_standby());
+        // The confirmed write survived, and the new primary writes.
+        let State::Unsealed(v, _) = &mut st else {
+            panic!("sealed")
+        };
+        assert_eq!(
+            v.get(&secret, None).unwrap().value.as_slice(),
+            b"confirmed?"
+        );
+        assert_eq!(v.put(&secret, b"next", [0; 32], late + 1).unwrap(), 2);
         // The old primary's replication is refused from now on.
         let hello = VaultMsg::ReplHello(ReplHello {
             request_id: [6; 16],

@@ -226,8 +226,10 @@ mod primary {
     enum Mode {
         Up,
         Down,
-        /// Records arrive; roots are lost.
+        /// Records arrive; ordinary roots are lost (catch-up's arrive).
         LoseRoots,
+        /// Records arrive; every root is lost.
+        LoseAllRoots,
         /// Hellos answered; the write's record is lost.
         LoseAppends,
     }
@@ -245,7 +247,9 @@ mod primary {
         fn call(&mut self, req: &VaultMsg) -> Result<VaultMsg, LinkDown> {
             let mut g = self.0.lock().unwrap();
             let lost = match (g.mode, req) {
-                (Mode::Down, _) | (Mode::LoseAppends, VaultMsg::ReplAppend(_)) => true,
+                (Mode::Down, _)
+                | (Mode::LoseAppends, VaultMsg::ReplAppend(_))
+                | (Mode::LoseAllRoots, VaultMsg::ReplRoot(_)) => true,
                 (Mode::LoseRoots, VaultMsg::ReplRoot(r)) => r.phase == ReplPhase::Commit,
                 _ => false,
             };
@@ -366,13 +370,22 @@ mod primary {
     }
 
     #[test]
-    fn a_lost_root_is_caught_up_by_the_next_write() {
+    fn a_write_is_confirmed_only_once_the_standby_holds_its_root() {
         let (_d, mut v, fake) = setup("lostroot");
         v.set_link(Box::new(fake.clone()));
+        // The root is lost, but the catch-up right after brings the
+        // standby level: confirmed.
         fake.set(Mode::LoseRoots);
-        // Confirmed: both hold the record; the standby lacks the root.
         v.put(&n("a"), b"one", NO_POLICY, 2).unwrap();
+        assert_eq!(fake.root(), root_of(&mut v));
+        // No root gets through: committed here, not confirmed (N52).
+        fake.set(Mode::LoseAllRoots);
+        assert!(matches!(
+            v.put(&n("c"), b"three", NO_POLICY, 2),
+            Err(service::ServiceError::NotReplicated)
+        ));
         assert_ne!(fake.root(), root_of(&mut v));
+        assert!(v.get(&n("c"), None).is_ok());
         fake.set(Mode::Up);
         v.put(&n("b"), b"two", NO_POLICY, 3).unwrap();
         assert_eq!(fake.root(), root_of(&mut v));

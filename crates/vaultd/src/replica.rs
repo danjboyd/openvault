@@ -19,6 +19,9 @@ pub enum Applied {
     Nothing,
     /// A root committed: an unsealed standby refreshes its ledger.
     Root,
+    /// The store failed (I/O): it refuses everything until reopened, so
+    /// the standby restarts.
+    Failed,
 }
 
 fn code(e: StoreError) -> ErrorCode {
@@ -54,6 +57,9 @@ fn apply_inner<S: Storage + ?Sized>(store: &mut S, req: &VaultMsg) -> Result<App
         VaultMsg::ReplAppend(a) => {
             let rec = Record::decode(&a.record)?;
             if a.catchup {
+                if a.index != store.tree_state()?.tree_size {
+                    return Err(StoreError::Conflict);
+                }
                 store.catch_up_record(&rec)?;
                 return Ok(Applied::Nothing);
             }
@@ -78,14 +84,10 @@ fn apply_inner<S: Storage + ?Sized>(store: &mut S, req: &VaultMsg) -> Result<App
                     store.catch_up_begin(&root)?;
                     return Ok(Applied::Nothing);
                 }
-                ReplPhase::CatchupFinish => {
-                    store.catch_up_finish()?;
-                    // The store committed the root it began with: it must
-                    // be the one named here.
-                    if store.root()?.as_ref() != Some(&root) {
-                        return Err(StoreError::Corrupt);
-                    }
-                }
+                // The store commits the root it began with; if that isn't
+                // the one named here, the reply's state says so and the
+                // primary catches up again.
+                ReplPhase::CatchupFinish => store.catch_up_finish()?,
             }
             Ok(Applied::Root)
         }
@@ -108,6 +110,7 @@ pub fn apply<S: Storage + ?Sized>(store: &mut S, req: &VaultMsg) -> (VaultMsg, A
             Ok(s) => (s, applied),
             Err(e) => (fail(e), applied),
         },
+        Err(StoreError::Io) => (fail(StoreError::Io), Applied::Failed),
         Err(e) => (fail(e), Applied::Nothing),
     }
 }

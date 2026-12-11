@@ -45,7 +45,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Stack size for frontend connection threads; small so `mlockall` fits.
 const THREAD_STACK: usize = 256 * 1024;
@@ -363,15 +363,28 @@ pub fn run_replica(dir: &Path, dev: bool, standby: &str) -> Res {
     )?;
     restrict("replica", dev, confine("replica", ""))?;
     die_with_parent("replica")?;
+    let target = Arc::new(target);
     let mut conn = None;
+    let mut down_until: Option<Instant> = None;
     let mut forward = |frame: &[u8]| -> Result<Vec<u8>, String> {
+        // Just failed: fail fast for a moment, rather than hold the
+        // keeper (and every request behind it) on each write.
+        if down_until.is_some_and(|t| Instant::now() < t) {
+            return Err("unreachable (retrying shortly)".into());
+        }
         // A connection idle past the standby's timeout is gone: one
         // retry on a fresh one. Replication requests can be repeated
         // (the standby drops a record it already holds pending).
         let mut last = String::new();
         for _ in 0..2 {
             if conn.is_none() {
-                conn = Some(target.connect().map_err(|e| e.to_string())?);
+                match target.connect_within(REPLICA_CONNECT_WAIT) {
+                    Ok(c) => conn = Some(c),
+                    Err(e) => {
+                        last = e;
+                        break;
+                    }
+                }
             }
             let Some(s) = conn.as_mut() else { continue };
             let r = s
@@ -379,12 +392,16 @@ pub fn run_replica(dir: &Path, dev: bool, standby: &str) -> Res {
                 .and_then(|()| s.flush())
                 .and_then(|()| tls::read_frame(s));
             match r {
-                Ok(Some(reply)) => return Ok(reply.to_vec()),
+                Ok(Some(reply)) => {
+                    down_until = None;
+                    return Ok(reply.to_vec());
+                }
                 Ok(None) => last = "connection closed".into(),
                 Err(e) => last = e.to_string(),
             }
             conn = None;
         }
+        down_until = Instant::now().checked_add(REPLICA_BACKOFF);
         Err(last)
     };
     let mut said = String::new();
@@ -403,7 +420,39 @@ pub fn run_replica(dir: &Path, dev: bool, standby: &str) -> Res {
 /// How long the keeper waits for the collector's newest root at unseal.
 const WITNESS_WAIT: Duration = Duration::from_secs(15);
 
+/// The replica's bounds on the standby, which every write waits for: a
+/// connect, each read or write on the connection, and how long it fails
+/// fast after a failure.
+const REPLICA_CONNECT_WAIT: Duration = Duration::from_secs(5);
+const REPLICA_IO_WAIT: Duration = Duration::from_secs(15);
+const REPLICA_BACKOFF: Duration = Duration::from_secs(2);
+
+type TlsConn = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
 impl ShipTarget {
+    /// [`ShipTarget::connect`] waiting at most `wait` (a thread connects,
+    /// and is left to finish on its own if it takes longer), with the
+    /// replica's I/O timeouts.
+    fn connect_within(self: &Arc<Self>, wait: Duration) -> Result<TlsConn, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(move || {
+                let _ = tx.send(me.connect());
+            })
+            .map_err(|e| e.to_string())?;
+        let c = rx
+            .recv_timeout(wait)
+            .map_err(|_| "connect timed out".to_owned())?
+            .map_err(|e| e.to_string())?;
+        c.sock
+            .set_read_timeout(Some(REPLICA_IO_WAIT))
+            .and_then(|()| c.sock.set_write_timeout(Some(REPLICA_IO_WAIT)))
+            .map_err(|e| e.to_string())?;
+        Ok(c)
+    }
+
     fn connect(&self) -> std::io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
         // A blocking connect: connect_timeout needs ioctl(FIONBIO), which
         // the Linux filter doesn't allow. An unreachable collector costs

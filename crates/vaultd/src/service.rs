@@ -85,6 +85,10 @@ pub enum ServiceError {
     /// The standby can't be reached or didn't confirm: no standby, no
     /// write (the write was undone; nothing halted).
     StandbyUnavailable,
+    /// Written and committed here, but the standby didn't confirm the
+    /// root (nor the catch-up after it): not confirmed to the client
+    /// (N52). A read shows whether it is there.
+    NotReplicated,
     /// The standby holds a different history at our counter: it is never
     /// written over; the operator decides (runbook).
     StandbyDiverged,
@@ -105,6 +109,7 @@ impl fmt::Display for ServiceError {
             Self::RolledBack => f.write_str("a rollback witness has seen a newer root"),
             Self::NoWitness => f.write_str("no rollback witness reachable"),
             Self::StandbyUnavailable => f.write_str("the standby did not confirm the write"),
+            Self::NotReplicated => f.write_str("written here, but the standby did not confirm it"),
             Self::StandbyDiverged => f.write_str("the standby holds a different history"),
         }
     }
@@ -662,6 +667,7 @@ impl<S: Storage> Vault<S> {
             .filter(|(_, t)| now.saturating_sub(*t) <= PROMOTE_WINDOW);
         match first {
             Some((key, _)) if key != who.key => {
+                self.settle_pending(now)?;
                 self.store.mark_promoted()?;
                 self.standby = false;
                 self.promote_vote = None;
@@ -674,6 +680,70 @@ impl<S: Storage> Vault<S> {
                 Ok(false)
             }
         }
+    }
+
+    /// At promotion, settle what the old primary left uncommitted here. An
+    /// open catch-up is abandoned. A pending record (the old primary died
+    /// between sending it and its root, perhaps after confirming the write
+    /// to its client) is kept if it checks out as the old primary's own
+    /// would have: the version rules, the tree, and (sealed) a decrypt
+    /// under our key; then signed into a root as a write of ours. Anything
+    /// that doesn't check out is discarded. Either way the new primary
+    /// starts with nothing pending, so its first write isn't refused.
+    fn settle_pending(&mut self, now: u64) -> Result<()> {
+        let committed = self.store.root()?.map_or(0, |r| r.body.tree_size);
+        if self.store.tree_state()?.tree_size != committed {
+            // A catch-up holds no pending record of its own (its begin
+            // discarded any): abandoning it leaves the committed store.
+            if committed.checked_add(1) != Some(self.store.tree_state()?.tree_size) {
+                self.store.discard_pending()?;
+            }
+        }
+        let t = self.store.tree_state()?;
+        if t.tree_size == committed {
+            return Ok(());
+        }
+        if committed.checked_add(1) != Some(t.tree_size) {
+            return Err(ServiceError::Store(StoreError::Corrupt));
+        }
+        let kept = (|| -> Result<Option<(crate::ledger::Next, u64)>> {
+            let rec = self.store.read_back(committed)?;
+            let Ok(next) = self.ledger.next(&rec) else {
+                return Ok(None);
+            };
+            let counter = self.ledger.next_counter()?;
+            if next.tree_size() != t.tree_size
+                || !crypto::ct_eq(&next.merkle_root(), &t.merkle_root)
+                || t.next_counter != counter
+            {
+                return Ok(None);
+            }
+            if let Some(sealed) = rec.sealed()
+                && self.keeper.open_record(&rec.aad(), &sealed).is_err()
+            {
+                return Ok(None);
+            }
+            Ok(Some((next, counter)))
+        })()?;
+        let Some((next, counter)) = kept else {
+            eprintln!("vaultd[keeper]: promote: discarded a pending record that did not check out");
+            self.store.discard_pending()?;
+            return Ok(());
+        };
+        let root = self.keeper.sign_root(RootBody {
+            tree_size: next.tree_size(),
+            merkle_root: next.merkle_root(),
+            counter,
+            timestamp: now,
+        })?;
+        if let Err(e) = self.store.commit_root(&root) {
+            self.halted = true;
+            return Err(e.into());
+        }
+        eprintln!("vaultd[keeper]: promote: committed the old primary's last record");
+        self.new_roots.push(root);
+        self.ledger.apply(next, counter);
+        Ok(())
     }
 
     /// A primary's standby, for `status`: `None` without one; whether it
@@ -762,16 +832,19 @@ impl<S: Storage> Vault<S> {
     /// After the local commit: the root to the standby. If it doesn't
     /// arrive, the standby holds the record pending and the next write's
     /// hello catches it up.
-    fn standby_root(&mut self, root: &SignedRoot) {
+    fn standby_root(&mut self, root: &SignedRoot) -> bool {
         let Some(linked) = self.link.as_mut() else {
-            return;
+            return true;
         };
         let link = linked.link.as_mut();
         let pk = self.keeper.root_public().clone();
         let msg = crate::replica::root_msg(proto::vault::ReplPhase::Commit, root);
         match crate::replica::call_state(link, &msg, &pk) {
-            Ok(s) if s.root.as_ref() == Some(root) => {}
-            _ => linked.current = false,
+            Ok(s) if s.root.as_ref() == Some(root) => true,
+            _ => {
+                linked.current = false;
+                false
+            }
         }
     }
 
@@ -921,7 +994,7 @@ impl<S: Storage> Vault<S> {
             }
         };
         crate::failpoint("write.after_append");
-        let after_append = (|| -> Result<()> {
+        let after_append = (|| -> Result<bool> {
             let corrupt = || ServiceError::Store(StoreError::Corrupt);
             if index.checked_add(1) != Some(next.tree_size()) {
                 return Err(corrupt());
@@ -958,9 +1031,9 @@ impl<S: Storage> Vault<S> {
             crate::failpoint("write.after_sign");
             self.store.commit_root(&root)?;
             crate::failpoint("write.after_commit");
-            self.standby_root(&root);
+            let replicated = self.standby_root(&root);
             self.new_roots.push(root);
-            Ok(())
+            Ok(replicated)
         })();
         match after_append {
             // The standby didn't confirm, before any root was signed: undo
@@ -979,9 +1052,17 @@ impl<S: Storage> Vault<S> {
                 self.halted = true;
                 return Err(e);
             }
-            Ok(()) => {}
+            Ok(replicated) => {
+                self.ledger.apply(next, counter);
+                // The standby holds the record but not its root, and drops
+                // an unrooted record when it restarts: bring it level now
+                // (a catch-up) or don't confirm the write (N52). It stays
+                // committed here; the client sees it with a read.
+                if !replicated && self.sync_standby().is_err() {
+                    return Err(ServiceError::NotReplicated);
+                }
+            }
         }
-        self.ledger.apply(next, counter);
         Ok(rec.version())
     }
 

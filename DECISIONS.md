@@ -1103,3 +1103,22 @@ behind its seam until the owner decides otherwise.
   standby that would take its old primary's replication (split brain).
   Fencing the old primary stays the operator's (runbook); it can no
   longer write, because the promoted vault refuses its replication.
+
+- **N52. A write is confirmed once the standby holds its root (M6,
+  2026-12-10).** The review of piece 3 found that a standby drops an
+  unrooted record when its store reopens, so a write confirmed after
+  only the record reached the standby could be lost on failover. Now,
+  if the root doesn't reach the standby, the primary catches it up at
+  once and confirms the write only if that works; otherwise the client
+  gets UNAVAILABLE although the write is committed on the primary (a
+  read shows it). A client that retries blindly may write a version
+  twice; `vaultctl` says to read back first. At promotion, a pending
+  record left by the old primary is kept if it checks out (version
+  rules, tree, and a decrypt under the vault's key) and signed into a
+  root; otherwise discarded. Either way the new primary starts with
+  nothing pending. Also from the review: a cut-short catch-up no longer
+  wedges the standby; a standby whose store fails restarts; catch-up
+  records must arrive at the right index; and the replica process
+  bounds its connect (5 s) and each read and write (15 s), and fails
+  fast for 2 s after a failure, so an unreachable standby can't hold
+  the keeper for minutes per write.
