@@ -179,11 +179,17 @@ impl AuditFile {
         next.append(&s.entry).map_err(FileError::Refused)?;
         let bytes = s.encode().map_err(FileError::Refused)?;
         self.file.seek(SeekFrom::Start(self.end))?;
-        if let Err(e) = self
-            .file
-            .write_all(&bytes)
-            .and_then(|()| self.file.sync_data())
-        {
+        if cfg!(test) && std::env::var("OPENVAULT_FAILPOINT").is_ok_and(|v| v == "audit.torn") {
+            // A torn write: half the entry reaches the disk.
+            let half = bytes.get(..bytes.len() / 2).unwrap_or_default();
+            self.file.write_all(half)?;
+            self.file.sync_data()?;
+            std::process::abort();
+        }
+        if let Err(e) = self.file.write_all(&bytes).and_then(|()| {
+            crate::failpoint("audit.before_sync");
+            self.file.sync_data()
+        }) {
             // Leave the file as it was; a partial write is cut at next open.
             let _ = self.file.set_len(self.end);
             return Err(FileError::Io(e));
@@ -194,6 +200,7 @@ impl AuditFile {
             .checked_add(u64::try_from(bytes.len()).map_err(|_| io_other("length"))?)
             .ok_or_else(|| io_other("length"))?;
         self.head = next;
+        crate::failpoint("audit.after_sync");
         Ok(())
     }
 

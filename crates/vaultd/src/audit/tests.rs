@@ -496,3 +496,79 @@ fn witness_answers_round_trip_through_the_logger() {
     server.join().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// ---- crash tests: the logger killed at each step of a write ----
+
+/// One unsigned entry chained onto the file's head.
+#[cfg(unix)]
+fn next_stored(f: &file::AuditFile, op: &str) -> Stored {
+    Stored {
+        entry: entry(&f.head(), op).encode().unwrap(),
+        sig: None,
+    }
+}
+
+/// Runs only as the crashing child: one more entry onto the log the
+/// parent prepared, with `OPENVAULT_FAILPOINT` set.
+#[cfg(unix)]
+#[test]
+#[ignore = "run by the logger crash test as a child process"]
+fn logger_crash_child() {
+    let Ok(dir) = std::env::var("OV_AUDIT_CRASH_DIR") else {
+        return;
+    };
+    let mut f = file::AuditFile::open(std::path::Path::new(&dir)).unwrap();
+    let s = next_stored(&f, "third");
+    let _ = f.append(&s);
+    // Reaching here means the failpoint never fired.
+    std::process::exit(42);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_logger_killed_mid_write_leaves_a_sound_log() {
+    // (failpoint, is the third entry there afterwards?) A process crash
+    // keeps what reached the page cache, so only a torn write loses it.
+    let points = [
+        ("audit.torn", false),
+        ("audit.before_sync", true),
+        ("audit.after_sync", true),
+    ];
+    let exe = std::env::current_exe().unwrap();
+    for (point, kept) in points {
+        let dir = tmpdir("audit-crash");
+        let mut f = file::AuditFile::open(&dir).unwrap();
+        for op in ["first", "second"] {
+            let s = next_stored(&f, op);
+            f.append(&s).unwrap();
+        }
+        drop(f);
+        let status = std::process::Command::new(&exe)
+            .args([
+                "audit::tests::logger_crash_child",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env("OV_AUDIT_CRASH_DIR", &dir)
+            .env("OPENVAULT_FAILPOINT", point)
+            .status()
+            .unwrap();
+        assert!(
+            !status.success() && status.code() != Some(42),
+            "{point}: child did not crash ({status})"
+        );
+        // Reopened: the chain checks, a torn tail is cut.
+        let mut f = file::AuditFile::open(&dir).unwrap_or_else(|e| panic!("{point}: {e:?}"));
+        let want = if kept { 3 } else { 2 };
+        assert_eq!(f.head().next_seq, want, "{point}");
+        // The logger carries on: the next entry chains on.
+        let s = next_stored(&f, "after");
+        f.append(&s).unwrap();
+        drop(f);
+        let f = file::AuditFile::open(&dir).unwrap();
+        assert_eq!(f.head().next_seq, want + 1, "{point}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -102,6 +102,10 @@ Recorded as N44-N47.
   checked against a mutant that replies first). A write torn mid-entry is
   cut at reopen (`audit::file` tests). Piece 0 is done.
 
+Crash tests (2026-12-10): the logger killed with a torn write, before
+its `fsync` and after it; each time the log reopens with its chain
+intact (a torn tail cut), and the next entry chains on.
+
 ### 1. Shipping and the collector
 
 - The logger ships the stream itself (spec process table; N45): a
