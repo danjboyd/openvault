@@ -53,7 +53,7 @@ code works once, for 15 minutes.
 On the host, as root:
 
 ```sh
-echo "$CODE" | vault-agent -H vault.example.org:8443 -N vault.example.org \
+echo "$CODE" | vault-agent -H vault.example.org:7443 -N vault.example.org \
     -c /etc/vault-agent/ca.crt enroll "$ID"
 # submitted; waiting for an admin to approve <ID>
 # key fingerprint: 2a59f573:548d0c43:2bb533f4:e41363dc
@@ -75,7 +75,7 @@ connected agent purges its cache at once and every later request fails.
 ## 3. Run the agent
 
 ```sh
-vault-agent -H vault.example.org:8443 -N vault.example.org \
+vault-agent -H vault.example.org:7443 -N vault.example.org \
     -c /etc/vault-agent/ca.crt -d /var/db/vault-agent \
     -s /run/vault-agent/agent.sock run
 ```

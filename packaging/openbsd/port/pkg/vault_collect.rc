@@ -1,0 +1,18 @@
+#!/bin/ksh
+#
+# rc.d script for vault-collect, the audit collector and rollback witness
+# (install as /etc/rc.d/vault_collect, mode 0555).
+#
+#   rcctl enable vault_collect
+#   rcctl set vault_collect flags "-d /var/openvault-collect -l 0.0.0.0:7444"
+#   rcctl start vault_collect
+
+daemon="${TRUEPREFIX}/sbin/vault-collect"
+daemon_flags="-d /var/openvault-collect -l 0.0.0.0:7444"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=NO
+
+rc_cmd $1

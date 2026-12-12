@@ -1,0 +1,18 @@
+@rcscript ${RCDIR}/vaultd
+@rcscript ${RCDIR}/vault_collect
+@bin bin/vaultctl
+@man man/man5/policy.conf.5
+@man man/man8/vault-collect.8
+@man man/man8/vaultctl.8
+@man man/man8/vaultd.8
+@bin sbin/vault-collect
+@bin sbin/vaultd
+share/openvault/
+share/openvault/runbooks/
+share/openvault/runbooks/README.md
+share/openvault/runbooks/ceremony.md
+share/openvault/runbooks/compromise.md
+share/openvault/runbooks/hosts.md
+share/openvault/runbooks/restore.md
+share/openvault/runbooks/standby.md
+share/openvault/runbooks/unseal.md

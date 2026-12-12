@@ -3,13 +3,13 @@
 # rc.d script for vaultd (install as /etc/rc.d/vaultd, mode 0555).
 #
 #   rcctl enable vaultd
-#   rcctl set vaultd flags "-d /var/vaultd -l 0.0.0.0:8443"
+#   rcctl set vaultd flags "-d /var/openvault -l 0.0.0.0:7443"
 #   rcctl start vaultd
 #
 # vaultd starts sealed; admins unseal it with `vaultctl unseal`.
 
 daemon="/usr/local/sbin/vaultd serve"
-daemon_flags="-d /var/vaultd -l 0.0.0.0:8443"
+daemon_flags="-d /var/openvault -l 0.0.0.0:7443"
 
 . /etc/rc.d/rc.subr
 

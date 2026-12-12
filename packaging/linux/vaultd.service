@@ -1,0 +1,42 @@
+# systemd unit for vaultd (Linux is the secondary server target; spec
+# decision 5). Installed by packaging/install-vaultd.sh.
+#
+# vaultd runs as root so every process can lock its memory; each child
+# confines itself (seccomp and Landlock, crates/sandbox) before reading
+# input. The unit adds what systemd can without breaking that: the
+# children need fork/exec, so no MemoryDenyWriteExecute or SystemCallFilter
+# here (the children's own filters are stricter).
+
+[Unit]
+Description=OpenVault vaultd
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/openvault/vaultd.env
+ExecStart=/usr/sbin/vaultd serve -d /var/openvault -l ${VAULTD_LISTEN} $VAULTD_FLAGS
+Restart=on-failure
+RestartSec=2
+LimitMEMLOCK=infinity
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/openvault
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

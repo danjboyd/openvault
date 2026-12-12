@@ -27,7 +27,7 @@ token and nothing else changes.
 ## 2. Key ceremony (on the vault host)
 
 ```sh
-vaultd init -d /var/vaultd -k 3 -n 5 -s vault.example.org,10.0.0.5 \
+vaultd init -d /var/openvault -k 3 -n 5 -s vault.example.org,10.0.0.5 \
     -a alice=alice.spki -a bob=bob.spki -o ./admin-out
 ```
 
@@ -54,7 +54,7 @@ or point `OPENVAULT_KEEPER` at it.
 ## 3. Run the vault
 
 ```sh
-vaultd serve -d /var/vaultd -l 0.0.0.0:8443 -L loghost.example:7444
+vaultd serve -d /var/openvault -l 0.0.0.0:7443 -L loghost.example:7444
 ```
 
 `-L` ships the audit log to `vault-collect` on a log host
@@ -80,7 +80,7 @@ spec requires; start `serve` with `-g` to allow them.
 Set the connection once:
 
 ```sh
-export OPENVAULT_ADDR=vault.example.org:8443 OPENVAULT_NAME=vault.example.org \
+export OPENVAULT_ADDR=vault.example.org:7443 OPENVAULT_NAME=vault.example.org \
        OPENVAULT_CA=ca.crt OPENVAULT_CERT=alice.crt OPENVAULT_KEY=alice.key
 ```
 

@@ -1,0 +1,10 @@
+OpenVault stores secrets sealed under a master key held only in memory
+(or in a YubiHSM 2) after a quorum of administrators unseals it. Every
+connection uses TLS 1.3 with hybrid post-quantum key exchange; records
+are signed with hybrid ML-DSA and Ed25519. The server runs as
+privilege-separated processes under pledge(2) and unveil(2), keeps a
+hash-chained audit log shipped to a collector, and replicates
+synchronously to a standby.
+
+This package holds vaultd, the audit collector vault-collect, and the
+admin tool vaultctl. Hosts run vault-agent, packaged separately.

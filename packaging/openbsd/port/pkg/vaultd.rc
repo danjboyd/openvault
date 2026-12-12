@@ -1,0 +1,20 @@
+#!/bin/ksh
+#
+# rc.d script for vaultd (install as /etc/rc.d/vaultd, mode 0555).
+#
+#   rcctl enable vaultd
+#   rcctl set vaultd flags "-d /var/openvault -l 0.0.0.0:7443"
+#   rcctl start vaultd
+#
+# vaultd starts sealed; admins unseal it with `vaultctl unseal`.
+
+daemon="${TRUEPREFIX}/sbin/vaultd serve"
+daemon_flags="-d /var/openvault -l 0.0.0.0:7443"
+
+. /etc/rc.d/rc.subr
+
+# vaultd stays in the foreground and logs to stderr; rc.subr backgrounds it.
+rc_bg=YES
+rc_reload=NO
+
+rc_cmd $1

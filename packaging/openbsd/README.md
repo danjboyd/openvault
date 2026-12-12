@@ -1,8 +1,15 @@
 # OpenBSD packaging
 
-- `vaultd.rc`: rc.d script. Install as `/etc/rc.d/vaultd`, then use `rcctl`.
-- vaultd runs as root so that every process can `mlockall`. Each child drops
+- `../install-vaultd.sh`: installs vaultd and vaultctl (or, with `-c`,
+  vault-collect) from built binaries, with the rc.d script, and prints a
+  pf.conf snippet to review. It doesn't run the key ceremony or start
+  anything (docs/runbooks/ceremony.md). `DESTDIR=` installs into a scratch
+  root.
+- `vaultd.rc`, `vault_collect.rc`, `vault_agent.rc`: rc.d scripts.
+- `port/`: a `security/openvault` port **skeleton**, not yet built in a
+  ports tree; its Makefile lists the steps to finish it (makesum, the
+  cargo crate list, make test, update-plist).
+- vaultd runs as root so every process can `mlockall`; each child drops
   to its `pledge`/`unveil` set before touching input (see
-  `crates/vaultd/src/privsep.rs`). Dropping to a dedicated `_vaultd` user per
-  child is planned with the port (M9).
-- A ports Makefile follows once the OpenBSD build VM confirms the build.
+  `crates/vaultd/src/privsep.rs`). A dedicated `_vaultd` user per child is
+  M9 hardening work, not done.

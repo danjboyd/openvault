@@ -5,7 +5,7 @@
 #   groupadd _vaultclients            # apps that may fetch secrets join it
 #   install -d -m 0750 -g _vaultclients /var/run/vault-agent
 #   rcctl enable vault_agent
-#   rcctl set vault_agent flags "-H vault.example.org:8443 -N vault.example.org -c /etc/vault-agent/ca.crt"
+#   rcctl set vault_agent flags "-H vault.example.org:7443 -N vault.example.org -c /etc/vault-agent/ca.crt"
 #   rcctl start vault_agent
 #
 # Enroll first: echo CODE | vault-agent ... enroll ID
@@ -13,7 +13,7 @@
 # "stdio inet dns unix getpw" and gives up all filesystem access.
 
 daemon="/usr/local/sbin/vault-agent"
-daemon_flags="-H vault.example.org:8443 -N vault.example.org -c /etc/vault-agent/ca.crt"
+daemon_flags="-H vault.example.org:7443 -N vault.example.org -c /etc/vault-agent/ca.crt"
 
 . /etc/rc.d/rc.subr
 
