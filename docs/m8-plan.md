@@ -120,6 +120,28 @@ one comes with MK rotation (M9).
 5. Then the daily restart (Dan, ask 11876): with PIN unseal, the whole
    set restarts every 24 hours, and the vault asks for the PIN.
 
+## Status (2026-12-11)
+
+Done against `hsm::Simulated` (the seam is `hsm::Device`/`Session`, not
+the `Backend` sketched above):
+
+- Format 2 records and the YubiHSM wrap layout, against OpenSSL vectors
+  (N58).
+- HSM vaults, `keys.hsm`, `hsm-pin` unseal over the admin protocol;
+  the shares unseal the same records (N59).
+- `vaultctl unseal --pin`; `vaultd -D -H FILE` keeps a simulated device
+  in a file for drills.
+- The daily restart of an HSM vault, 24 hours after each unseal, and an
+  idle keeper that wakes every minute for what is due (N60).
+- `tools/m8-hsm/run.sh`: PIN unseal, a wrong PIN refused, quorum unseal
+  of the same records, the restart and its audit entry. Passes on Linux
+  and OpenBSD.
+
+Not built: the `hsm` child process and the YubiHSM 2 back end (they
+need the device and the connector), `keys.hsm` in the backup bundle
+(the restore-keys question for Dan), and moving an existing vault onto
+the HSM (MK rotation, M9).
+
 ## Needs the device (for Dan)
 
 - Wrap Data and Unwrap Data, byte for byte against `hsm::Soft`

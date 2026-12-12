@@ -224,6 +224,8 @@ main(void)
 		check(ov_scan([inv bytes], [inv length]) >= 1,
 		    @"scanner finds the unsafe copy (control)");
 		(void)leak;
+#else
+		(void)inv;	/* the scan is Linux-only */
 #endif
 		printf("1..%d\n", n);
 	}

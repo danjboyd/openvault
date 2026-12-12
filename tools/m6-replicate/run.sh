@@ -132,7 +132,7 @@ grep -q "second admin" promote.err || { echo "FAIL: not asked for a second admin
 OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" promote
 "$B/vaultctl" list load/ | cut -f1 | sort > held
 sort confirmed > want
-missing=$(comm -23 want held | wc -l)
+missing=$(( $(comm -23 want held | wc -l) ))  # (BSD wc pads)
 [ "$missing" = 0 ] || { echo "FAIL: $missing confirmed writes missing after takeover"; comm -23 want held | head; exit 1; }
 echo "every confirmed write is on the new primary ($(wc -l < held) held)"
 printf 'after' | "$B/vaultctl" put app/after
