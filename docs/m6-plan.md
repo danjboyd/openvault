@@ -148,9 +148,10 @@ intact (a torn tail cut), and the next entry chains on.
   before any key blob opens; error codes 10 (rolled back) and 11 (no
   witness). `-N` for no witness at all (N49). The drill is
   `tools/m6-rollback/run.sh`: restored copy refused (10), collector down
-  refused (11), collector back unseals. Still to do: the two-admin
-  `unseal --without-witnesses` (N40), the TPM NV counter (N47), and
-  `restore --allow-rollback`; the standby witness comes with piece 3.
+  refused (11), collector back unseals, then two admins approve an
+  unseal with the collector down. Done since: the two-admin
+  `unseal --without-witnesses` (N56) and `restore --allow-rollback`
+  (N55). Still to do: the TPM NV counter (N47; M8, with the HSM work).
 
 ### 3. Replication and the standby
 

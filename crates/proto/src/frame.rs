@@ -76,6 +76,9 @@ pub enum MsgType {
     ReplHello = 0x5c,
     ReplAppend = 0x5d,
     ReplRoot = 0x5e,
+    /// One admin's approval of one unseal with no rollback witness
+    /// reachable (N40, M6).
+    AdminUnsealWithout = 0x5f,
 
     AdminOk = 0x60,
     AdminPendingOp = 0x61,
@@ -99,7 +102,7 @@ pub enum MsgType {
 
 impl MsgType {
     /// Every defined type, in code order.
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::Hello,
         Self::AttestChallenge,
         Self::AttestResponse,
@@ -132,6 +135,7 @@ impl MsgType {
         Self::AdminRekeyShares,
         Self::AdminRotateMaster,
         Self::AdminPromote,
+        Self::AdminUnsealWithout,
         Self::AdminEkcaPush,
         Self::AdminOpsPending,
         Self::AdminAdminAdd,

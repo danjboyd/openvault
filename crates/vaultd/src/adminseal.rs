@@ -193,6 +193,7 @@ pub fn auth_mut(req: &mut VaultMsg) -> Option<(&mut AdminAuth, u64)> {
         VaultMsg::AdminEnrollRevoke(m) | VaultMsg::AdminPromote(m) => {
             Some((&mut m.auth, m.issued_at))
         }
+        VaultMsg::AdminUnsealWithout(m) => Some((&mut m.auth, m.issued_at)),
         _ => None,
     }
 }

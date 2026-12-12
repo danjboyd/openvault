@@ -157,6 +157,7 @@ impl<S: Storage> State<S> {
                 if due(v.last_scrub()) {
                     let _ = v.scrub(now);
                 }
+                v.witness_recheck_if_due(now);
                 v.backups_if_due(now);
             }
             Self::Sealed(sv, _) if due(sv.last_scrub()) => {
@@ -185,7 +186,10 @@ impl<S: Storage> State<S> {
         if self.is_standby()
             && !matches!(
                 req,
-                VaultMsg::AdminStatus(_) | VaultMsg::AdminUnseal(_) | VaultMsg::AdminPromote(_)
+                VaultMsg::AdminStatus(_)
+                    | VaultMsg::AdminUnseal(_)
+                    | VaultMsg::AdminPromote(_)
+                    | VaultMsg::AdminUnsealWithout(_)
             )
         {
             return (err(*req.request_id(), ErrorCode::UNAVAILABLE), Vec::new());
@@ -239,6 +243,7 @@ impl<S: Storage> State<S> {
         }
         let (mut reply, pushes) = match &req {
             VaultMsg::AdminPromote(m) => (self.promote(m, signer.as_ref(), now), Vec::new()),
+            VaultMsg::AdminUnsealWithout(_) => (self.approve_without(&req, now), Vec::new()),
             VaultMsg::AdminBackupNow(_) | VaultMsg::AdminBackupVerify(_) => {
                 (self.backup(&req, now), Vec::new())
             }
@@ -307,7 +312,7 @@ impl<S: Storage> State<S> {
         }
         let reply = match req {
             VaultMsg::AdminStatus(m) => self.status(m.request_id),
-            VaultMsg::AdminUnseal(m) => self.unseal(m.request_id, m.kind, m.material.expose()),
+            VaultMsg::AdminUnseal(m) => self.unseal(m.request_id, m.kind, m.material.expose(), now),
             VaultMsg::AdminPut(m) => self.with_vault(rid, |v, _| {
                 let value = v.open_put(&rid, &m.name, m.value.expose(), false)?;
                 v.put(&m.name, value.as_slice(), NO_POLICY, now)
@@ -669,7 +674,22 @@ impl<S: Storage> State<S> {
         })
     }
 
-    fn unseal(&mut self, rid: [u8; 16], kind: UnsealKind, material: &[u8]) -> VaultMsg {
+    /// One admin's approval of an unseal without witnesses (N40): only
+    /// while sealed.
+    fn approve_without(&mut self, req: &VaultMsg, now: u64) -> VaultMsg {
+        let rid = *req.request_id();
+        match self {
+            // The status, as for unseal: sealed, there is no key to sign
+            // an ADMIN_OK's receipt.
+            Self::Sealed(sv, _) => match sv.approve_without(req, now) {
+                Ok(_) => self.status(rid),
+                Err(e) => err(rid, code_for(e)),
+            },
+            _ => err(rid, ErrorCode::BAD_REQUEST),
+        }
+    }
+
+    fn unseal(&mut self, rid: [u8; 16], kind: UnsealKind, material: &[u8], now: u64) -> VaultMsg {
         if kind != UnsealKind::Share {
             // HSM unseal is decision 2's alternative; not built.
             return err(rid, ErrorCode::UNAVAILABLE);
@@ -693,7 +713,14 @@ impl<S: Storage> State<S> {
             return err(rid, ErrorCode::INTERNAL);
         };
         match sv.unseal() {
-            Ok(v) => {
+            Ok(mut v) => {
+                // Unsealed without witnesses: both approvals must hold up
+                // against the CA key and the allowlist, before anything
+                // is served (N40).
+                if v.confirm_without(now).is_err() {
+                    *self = Self::Halted;
+                    return err(rid, ErrorCode::DENIED);
+                }
                 *self = Self::Unsealed(v, agents);
                 self.status(rid)
             }
@@ -794,6 +821,7 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         | VaultMsg::AdminRotateMaster(x) => x.request_id,
         VaultMsg::AdminEnrollApprove(x) => x.request_id,
         VaultMsg::AdminEnrollRevoke(x) | VaultMsg::AdminPromote(x) => x.request_id,
+        VaultMsg::AdminUnsealWithout(x) => x.request_id,
         VaultMsg::AdminApprove(x) => x.request_id,
         VaultMsg::AdminOpGet(x) => x.request_id,
         VaultMsg::AdminAdminAdd(x) => x.request_id,

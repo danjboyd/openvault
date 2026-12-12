@@ -64,6 +64,21 @@ pub struct Witnesses {
     allow_none: bool,
     /// Two admins approved one unseal without reachable witnesses (N40).
     without_once: bool,
+    /// The last check passed only because of that approval.
+    used_without: bool,
+}
+
+/// What a witness that comes back says after an unseal without one
+/// ([`Witnesses::recheck`], N40).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recheck {
+    /// Still none reachable: ask again later.
+    Pending,
+    /// One answered, and agrees with this vault's history.
+    Agreed(String),
+    /// One has seen a root this vault never signed after the one it
+    /// unsealed with: it was rolled back or replaced. Halt.
+    RolledBack(String),
 }
 
 impl core::fmt::Debug for Witnesses {
@@ -83,6 +98,7 @@ impl Witnesses {
             list: Vec::new(),
             allow_none: true,
             without_once: false,
+            used_without: false,
         }
     }
 
@@ -94,6 +110,7 @@ impl Witnesses {
             list,
             allow_none,
             without_once: false,
+            used_without: false,
         }
     }
 
@@ -101,6 +118,70 @@ impl Witnesses {
     /// two admins approved it). Used once.
     pub fn allow_once_without(&mut self) {
         self.without_once = true;
+    }
+
+    /// Whether the last [`Witnesses::check`] passed only because two admins
+    /// approved an unseal without witnesses.
+    #[must_use]
+    pub const fn used_without(&self) -> bool {
+        self.used_without
+    }
+
+    /// After an unseal without witnesses: ask them again. `unsealed` is the
+    /// root the vault unsealed with; `ours(c)` is the Merkle root of the
+    /// root this vault signed at counter `c` since then, if it did. A
+    /// witness root at the unseal counter must be that root; above it, one
+    /// of ours; a bare counter must not be above the newest of ours.
+    pub fn recheck(
+        &mut self,
+        unsealed: &SignedRoot,
+        newest: u64,
+        ours: impl Fn(u64) -> Option<crypto::hash::Hash>,
+        root_pk: &DualPublicKey,
+    ) -> Recheck {
+        let base = unsealed.body.counter;
+        for w in &mut self.list {
+            let name = w.name();
+            match w.latest() {
+                Seen::Unreachable(_) => {}
+                Seen::Nothing => {
+                    return Recheck::Agreed(format!("witness {name}: has seen no root yet"));
+                }
+                Seen::Root(r) => {
+                    if r.verify(root_pk).is_err() {
+                        continue;
+                    }
+                    let c = r.body.counter;
+                    let fits = match c.cmp(&base) {
+                        core::cmp::Ordering::Less => true,
+                        core::cmp::Ordering::Equal => r == *unsealed,
+                        core::cmp::Ordering::Greater => {
+                            ours(c).is_some_and(|m| crypto::ct_eq(&m, &r.body.merkle_root))
+                        }
+                    };
+                    if !fits {
+                        return Recheck::RolledBack(format!(
+                            "witness {name} holds root {c}, which this vault (unsealed at \
+                             root {base} without witnesses) never signed: the database was \
+                             rolled back or replaced"
+                        ));
+                    }
+                    return Recheck::Agreed(format!(
+                        "witness {name}: root {c}, unsealed at {base}: agrees"
+                    ));
+                }
+                Seen::Counter(c) => {
+                    if c > newest {
+                        return Recheck::RolledBack(format!(
+                            "witness {name} counts {c}, above this vault's newest root \
+                             {newest}: the database was rolled back"
+                        ));
+                    }
+                    return Recheck::Agreed(format!("witness {name}: counter {c}: agrees"));
+                }
+            }
+        }
+        Recheck::Pending
     }
 
     /// Ask every witness about `local` (the store's verified root) and
@@ -115,6 +196,7 @@ impl Witnesses {
         mut report: impl FnMut(&str),
     ) -> Result<(), Refusal> {
         let without = core::mem::take(&mut self.without_once);
+        self.used_without = false;
         if self.list.is_empty() {
             if self.allow_none {
                 return Ok(());
@@ -177,6 +259,7 @@ impl Witnesses {
         if reached == 0 {
             if without {
                 report("no witness reached; unsealing anyway, as two admins approved (N40)");
+                self.used_without = true;
                 return Ok(());
             }
             return Err(Refusal::NoWitness(

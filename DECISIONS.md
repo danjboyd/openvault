@@ -1180,3 +1180,22 @@ behind its seam until the owner decides otherwise.
   again from this vault (runbook). Restoring onto other hardware, where
   `unseal.key` and the TLS key must be brought or made (N54), is still
   open.
+
+- **N56. Unseal without witnesses: gated sealed, confirmed unsealed
+  (M6, 2026-12-11; builds N40).** Each admin sends
+  `ADMIN_UNSEAL_WITHOUT` (`vaultctl unseal --without-witnesses`), signed
+  like a one-admin request, naming the root counter the sealed vault
+  reports; it must be within the clock-skew window. The sealed keeper can
+  only gate it: the CA certificate comes from the store unchecked (the CA
+  key is sealed) and the admin allowlist is a sealed record. So two
+  different keys' approvals of the store's verified root let the next
+  unseal skip the witnesses, and once the shares open the master key
+  every approval is verified again in full (CA key, allowlist); fewer
+  than two listed admins halts the vault before it serves anything. The
+  witnesses then move to the unsealed vault and are asked at most once a
+  minute, at requests (as the scrub, N53). The first answer decides: a
+  root below the unseal counter, the unseal root itself, or one this
+  vault signed since (it remembers each counter's Merkle root) agrees and
+  ends the checks; any other root, or a bare counter above the newest,
+  halts the vault. Both admins and the outcome are in the vault's log;
+  the requests are audit entries (`unseal-without-witnesses`).

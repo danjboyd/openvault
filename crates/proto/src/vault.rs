@@ -942,6 +942,41 @@ pub struct AdminById {
     pub auth: AdminAuth,
 }
 
+/// `ADMIN_UNSEAL_WITHOUT`: one admin's approval of one unseal with no
+/// rollback witness reachable (N40). Two different admins' approvals of
+/// the same root counter let the next unseal proceed without witnesses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminUnsealWithout {
+    pub request_id: RequestId,
+    /// The root counter the sealed vault reports (`status`): the approval
+    /// is for that database only.
+    pub counter: u64,
+    /// When the admin signed it (Unix seconds).
+    pub issued_at: u64,
+    /// The admin's signature over the request.
+    pub auth: AdminAuth,
+}
+
+impl Message for AdminUnsealWithout {
+    const TYPE: MsgType = MsgType::AdminUnsealWithout;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        put_u64(out, self.counter);
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            counter: r.u64()?,
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
+        })
+    }
+}
+
 impl AdminById {
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
@@ -1877,6 +1912,7 @@ pub enum VaultMsg {
     /// Signed by the admin; `id` is zero. Two different admins make a
     /// standby the primary (N44).
     AdminPromote(AdminById),
+    AdminUnsealWithout(AdminUnsealWithout),
     AdminOk(AdminOk),
     AdminPendingOp(AdminPendingOp),
     AdminStatusInfo(AdminStatusInfo),
@@ -1937,6 +1973,7 @@ impl VaultMsg {
             Self::AdminRekeyShares(_) => MsgType::AdminRekeyShares,
             Self::AdminRotateMaster(_) => MsgType::AdminRotateMaster,
             Self::AdminPromote(_) => MsgType::AdminPromote,
+            Self::AdminUnsealWithout(_) => MsgType::AdminUnsealWithout,
             Self::AdminOk(_) => MsgType::AdminOk,
             Self::AdminPendingOp(_) => MsgType::AdminPendingOp,
             Self::AdminStatusInfo(_) => MsgType::AdminStatusInfo,
@@ -1992,6 +2029,7 @@ impl VaultMsg {
             Self::AdminEnrollMigrate(m) => &m.request_id,
             Self::AdminAuditTail(m) => &m.request_id,
             Self::AdminRestore(m) => &m.request_id,
+            Self::AdminUnsealWithout(m) => &m.request_id,
             Self::AdminRekeyShares(m) => &m.request_id,
             Self::AdminOk(m) => &m.request_id,
             Self::AdminPendingOp(m) => &m.request_id,
@@ -2052,6 +2090,7 @@ impl VaultMsg {
             Self::AdminEnrollBegin(m) => m.encode_body(out),
             Self::AdminEnrollApprove(m) => m.encode_body(out),
             Self::AdminEnrollRevoke(m) | Self::AdminPromote(m) => m.encode_body(out),
+            Self::AdminUnsealWithout(m) => m.encode_body(out),
             Self::AdminApprove(m) => m.encode_body(out),
             Self::AdminEnrollMigrate(m) => m.encode_body(out),
             Self::AdminAuditTail(m) => m.encode_body(out),
@@ -2139,6 +2178,9 @@ impl VaultMsg {
             MsgType::AdminRekeyShares => Self::AdminRekeyShares(AdminRekeyShares::decode(payload)?),
             MsgType::AdminRotateMaster => Self::AdminRotateMaster(AdminSimple::decode(payload)?),
             MsgType::AdminPromote => Self::AdminPromote(AdminById::decode(payload)?),
+            MsgType::AdminUnsealWithout => {
+                Self::AdminUnsealWithout(AdminUnsealWithout::decode(payload)?)
+            }
             MsgType::AdminOk => Self::AdminOk(AdminOk::decode(payload)?),
             MsgType::AdminPendingOp => Self::AdminPendingOp(AdminPendingOp::decode(payload)?),
             MsgType::AdminStatusInfo => Self::AdminStatusInfo(AdminStatusInfo::decode(payload)?),
@@ -2413,6 +2455,15 @@ mod tests {
             }),
             VaultMsg::AdminRotateMaster(simple),
             VaultMsg::AdminPromote(by_id),
+            VaultMsg::AdminUnsealWithout(AdminUnsealWithout {
+                request_id: RID,
+                counter: 41,
+                issued_at: 1_800_000_000,
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 64],
+                },
+            }),
             VaultMsg::AdminOk(AdminOk {
                 request_id: RID,
                 receipt: vec![5; crate::RECEIPT_LEN],

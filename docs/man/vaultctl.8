@@ -82,6 +82,15 @@ scrub passed (Unix seconds; 0 if none yet), and on a replicated vault
 its role and whether its standby is current.
 .It Cm unseal
 Read one share, in hex, from standard input and submit it.
+.It Cm unseal Fl -without-witnesses
+Approve one unseal of the database the sealed vault holds now (its root
+counter, from
+.Cm status )
+with no rollback witness reachable.
+Two different administrators must approve; then the shares unseal it.
+Once unsealed, the vault checks both approvals against its administrator
+list and halts if either fails, and asks the witnesses again every
+minute: the first to answer with a root this vault did not sign halts it.
 .It Cm put Ar name
 Store a new version of
 .Ar name ,

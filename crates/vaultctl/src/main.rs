@@ -45,7 +45,7 @@ mod signer;
 use proto::vault::{
     AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminAuditTail, AdminById, AdminDelete,
     AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet,
-    AdminPolicyPush, AdminRestore, AdminSimple, Tier, VaultMsg,
+    AdminPolicyPush, AdminRestore, AdminSimple, AdminUnsealWithout, Tier, VaultMsg,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify|restore --allow-rollback COUNTER"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|unseal --without-witnesses|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify|restore --allow-rollback COUNTER"
     );
     ExitCode::from(2)
 }
@@ -247,6 +247,34 @@ fn unseal(c: &Conn) -> Result<(), String> {
     show(reply)
 }
 
+/// This admin's approval of the next unseal with no rollback witness
+/// reachable (N40): for the root counter the sealed vault reports now.
+/// A second admin must approve too; then the shares unseal it.
+fn unseal_without(c: &Conn) -> Result<(), String> {
+    let mut client = connect(c)?;
+    let status =
+        client.call_checked(c, &VaultMsg::AdminStatus(AdminSimple { request_id: rid() }))?;
+    let counter = match status {
+        VaultMsg::AdminStatusInfo(s) if s.sealed => s.counter,
+        VaultMsg::AdminStatusInfo(_) => return Err("the vault is not sealed".into()),
+        other => return show(other),
+    };
+    eprintln!(
+        "approving one unseal of root {counter} with no rollback witness reachable: \
+         if a witness later shows a newer root, the vault halts"
+    );
+    let req = signed(
+        c,
+        VaultMsg::AdminUnsealWithout(AdminUnsealWithout {
+            request_id: rid(),
+            counter,
+            issued_at: now()?,
+            auth: adminseal::unsigned(),
+        }),
+    )?;
+    show(client.call_checked(c, &req)?)
+}
+
 fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_default()
 }
@@ -419,6 +447,9 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         _ if simple(rest).is_some() => simple(rest).ok_or("unreachable")?,
         [cmd, prefix] if cmd == "keygen" => return keygen(prefix).map(Some),
         [cmd] if cmd == "unseal" => return unseal(&c).map(Some),
+        [cmd, flag] if cmd == "unseal" && flag == "--without-witnesses" => {
+            return unseal_without(&c).map(Some);
+        }
         [cmd, n] if cmd == "put" => sealed_put(&c, name(n)?, false)?,
         [cmd, flag, id, n] if cmd == "get" && flag == "--op" => {
             return collect(&c, id, &name(n)?).map(Some);

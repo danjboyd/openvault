@@ -89,6 +89,7 @@ pub fn describe(req: &VaultMsg) -> Described {
         VaultMsg::AdminRekeyShares(_) => op("rekey-shares"),
         VaultMsg::AdminRotateMaster(_) => op("rotate-master"),
         VaultMsg::AdminPromote(_) => op("promote"),
+        VaultMsg::AdminUnsealWithout(_) => op("unseal-without-witnesses"),
         // Server-to-client messages arriving as requests: refused by
         // dispatch, still logged.
         VaultMsg::AttestChallenge(_)

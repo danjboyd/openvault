@@ -240,6 +240,8 @@ pub struct SealedVault<S: Storage = Store> {
     link: Option<Box<dyn crate::replica::Link + Send>>,
     /// When the last scrub passed (0: not yet).
     last_scrub: u64,
+    /// Admins' approvals of an unseal without witnesses (N40).
+    without: Vec<crate::without::Approval>,
 }
 
 /// Shares accepted per keeper start before it refuses more (a restart
@@ -291,6 +293,7 @@ impl<S: Storage> SealedVault<S> {
             standby: false,
             link: None,
             last_scrub: 0,
+            without: Vec::new(),
         })
     }
 
@@ -367,6 +370,54 @@ impl<S: Storage> SealedVault<S> {
     /// The witnesses, to allow one unseal without them (N40).
     pub fn witnesses_mut(&mut self) -> &mut crate::witness::Witnesses {
         &mut self.witnesses
+    }
+
+    /// One admin's `ADMIN_UNSEAL_WITHOUT` (N40): recent, for the root this
+    /// sealed vault holds, signed by an admin certificate from the vault's
+    /// CA. Only a gate: see [`crate::without`]. Returns how many different
+    /// admins now approve.
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] for a stale request or another counter;
+    /// [`ServiceError::AdminAuth`] for a bad signature; store errors.
+    pub fn approve_without(&mut self, req: &proto::vault::VaultMsg, now: u64) -> Result<usize> {
+        let proto::vault::VaultMsg::AdminUnsealWithout(m) = req else {
+            return Err(ServiceError::Policy);
+        };
+        let skew = crate::agents::POLICY_CLOCK_SKEW;
+        if m.issued_at > now.saturating_add(skew) || m.issued_at < now.saturating_sub(skew) {
+            return Err(ServiceError::Policy);
+        }
+        let root = self.storage.root()?.ok_or(ServiceError::NotInitialised)?;
+        root.verify(&self.root_pk)
+            .map_err(|_| ServiceError::Store(StoreError::Corrupt))?;
+        if root.body.counter != m.counter {
+            return Err(ServiceError::Policy);
+        }
+        let ca = self
+            .storage
+            .read_file(KeyFile::CaCert)?
+            .ok_or(ServiceError::NotInitialised)?;
+        let msg = adminseal::request_message(req)?;
+        let name = crate::adminsig::verify(&ca, &m.auth, adminseal::REQUEST_LABEL, &msg, now)
+            .ok_or(ServiceError::AdminAuth)?;
+        let key = crate::adminsig::cert_key(&m.auth.cert_der).ok_or(ServiceError::AdminAuth)?;
+        let n = crate::without::add(
+            &mut self.without,
+            crate::without::Approval {
+                key,
+                name: name.clone(),
+                counter: m.counter,
+                auth: m.auth.clone(),
+                msg,
+            },
+        );
+        eprintln!(
+            "vaultd[keeper]: {name} approves unsealing root {} without witnesses ({n} of {})",
+            m.counter,
+            crate::without::NEEDED
+        );
+        Ok(n)
     }
 
     fn check_witnesses(&mut self, local: &SignedRoot) -> Result<()> {
@@ -464,6 +515,11 @@ impl<S: Storage> SealedVault<S> {
                 return Err(Box::new((self, e.into())));
             }
         };
+        // Two admins' approvals of this very root allow it without
+        // witnesses (N40), checked in full once unsealed.
+        if crate::without::distinct(&self.without, root.body.counter) >= crate::without::NEEDED {
+            self.witnesses.allow_once_without();
+        }
         if let Err(e) = self.check_witnesses(&root) {
             self.shares.reset();
             return Err(Box::new((self, e)));
@@ -484,6 +540,21 @@ impl<S: Storage> SealedVault<S> {
                 v.last_scrub = self.last_scrub;
                 if let Some(link) = self.link {
                     v.set_link(link);
+                }
+                if self.witnesses.used_without() {
+                    let approvals = self
+                        .without
+                        .into_iter()
+                        .filter(|a| a.counter == root.body.counter)
+                        .collect();
+                    v.without = Some(crate::without::Pending {
+                        approvals,
+                        confirmed: false,
+                        witnesses: self.witnesses,
+                        unsealed: root,
+                        since: std::collections::BTreeMap::new(),
+                        next_at: 0,
+                    });
                 }
                 Ok(v)
             }
@@ -543,6 +614,8 @@ pub struct Vault<S: Storage = Store> {
     /// last tried: a failure is retried after [`HOUSEKEEPING_RETRY`]).
     last_backup: u64,
     last_backup_verify: u64,
+    /// Unsealed without witnesses: what is left to check (N40).
+    without: Option<crate::without::Pending>,
 }
 
 /// How often the integrity scrub runs (M6 piece 4).
@@ -576,6 +649,91 @@ impl<S: Storage> Vault<S> {
             last_scrub: 0,
             last_backup: 0,
             last_backup_verify: 0,
+            without: None,
+        }
+    }
+
+    /// A root this vault signed: for the audit log and, after an unseal
+    /// without witnesses, the recheck.
+    fn note_root(&mut self, root: SignedRoot) {
+        if let Some(w) = self.without.as_mut() {
+            w.note(&root);
+        }
+        self.new_roots.push(root);
+    }
+
+    /// After an unseal without witnesses (N40): verify each approval in
+    /// full, against the CA key and the admin allowlist; fewer than two
+    /// listed admins halts the vault. Nothing to do otherwise.
+    ///
+    /// # Errors
+    /// [`ServiceError::AdminAuth`] (the vault is then halted).
+    pub fn confirm_without(&mut self, now: u64) -> Result<()> {
+        let Some(w) = self.without.as_ref().filter(|w| !w.confirmed) else {
+            return Ok(());
+        };
+        let approvals = w.approvals.clone();
+        let mut keys = Vec::new();
+        let mut names = Vec::new();
+        for a in &approvals {
+            // Its time was checked when it came; its certificate must be
+            // valid when it is used.
+            if let Ok(id) = self.verify_admin_id(&a.auth, adminseal::REQUEST_LABEL, &a.msg, now)
+                && !keys.contains(&id.key)
+            {
+                keys.push(id.key);
+                names.push(id.name);
+            }
+        }
+        if keys.len() < crate::without::NEEDED {
+            eprintln!(
+                "vaultd[keeper]: unsealed without witnesses, but fewer than {} listed admins \
+                 approved it: halting",
+                crate::without::NEEDED
+            );
+            self.halted = true;
+            return Err(ServiceError::AdminAuth);
+        }
+        eprintln!(
+            "vaultd[keeper]: unsealed without witnesses, approved by {}",
+            names.join(" and ")
+        );
+        if let Some(w) = self.without.as_mut() {
+            w.confirmed = true;
+        }
+        Ok(())
+    }
+
+    /// After an unseal without witnesses: ask them again, at most every
+    /// [`crate::without::RECHECK_EVERY`]. The first to answer must agree
+    /// with this vault's history, or the vault halts.
+    pub fn witness_recheck_if_due(&mut self, now: u64) {
+        if self.halted {
+            return;
+        }
+        let pk = self.keeper.root_public().clone();
+        let newest = self
+            .ledger
+            .next_counter()
+            .map_or(0, |c| c.saturating_sub(1));
+        let Some(w) = self.without.as_mut().filter(|w| now >= w.next_at) else {
+            return;
+        };
+        w.next_at = now.saturating_add(crate::without::RECHECK_EVERY);
+        let since = &w.since;
+        match w
+            .witnesses
+            .recheck(&w.unsealed, newest, |c| since.get(&c).copied(), &pk)
+        {
+            crate::witness::Recheck::Pending => {}
+            crate::witness::Recheck::Agreed(why) => {
+                eprintln!("vaultd[keeper]: {why}; witnesses back");
+                self.without = None;
+            }
+            crate::witness::Recheck::RolledBack(why) => {
+                eprintln!("vaultd[keeper]: {why}: halting");
+                self.halted = true;
+            }
         }
     }
 
@@ -633,7 +791,7 @@ impl<S: Storage> Vault<S> {
             "vaultd[keeper]: restored backup {counter} (root counter {}) as root counter {next}",
             old.body.counter
         );
-        self.new_roots.push(root);
+        self.note_root(root);
         if let Some(l) = self.link.as_mut() {
             l.current = false;
         }
@@ -948,7 +1106,7 @@ impl<S: Storage> Vault<S> {
             return Err(e.into());
         }
         eprintln!("vaultd[keeper]: promote: committed the old primary's last record");
-        self.new_roots.push(root);
+        self.note_root(root);
         self.ledger.apply(next, counter);
         Ok(())
     }
@@ -1239,7 +1397,7 @@ impl<S: Storage> Vault<S> {
             self.store.commit_root(&root)?;
             crate::failpoint("write.after_commit");
             let replicated = self.standby_root(&root);
-            self.new_roots.push(root);
+            self.note_root(root);
             Ok(replicated)
         })();
         match after_append {

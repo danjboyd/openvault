@@ -2,7 +2,8 @@
 # M6 piece 2 drill (docs/m6-plan.md): a vault restored from an older copy
 # of its data directory must refuse to unseal, because the audit collector
 # (a rollback witness) has seen a newer root; with the collector down it
-# must refuse too (N40); with it back, it unseals. Then a two-admin
+# must refuse too (N40), unless two admins approve (N56); with it back,
+# it unseals. Then a two-admin
 # restore --allow-rollback from a backup bundle rolls back under a newer
 # root, which the witness accepts after a restart (N55).
 #   sh tools/m6-rollback/run.sh target/release
@@ -94,6 +95,17 @@ start_vault
 if unseal 2> unseal.err; then echo "FAIL: unsealed with no witness reachable"; exit 1; fi
 cat unseal.err
 grep -q "no rollback witness" unseal.err || { echo "FAIL: not refused for want of a witness"; exit 1; }
+
+echo "--- collector down, two admins approve: unseals"
+"$B/vaultctl" unseal --without-witnesses
+if unseal 2> unseal.err; then echo "FAIL: one admin's approval was enough"; exit 1; fi
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" unseal --without-witnesses
+unseal
+grep -q "unsealed without witnesses, approved by alice and bob" serve.log \
+    || { echo "FAIL: no approval in the vault's log"; exit 1; }
+"$B/vaultctl" status
+stop_vault
+start_vault
 
 echo "--- collector back: unseals"
 start_collector
