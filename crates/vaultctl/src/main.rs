@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|unseal --without-witnesses|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify|restore --allow-rollback COUNTER"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|unseal --pin|unseal --without-witnesses|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify|restore --allow-rollback COUNTER"
     );
     ExitCode::from(2)
 }
@@ -245,6 +245,26 @@ fn unseal(c: &Conn) -> Result<(), String> {
     let m = adminseal::unseal_message(&k, rid(), &nonce, &share).map_err(|e| e.to_string())?;
     let reply = client.call_checked(c, &VaultMsg::AdminUnseal(m))?;
     show(reply)
+}
+
+/// Unseal with the HSM PIN (`hsm-pin`, M8): read it from standard input
+/// (one line), seal it to the keeper's unseal key, send it.
+fn unseal_pin(c: &Conn) -> Result<(), String> {
+    let k = c.keeper()?;
+    let input = read_stdin()?;
+    let pin = input.strip_suffix(b"\n").unwrap_or(&input);
+    if pin.is_empty() {
+        return Err("no PIN on standard input".into());
+    }
+    let mut client = connect(c)?;
+    let status =
+        client.call_checked(c, &VaultMsg::AdminStatus(AdminSimple { request_id: rid() }))?;
+    let nonce = match status {
+        VaultMsg::AdminStatusInfo(s) if s.sealed => s.unseal_nonce,
+        other => return show(other),
+    };
+    let m = adminseal::unseal_pin_message(&k, rid(), &nonce, pin).map_err(|e| e.to_string())?;
+    show(client.call_checked(c, &VaultMsg::AdminUnseal(m))?)
 }
 
 /// This admin's approval of the next unseal with no rollback witness
@@ -447,6 +467,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         _ if simple(rest).is_some() => simple(rest).ok_or("unreachable")?,
         [cmd, prefix] if cmd == "keygen" => return keygen(prefix).map(Some),
         [cmd] if cmd == "unseal" => return unseal(&c).map(Some),
+        [cmd, flag] if cmd == "unseal" && flag == "--pin" => return unseal_pin(&c).map(Some),
         [cmd, flag] if cmd == "unseal" && flag == "--without-witnesses" => {
             return unseal_without(&c).map(Some);
         }

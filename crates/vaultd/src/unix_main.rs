@@ -56,6 +56,7 @@ struct Opts {
     dev: bool,
     admin_get: bool,
     no_witness: bool,
+    hsm_sim: Option<PathBuf>,
 }
 
 impl Opts {
@@ -66,6 +67,7 @@ impl Opts {
             collector: self.collector.clone(),
             no_witness: self.no_witness,
             node: self.node.clone(),
+            hsm_sim: self.hsm_sim.clone(),
         }
     }
 }
@@ -106,6 +108,7 @@ fn parse(args: &[String]) -> Option<Opts> {
                 o.admins.push((name.to_owned(), PathBuf::from(path)));
             }
             "-o" => o.out = Some(PathBuf::from(val)),
+            "-H" => o.hsm_sim = Some(PathBuf::from(val)),
             "-l" => o.listen = Some(val.clone()),
             "-L" => o.collector = Some(val.clone()),
             "-C" => o
@@ -136,6 +139,37 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The key ceremony: plain, or with a simulated HSM (`-H`, M8,
+/// development only: MK in a file, the PIN from `OPENVAULT_HSM_PIN`).
+fn ceremony(
+    o: &Opts,
+    dir: &std::path::Path,
+    k: u8,
+    n: u8,
+    t: u64,
+) -> Result<(Vec<memlock::LockedBuf>, service::Vault), String> {
+    let Some(path) = &o.hsm_sim else {
+        return service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string());
+    };
+    if !o.dev {
+        return Err("-H (a simulated HSM) needs -D".into());
+    }
+    let pin = zeroize::Zeroizing::new(
+        std::env::var("OPENVAULT_HSM_PIN")
+            .map_err(|_| "init -H needs the PIN in OPENVAULT_HSM_PIN")?
+            .into_bytes(),
+    );
+    let mut sim = vaultd::hsm::Simulated::default();
+    let made = service::initialise_hsm(dir, k, n, t, &o.names, &mut sim, &pin)
+        .map_err(|e| e.to_string())?;
+    sim.save(path)?;
+    eprintln!(
+        "vaultd: WARNING: simulated HSM in {}: development only, MK is in that file",
+        path.display()
+    );
+    Ok(made)
 }
 
 fn init(o: &Opts) -> Result<(), String> {
@@ -181,8 +215,7 @@ fn init(o: &Opts) -> Result<(), String> {
     if !o.standby_names.is_empty() && o.out.is_none() {
         return Err("init -S needs -o: the standby's key and certificate go there".into());
     }
-    let (shares, mut vault) =
-        service::initialise(dir, k, n, t, &o.names).map_err(|e| e.to_string())?;
+    let (shares, mut vault) = ceremony(o, dir, k, n, t)?;
     // The logger's client certificate, for shipping to a collector (N45).
     let lk = vault
         .issue_logger(t)

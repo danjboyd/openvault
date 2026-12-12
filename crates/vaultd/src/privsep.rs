@@ -535,6 +535,12 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
     } else {
         None
     };
+    // A simulated HSM (development only) is read before the sandbox.
+    let hsm = match &o.hsm_sim {
+        Some(p) if dev => Some(crate::hsm::Simulated::load(p)?),
+        Some(_) => return Err("keeper: -H (a simulated HSM) needs -D".into()),
+        None => None,
+    };
     restrict("keeper", dev, confine("keeper", ""))?;
     die_with_parent("keeper")?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
@@ -543,6 +549,9 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
         .allow_admin_get(o.admin_get)
         .with_witnesses(crate::witness::Witnesses::new(witnesses, o.no_witness))
         .with_standby(o.node == Node::Standby);
+    if let Some(h) = hsm {
+        sealed = sealed.with_hsm(Box::new(h));
+    }
     if let Some(r) = replica {
         sealed = sealed.with_link(Box::new(r));
     }
@@ -671,6 +680,9 @@ pub struct ServeOpts {
     pub no_witness: bool,
     /// Replication (M6 piece 3).
     pub node: Node,
+    /// `-H FILE` (with `-D` only): a simulated HSM, for `hsm-pin` unseal
+    /// without a device (M8 drills).
+    pub hsm_sim: Option<std::path::PathBuf>,
 }
 
 /// A vault's part in replication.
@@ -711,6 +723,9 @@ fn keeper_args(o: &ServeOpts, with: &dyn Fn(&[&str]) -> Vec<String>) -> Vec<Stri
     }
     if o.node == Node::Standby {
         keeper_args.push("--standby".to_owned());
+    }
+    if let Some(h) = &o.hsm_sim {
+        keeper_args.extend(["-H".to_owned(), h.display().to_string()]);
     }
     keeper_args
 }

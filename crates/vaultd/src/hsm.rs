@@ -116,6 +116,61 @@ impl Device for Simulated {
     }
 }
 
+const SIM_MAGIC: &[u8; 6] = b"OVSIM1";
+
+impl Simulated {
+    /// Load a simulated device saved by [`Simulated::save`]. DEVELOPMENT
+    /// ONLY (`vaultd -D -H FILE`): the file holds MK in the clear.
+    ///
+    /// # Errors
+    /// I/O errors; a malformed file.
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let b =
+            Zeroizing::new(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let (magic, rest) = b
+            .split_at_checked(SIM_MAGIC.len())
+            .ok_or("simulated HSM file too short")?;
+        if magic != SIM_MAGIC || rest.len() != 64 {
+            return Err(format!("{}: not a simulated HSM", path.display()));
+        }
+        let (h, mk) = rest.split_at(32);
+        let state = SimState {
+            pin_hash: Some(h.try_into().map_err(|_| "bad file")?),
+            mk: Some(Zeroizing::new(mk.to_vec())),
+            failures: 0,
+        };
+        Ok(Self(Arc::new(Mutex::new(state))))
+    }
+
+    /// Save this device (owner-only file). DEVELOPMENT ONLY.
+    ///
+    /// # Errors
+    /// I/O errors; a device with no MK.
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        let s = self.0.lock().map_err(|_| "simulated HSM poisoned")?;
+        let (Some(h), Some(mk)) = (s.pin_hash, s.mk.as_ref()) else {
+            return Err("simulated HSM has no key".into());
+        };
+        let mut b = Zeroizing::new(SIM_MAGIC.to_vec());
+        b.extend_from_slice(&h);
+        b.extend_from_slice(mk);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&b)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
 // ---- keys.hsm ----
 //
 // `magic "OVKH" | version u8 | mk_kcv [32] | probe_len u16 | probe |
