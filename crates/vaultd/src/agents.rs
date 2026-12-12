@@ -601,7 +601,7 @@ impl Agents {
         save(v, &e, now)
     }
 
-    /// Revoke an enrollment (admin, or clone detection). Idempotent.
+    /// Revoke an enrollment (admin). Idempotent.
     ///
     /// # Errors
     /// [`ServiceError::NotFound`] for an unknown ID.
@@ -617,6 +617,30 @@ impl Agents {
         e.state = State::Revoked;
         e.code_hash = [0; 32];
         save(v, &e, now)
+    }
+
+    /// Suspend an active enrollment on the frontend's clone claim (N61):
+    /// tier none until an admin re-approves it with `vaultctl enroll
+    /// approve`. The keeper can't check the claim, so it suspends rather
+    /// than revokes: a compromised frontend can then deny service but not
+    /// destroy enrollments. Returns whether the state changed; any other
+    /// state (pending, waiting, already suspended, revoked) is left alone.
+    ///
+    /// # Errors
+    /// [`ServiceError::NotFound`] for an unknown ID.
+    pub fn suspend<S: Storage>(
+        v: &mut Vault<S>,
+        id: &[u8; 16],
+        now: u64,
+    ) -> Result<bool, ServiceError> {
+        let mut e = load(v, id)?.ok_or(ServiceError::NotFound)?;
+        if e.state != State::Active {
+            return Ok(false);
+        }
+        e.state = State::Suspended;
+        e.review_nonce = crypto::rng::array();
+        save(v, &e, now)?;
+        Ok(true)
     }
 
     /// Handle `ATTEST_RESPONSE`: first enrollment or renewal, with possession

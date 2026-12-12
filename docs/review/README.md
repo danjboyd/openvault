@@ -58,7 +58,8 @@ language, the backup bundle, replication, and the Windows boot log.
   restricted-token split (N48) is not done.
 - Master key rotation is not built.
 - A compromised frontend can claim a clone of any enrolled host, which
-  revokes it (N11.7, N15.1); a denial of service, not a secret leak.
+  suspends it until an admin re-approves it (N61); a denial of service,
+  not a secret leak, and recoverable.
 - macOS (M7) is not built.
 
 ## Out of scope

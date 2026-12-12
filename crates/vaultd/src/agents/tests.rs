@@ -906,3 +906,57 @@ fn policy_process_failure_denies_and_resyncs() {
     assert!(!fetch(&mut b, &mut v));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A clone claim from the frontend suspends the host instead of revoking
+/// it (N61): no certificates or secrets until an admin re-approves, and a
+/// revoked host stays revoked.
+#[test]
+fn clone_claim_suspends_and_admin_reapproval_restores() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let h = Host::new();
+    let id = enroll(&mut a, &mut v, &h, "web01");
+    assert!(matches!(renew(&mut a, &mut v, &h, &id), Attest::Cert(_)));
+
+    assert!(Agents::suspend(&mut v, &id, NOW).unwrap());
+    assert_eq!(load(&mut v, &id).unwrap().unwrap().state, State::Suspended);
+    assert!(
+        !Agents::suspend(&mut v, &id, NOW).unwrap(),
+        "already suspended"
+    );
+    assert!(!matches!(renew(&mut a, &mut v, &h, &id), Attest::Cert(_)));
+    let rid = [7; 16];
+    assert!(matches!(
+        a.fetch(
+            &mut v,
+            &id,
+            &rid,
+            &n("db/password"),
+            None,
+            "billing",
+            "",
+            NOW
+        )
+        .unwrap(),
+        Fetched::Denied
+    ));
+    assert!(
+        a.pending(&mut v, NOW)
+            .unwrap()
+            .iter()
+            .any(|p| p.enrollment_id == id),
+        "listed for review"
+    );
+
+    Admin::new(&mut v).approve(&mut v, &id, &fp(&h)).unwrap();
+    assert!(matches!(renew(&mut a, &mut v, &h, &id), Attest::Cert(_)));
+
+    Agents::revoke(&mut v, &id, NOW).unwrap();
+    assert!(!Agents::suspend(&mut v, &id, NOW).unwrap());
+    assert_eq!(load(&mut v, &id).unwrap().unwrap().state, State::Revoked);
+    assert!(matches!(
+        Agents::suspend(&mut v, &[0xEE; 16], NOW),
+        Err(ServiceError::NotFound)
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}

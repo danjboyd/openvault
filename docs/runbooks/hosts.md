@@ -25,6 +25,25 @@ The host is refused from then on. Then rotate
 every secret the host could read (`vaultctl rotate NAME`), since it may
 have them in memory or in its applications.
 
+## A host suspended as a possible clone
+
+When the vault sees one host's identity keep moving between addresses,
+it suspends that host (audit event `clone-suspend`). The host gets no
+secrets, and its agent stops serving from its cache. Find out whether a
+copy of the host exists, a VM snapshot or a cloned disk:
+
+```sh
+vaultctl audit tail                            # the clone-suspend entry names the host's ID
+vaultctl pending                               # the host is listed again, with its fingerprint
+```
+
+- **No copy found** (a host that moved networks, say): approve it again
+  with `vaultctl enroll approve ID FINGERPRINT HOSTNAME`, then restart
+  its agent (`rcctl restart vault_agent` or `systemctl restart
+  vault-agent`).
+- **A copy exists, or you can't tell:** revoke it as a stolen host
+  (above), rotate what it could read, and enroll the real host afresh.
+
 ## Adding and removing an admin
 
 ```sh

@@ -686,7 +686,7 @@ pub fn serve_keeper<S: Storage, T: Read + Write, L: Read + Write>(
                 let pushes = state.clone_detected(&id, t);
                 logged(audit.event(
                     state,
-                    "clone-revoke",
+                    "clone-suspend",
                     Some(format!("agent:{}", crate::pki::hex16(&id))),
                     t,
                 ))?;

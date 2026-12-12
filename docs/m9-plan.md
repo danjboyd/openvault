@@ -27,10 +27,8 @@ Status 2026-12-11. Done tonight:
    decrypts with the agent's key, and the agent itself under a write-
    restricted token, talking to the broker over a pipe with a fixed
    message set. Needs the Windows VM to build and test.
-3. **Clone claims from the frontend.** `K_CLONE` takes the frontend's
-   word and revokes the host for good. Options: suspend instead of
-   revoke (an admin clears it), or have the agent's second session prove
-   itself to the keeper. A decision for the owner (morning ask).
+3. **Clone claims from the frontend.** Done (N61): a claim suspends the
+   host until an admin re-approves it, rather than revoking it for good.
 4. **Master key rotation**, which also moves an existing vault onto an
    HSM (m8-plan.md): a new MK, a compaction that rewraps every DEK, two
    admins. The compromise runbook waits on it.

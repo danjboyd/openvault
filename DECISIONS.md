@@ -1263,3 +1263,21 @@ behind its seam until the owner decides otherwise.
   is due, so the scrub, the witness recheck and the backups no longer
   wait for a request. `vaultd -D -T SECONDS` shortens the day for drills.
 
+- **N61. A clone claim suspends the host; it doesn't revoke it (M9,
+  2026-12-12; Dan's yes to ask 11901, item 3). A deviation from spec §
+  Moves, clones and revocation.** The frontend sees an enrollment keep
+  moving between addresses (`CLONE_MOVES` in `CLONE_WINDOW`) and tells the
+  keeper (`K_CLONE`). The keeper can't check that claim, so under the
+  spec's "revokes that identity" a compromised frontend could revoke
+  every host for good. Now the claim moves an active host to `Suspended`,
+  the state a failed TPM renewal already uses: no certificates and no
+  secrets (fetches are DENIED even on a certificate still within its
+  hour), listed in `vaultctl pending`, and back to active only by
+  `vaultctl enroll approve` with a fresh review hash. Other states are
+  left alone, so a revoked host stays revoked. Its sessions still get the
+  `REVOKED` push, which purges the agent's cache and stops it serving
+  until it is restarted. That keeps the spec's purge, with no new wire
+  message. The audit event is `clone-suspend`, and the vault still
+  closes every session of that host. An admin who decides the host
+  really was copied revokes it with `vaultctl revoke` and rotates what
+  it could read (runbooks/hosts.md).

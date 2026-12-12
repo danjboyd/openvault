@@ -228,14 +228,16 @@ impl<S: Storage> State<S> {
         }
     }
 
-    /// The frontend saw one enrollment on two live sessions from different
-    /// addresses: revoke it and tell its sessions (spec § Moves, clones).
+    /// The frontend saw one enrollment keep moving between addresses:
+    /// suspend it (N61, not the spec's revoke: the keeper can't check the
+    /// claim) and tell its sessions to purge their caches. The push is the
+    /// `REVOKED` frame, so a current agent stops serving until restarted.
     pub fn clone_detected(&mut self, id: &[u8; 16], now: u64) -> Vec<Push> {
         let Self::Unsealed(v, _) = self else {
             return Vec::new();
         };
-        match Agents::revoke(v, id, now) {
-            Ok(()) => revoked_push(*id).into_iter().collect(),
+        match Agents::suspend(v, id, now) {
+            Ok(_) => revoked_push(*id).into_iter().collect(),
             Err(_) => Vec::new(),
         }
     }
