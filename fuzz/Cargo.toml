@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+openvault-crypto = { path = "../crates/crypto" }
 openvault-proto = { path = "../crates/proto" }
 openvault-vaultd = { path = "../crates/vaultd" }
 
@@ -99,6 +100,13 @@ doc = false
 [[bin]]
 name = "tcglog"
 path = "fuzz_targets/tcglog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repl_apply"
+path = "fuzz_targets/repl_apply.rs"
 test = false
 doc = false
 bench = false
