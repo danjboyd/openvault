@@ -319,7 +319,7 @@ pub fn load(dir: &Path, counter: u64) -> Result<Bundle, StoreError> {
 }
 
 /// The Merkle root over `records`, checked against `root`'s tree.
-fn tree_matches(records: &[Record], root: &SignedRoot) -> Result<(), StoreError> {
+pub(crate) fn tree_matches(records: &[Record], root: &SignedRoot) -> Result<(), StoreError> {
     let mut f = crate::store::merkle::Frontier::new();
     for r in records {
         f.push_record(&r.encode())?;

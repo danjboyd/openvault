@@ -1281,3 +1281,37 @@ behind its seam until the owner decides otherwise.
   closes every session of that host. An admin who decides the host
   really was copied revokes it with `vaultctl revoke` and rotates what
   it could read (runbooks/hosts.md).
+
+- **N62. Recovery onto new hardware: `vaultd recover`, a console
+  ceremony with k shares (M9, 2026-12-12; Dan's yes to ask 11901, item
+  1).** A bundle holds the database, MK and the signing keys sealed
+  under RK, and the public root key and CA certificate. It doesn't hold
+  the machine's keys (TLS, unseal, logger, node; N54), and they stay out:
+  a stolen backup must not let anyone impersonate the vault. `recover -d
+  DIR -b BUNDLE -s NAMES [-A COLLECTOR_LOG] [-o OUTDIR]` reads k shares
+  at the console. The shares must open the bundle's `mk.blob` and
+  `keys.blob`, and those keys must be the root key the bundle's root is
+  signed under, so only the shareholders' own vault comes back. It
+  writes the records under a fresh root signed by the recovered root
+  key. It issues a new TLS certificate from the vault's own CA, a new
+  unseal key (so a new `keeper.pub`, with the same root and admin-seal
+  keys) and new logger and node certificates, as `init` does. Admin and
+  agent certificates keep working, because the CA doesn't change. No new
+  network command.
+  **The rollback witnesses.** The collector holds the whole audit chain
+  in the vault's own file format. `-A` takes a copy of it. The copy is
+  verified under the recovered audit and root keys, refused if its
+  newest root is older than the bundle, and installed as the new log.
+  The new root takes the counter after the newest root in it, and the
+  ceremony appends that root and a `recover` event, both signed. The
+  chain then verifies end to end, the collector sees a newer root and
+  takes the new entries, and the counter is one past the last, as the
+  verifier requires, with no arbitrary jump. Without `-A`, the root is
+  the bundle's counter plus one in a fresh log. A collector that still
+  holds the old chain then refuses it, and the vault won't unseal past
+  it. That fails closed. The operator brings the copy, or starts the
+  collector afresh too when it was lost as well.
+  **An HSM vault** comes back without `keys.hsm`: format-2 records open
+  in software (N58), and the shares unseal it. Moving it onto a new HSM
+  is MK rotation (m9-plan.md). A standby is set up afresh with `-S`.
+  Drill: `tools/m9-recover`.

@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C NAMES] [-S NAMES]]
+//! vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C NAMES] [-S NAMES]]
 //! vaultd serve -d DIR -l ADDR:PORT [-L HOST:PORT | -N] [-R HOST:PORT | --standby] [-g] [-D]
 //! ```
 //!
@@ -24,7 +25,7 @@ use vaultd::service::{self, CA_CERT};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-R STANDBY:PORT | --standby] [-g] [-D]"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-R STANDBY:PORT | --standby] [-g] [-D]"
     );
     ExitCode::from(2)
 }
@@ -58,6 +59,8 @@ struct Opts {
     no_witness: bool,
     hsm_sim: Option<PathBuf>,
     restart_every: Option<u64>,
+    bundle: Option<PathBuf>,
+    audit_log: Option<PathBuf>,
 }
 
 impl Opts {
@@ -112,6 +115,8 @@ fn parse(args: &[String]) -> Option<Opts> {
             "-o" => o.out = Some(PathBuf::from(val)),
             "-H" => o.hsm_sim = Some(PathBuf::from(val)),
             "-T" => o.restart_every = Some(val.parse().ok()?),
+            "-b" => o.bundle = Some(PathBuf::from(val)),
+            "-A" => o.audit_log = Some(PathBuf::from(val)),
             "-l" => o.listen = Some(val.clone()),
             "-L" => o.collector = Some(val.clone()),
             "-C" => o
@@ -175,6 +180,159 @@ fn ceremony(
     Ok(made)
 }
 
+/// The logger's and node certificates in `dir`, and OUTDIR's files
+/// (CA and pinned keys, collector and standby certificates): shared by
+/// `init` and `recover`.
+fn machine_files(
+    o: &Opts,
+    dir: &std::path::Path,
+    vault: &mut service::Vault,
+    t: u64,
+) -> Result<(), String> {
+    if !o.collector_names.is_empty() && o.out.is_none() {
+        return Err("-C needs -o: the collector's key and certificate go there".into());
+    }
+    if !o.standby_names.is_empty() && o.out.is_none() {
+        return Err("-S needs -o: the standby's key and certificate go there".into());
+    }
+    // The logger's client certificate, for shipping to a collector (N45).
+    let lk = vault
+        .issue_logger(t)
+        .map_err(|e| format!("logger certificate: {e}"))?;
+    write_private(&dir.join(service::LOGGER_KEY), &lk.key_pkcs8)?;
+    write_private(&dir.join(service::LOGGER_CERT), &lk.cert_der)?;
+    // With a standby (M6 piece 3): the primary's node certificate, here.
+    if !o.standby_names.is_empty() {
+        let nk = vault
+            .issue_node(t)
+            .map_err(|e| format!("node certificate: {e}"))?;
+        write_private(&dir.join(service::NODE_KEY), &nk.key_pkcs8)?;
+        write_private(&dir.join(service::NODE_CERT), &nk.cert_der)?;
+    }
+    let Some(out) = &o.out else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;
+    for f in [vaultd::adminseal::KEEPER_PUB, vaultd::audit::AUDIT_PUB] {
+        std::fs::copy(dir.join(f), out.join(f)).map_err(|e| e.to_string())?;
+    }
+    if !o.collector_names.is_empty() {
+        let ck = vault
+            .issue_collector(&o.collector_names, t)
+            .map_err(|e| format!("collector certificate: {e}"))?;
+        write_private(&out.join(service::COLLECT_KEY), &ck.key_pkcs8)?;
+        write_private(&out.join(service::COLLECT_CERT), &ck.cert_der)?;
+    }
+    // The standby's server certificate: installed there as its tls.crt
+    // and tls.key (vaultd(8), init -S).
+    if !o.standby_names.is_empty() {
+        let sk = vault
+            .issue_collector(&o.standby_names, t)
+            .map_err(|e| format!("standby certificate: {e}"))?;
+        write_private(&out.join(service::STANDBY_KEY), &sk.key_pkcs8)?;
+        write_private(&out.join(service::STANDBY_CERT), &sk.cert_der)?;
+        // Its own node certificate, for after a takeover (re-seeding).
+        let snk = vault
+            .issue_node(t)
+            .map_err(|e| format!("standby node certificate: {e}"))?;
+        write_private(&out.join(service::STANDBY_NODE_KEY), &snk.key_pkcs8)?;
+        write_private(&out.join(service::STANDBY_NODE_CERT), &snk.cert_der)?;
+    }
+    Ok(())
+}
+
+/// `recover`: rebuild a vault from a backup bundle on a new machine, at
+/// its console, with k shares typed one per line (N62).
+fn recover(o: &Opts) -> Result<(), String> {
+    let (Some(dir), Some(bundle)) = (&o.dir, &o.bundle) else {
+        return Err("recover needs -d and -b".into());
+    };
+    if o.names.is_empty() {
+        return Err("recover needs -s with the server's DNS names or IP addresses".into());
+    }
+    if o.hsm_sim.is_some() || !o.admins.is_empty() || o.k.is_some() || o.n.is_some() {
+        return Err(
+            "recover takes no -H, -a, -k or -n: the admins and shares are the backup's".into(),
+        );
+    }
+    if (!o.collector_names.is_empty() || !o.standby_names.is_empty()) && o.out.is_none() {
+        return Err("-C and -S need -o: their keys and certificates go there".into());
+    }
+    let bytes = std::fs::read(bundle).map_err(|e| format!("{}: {e}", bundle.display()))?;
+    let log = o
+        .audit_log
+        .as_ref()
+        .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+        .transpose()?;
+    // The shares rebuild RK, which opens MK: no core dumps, no swap.
+    privsep::harden("recover", o.dev)?;
+    let mut sealed = vaultd::keeper::Sealed::new();
+    let stdin = std::io::stdin();
+    let mut line = zeroize::Zeroizing::new(String::new());
+    loop {
+        eprint!("share: ");
+        line.clear();
+        if std::io::BufRead::read_line(&mut stdin.lock(), &mut line).map_err(|e| e.to_string())?
+            == 0
+        {
+            return Err("not enough shares".into());
+        }
+        let Some(share) = unhex(line.trim()) else {
+            eprintln!("vaultd: not a share (hex); type it again");
+            continue;
+        };
+        match sealed.submit(&share) {
+            Ok(vaultd::keeper::Progress::Ready) => break,
+            Ok(vaultd::keeper::Progress::NeedMore { have, need }) => {
+                eprintln!("vaultd: {have} of {need} shares");
+            }
+            Err(_) => eprintln!("vaultd: not a valid share; type it again"),
+        }
+    }
+    let t = now();
+    let mut r = vaultd::recover::recover(dir, &bytes, log.as_deref(), &mut sealed, t, &o.names)
+        .map_err(|e| format!("recover: {e}"))?;
+    machine_files(o, dir, &mut r.vault, t)?;
+    println!(
+        "vault recovered in {} from backup root {}, as root {}.",
+        dir.display(),
+        r.from_counter,
+        r.root_counter
+    );
+    if o.audit_log.is_some() {
+        println!(
+            "The audit chain continues: {} entries carried over.",
+            r.audit_entries
+        );
+    } else {
+        println!(
+            "No collector log given: a fresh audit chain. A collector that holds the old one will refuse it."
+        );
+    }
+    println!(
+        "Give admins the new keeper.pub{}; agents and admin certificates are unchanged.",
+        o.out
+            .as_ref()
+            .map(|d| format!(" (in {})", d.display()))
+            .unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Decode a hex share.
+fn unhex(s: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(s.len() / 2));
+    for pair in s.as_bytes().chunks(2) {
+        let txt = core::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(txt, 16).ok()?);
+    }
+    Some(out)
+}
+
 fn init(o: &Opts) -> Result<(), String> {
     let (Some(dir), Some(k), Some(n)) = (&o.dir, o.k, o.n) else {
         return Err("init needs -d, -k and -n".into());
@@ -219,48 +377,8 @@ fn init(o: &Opts) -> Result<(), String> {
         return Err("init -S needs -o: the standby's key and certificate go there".into());
     }
     let (shares, mut vault) = ceremony(o, dir, k, n, t)?;
-    // The logger's client certificate, for shipping to a collector (N45).
-    let lk = vault
-        .issue_logger(t)
-        .map_err(|e| format!("logger certificate: {e}"))?;
-    write_private(&dir.join(service::LOGGER_KEY), &lk.key_pkcs8)?;
-    write_private(&dir.join(service::LOGGER_CERT), &lk.cert_der)?;
-    // With a standby (M6 piece 3): the primary's node certificate, here.
-    if !o.standby_names.is_empty() {
-        let nk = vault
-            .issue_node(t)
-            .map_err(|e| format!("node certificate: {e}"))?;
-        write_private(&dir.join(service::NODE_KEY), &nk.key_pkcs8)?;
-        write_private(&dir.join(service::NODE_CERT), &nk.cert_der)?;
-    }
+    machine_files(o, dir, &mut vault, t)?;
     if let Some(out) = &o.out {
-        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-        std::fs::copy(dir.join(CA_CERT), out.join(CA_CERT)).map_err(|e| e.to_string())?;
-        for f in [vaultd::adminseal::KEEPER_PUB, vaultd::audit::AUDIT_PUB] {
-            std::fs::copy(dir.join(f), out.join(f)).map_err(|e| e.to_string())?;
-        }
-        if !o.collector_names.is_empty() {
-            let ck = vault
-                .issue_collector(&o.collector_names, t)
-                .map_err(|e| format!("collector certificate: {e}"))?;
-            write_private(&out.join(service::COLLECT_KEY), &ck.key_pkcs8)?;
-            write_private(&out.join(service::COLLECT_CERT), &ck.cert_der)?;
-        }
-        // The standby's server certificate: installed there as its
-        // tls.crt and tls.key (vaultd(8), init -S).
-        if !o.standby_names.is_empty() {
-            let sk = vault
-                .issue_collector(&o.standby_names, t)
-                .map_err(|e| format!("standby certificate: {e}"))?;
-            write_private(&out.join(service::STANDBY_KEY), &sk.key_pkcs8)?;
-            write_private(&out.join(service::STANDBY_CERT), &sk.cert_der)?;
-            // Its own node certificate, for after a takeover (re-seeding).
-            let snk = vault
-                .issue_node(t)
-                .map_err(|e| format!("standby node certificate: {e}"))?;
-            write_private(&out.join(service::STANDBY_NODE_KEY), &snk.key_pkcs8)?;
-            write_private(&out.join(service::STANDBY_NODE_CERT), &snk.cert_der)?;
-        }
         let mut listed = Vec::new();
         for (name, spki) in &spkis {
             let cert = vault
@@ -328,6 +446,7 @@ pub(crate) fn main() -> ExitCode {
     };
     let r = match cmd.as_str() {
         "init" => init(&opts),
+        "recover" => recover(&opts),
         "serve" => serve(&opts),
         c => match c.strip_prefix("role:") {
             Some(name) => role(name, &opts),

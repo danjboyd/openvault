@@ -16,6 +16,14 @@
 .Op Fl o Ar outdir Op Fl C Ar name Ns Op , Ns Ar name ... Op Fl S Ar name Ns Op , Ns Ar name ...
 .Op Fl D Fl H Ar file
 .Nm vaultd
+.Cm recover
+.Fl d Ar dir
+.Fl b Ar bundle
+.Fl s Ar name Ns Op , Ns Ar name ...
+.Op Fl A Ar collector-log
+.Op Fl o Ar outdir Op Fl C Ar name Ns Op , Ns Ar name ... Op Fl S Ar name Ns Op , Ns Ar name ...
+.Op Fl D
+.Nm vaultd
 .Cm serve
 .Fl d Ar dir
 .Fl l Ar address : Ns Ar port
@@ -96,6 +104,46 @@ and
 so that once promoted it can replicate to a new standby (the old primary,
 re-seeded from it; see
 .Pa docs/runbooks/standby.md ) .
+.Pp
+.Cm recover
+rebuilds a vault on a new machine from a backup
+.Ar bundle ,
+at its console.
+It reads shares from standard input, one per line in hex, until it holds
+the threshold; they must open the bundle's sealed keys.
+The new
+.Ar dir
+gets the bundle's database under a new root, and new machine keys: a TLS
+certificate for the
+.Fl s
+names from the vault's own CA, a new unseal key, and new logger and node
+certificates.
+Administrators must pin the new
+.Pa keeper.pub ,
+written to
+.Ar outdir
+with
+.Pa ca.crt
+and
+.Pa audit.pub ;
+their certificates and the hosts' keep working, because the CA is the same.
+.Fl A
+takes a copy of the audit collector's log
+.Pq Pa audit/log No in the collector's directory ,
+which is checked under the vault's keys and becomes the new log: the
+chain continues and the new root's counter follows the newest root in
+it, so the collector, a rollback witness, accepts it.
+Without
+.Fl A
+the vault starts a fresh log, and a collector that holds the old one
+refuses it: the vault will not unseal past it.
+Secrets written after the bundle are lost.
+A vault with an HSM comes back without one, unsealed by the shares.
+.Fl C
+and
+.Fl S
+are as for
+.Cm init .
 .Pp
 .Cm serve
 starts sealed and listens on

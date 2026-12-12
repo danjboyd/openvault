@@ -760,7 +760,7 @@ pub const PROMOTE_WINDOW: u64 = 15 * 60;
 const MAX_RECENT: usize = 4096;
 
 impl<S: Storage> Vault<S> {
-    fn new(store: S, keeper: Unsealed, ledger: Ledger) -> Self {
+    pub(crate) fn new(store: S, keeper: Unsealed, ledger: Ledger) -> Self {
         Self {
             store,
             keeper,

@@ -32,9 +32,8 @@ Status 2026-12-11. Done tonight:
 4. **Master key rotation**, which also moves an existing vault onto an
    HSM (m8-plan.md): a new MK, a compaction that rewraps every DEK, two
    admins. The compromise runbook waits on it.
-5. **Restore onto new hardware** and certificates after `init` (a new
-   standby's server certificate): waits on the owner's decision on how
-   keys reach a new machine.
+5. **Restore onto new hardware.** Done (N62): `vaultd recover`, a console
+   ceremony with k shares; drill `tools/m9-recover`.
 6. **Lint the man pages** with mandoc on the next OpenBSD start (tonight's
    edits to vaultd.8 and vaultctl.8 are unlinted).
 7. **Release signing** with signify(1), a key the owner holds.

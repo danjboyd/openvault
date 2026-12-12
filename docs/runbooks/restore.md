@@ -1,19 +1,23 @@
 # Backups and rolling back
 
-Drill: `tools/m6-rollback`, `tools/m6-replicate`.
+Drill: `tools/m6-rollback`, `tools/m6-replicate`, `tools/m9-recover`.
 
 ## Backups
 
-The vault writes a bundle every night to `/var/openvault/backup/`
-(ciphertext, the signed root and its proof; no keys) and checks the
-newest one weekly by restoring it into a scratch directory. By hand:
+The vault writes a bundle every night to `/var/openvault/backup/` and
+checks the newest one weekly by restoring it into a scratch directory.
+A bundle holds the records (values sealed under the master key), the
+signed root, and the master and signing keys sealed under the shares:
+useless without k shares, but keep it private. It holds none of the
+machine's keys (TLS, unseal, logger, node). By hand:
 
 ```sh
 vaultctl backup now
 vaultctl backup verify
 ```
 
-Copy the bundles off the host (the off-host target is not set up yet).
+Copy the bundles off the host. The nightly upload to an off-host bucket
+is being set up; until then, copy them by hand.
 
 ## A disk that was rolled back
 
@@ -39,3 +43,36 @@ installs it under a new, higher counter (so the witnesses accept it),
 and tells every agent to drop what it cached. Secrets written after the
 backup are gone: put them again. The restore is in the audit log and in
 the vault's log (`restored backup 42`).
+
+## Onto new hardware (both nodes lost, or VM to bare metal)
+
+You need the newest bundle, k shareholders at the new machine's
+console, and, if the audit collector survives, a copy of its log
+(`audit/log` in its directory, e.g. `/var/openvault-collect/audit/log`).
+Install vaultd on the new machine, then:
+
+```sh
+vaultd recover -d /var/openvault -b 0000000000000042.ovb -s vault1.example \
+    -A collector-log -o /root/recover-out        # each holder types a share, Enter
+```
+
+It checks that the shares open the bundle, writes the database under a
+new root, and issues new machine keys from the vault's own CA. Then:
+
+1. Give every admin the new `keeper.pub` from `/root/recover-out`. Their
+   certificates still work; with the old `keeper.pub`, unseal is refused.
+2. Start the vault (`rcctl start vaultd` or `systemctl start vaultd`)
+   and unseal with the shares, as usual.
+3. Hosts reconnect on their own: the CA is the same. If the vault's
+   address changed, update their `-H`.
+4. Secrets written after the bundle are gone: put them again.
+5. With a standby: give `recover` `-S vault2.example` too (it issues the
+   standby's certificates, as `init -S` does), then set the standby up
+   afresh as standby.md says.
+
+With `-A`, the audit chain carries on and the collector accepts the
+new vault. Without it the vault starts a fresh log, and a collector that
+still holds the old chain refuses it, so the vault won't unseal. Bring
+the copy, or, if the collector was lost too, start it afresh. A vault
+that had an HSM comes back without one and unseals with the shares.
+
