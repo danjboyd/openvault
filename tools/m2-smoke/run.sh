@@ -157,7 +157,9 @@ $SUDO cat "$W/coll/audit/log" > coll.copy
 $SUDO cat "$W/data/audit/log" > audit.now
 CB=$(wc -c < coll.copy)
 [ "$CB" -ge "$(wc -c < audit.copy)" ] || { echo "FAIL: collector has $CB bytes"; cat collect.log serve.log; exit 1; }
-cmp -n "$CB" coll.copy audit.now || { echo "FAIL: collector's copy differs from the log"; exit 1; }
+# (No cmp -n on OpenBSD: compare the log's first CB bytes.)
+dd if=audit.now of=audit.prefix bs="$((CB + 0))" count=1 2>/dev/null
+cmp coll.copy audit.prefix || { echo "FAIL: collector's copy differs from the log"; exit 1; }
 "$B/vaultctl" audit check coll.copy | tee coll.out
 grep -q "^ok:" coll.out || { echo "FAIL: audit check of the collector's copy"; exit 1; }
 echo "collector holds $CB bytes, the same entries"

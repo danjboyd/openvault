@@ -175,6 +175,14 @@ impl<S: Storage> State<S> {
         }
     }
 
+    /// The keeper had no request for a while: run what is due (scrub,
+    /// witness recheck, backups). `true` when the daily restart is due
+    /// (N60): the keeper then exits and the parent restarts the set.
+    pub fn tick(&mut self, now: u64) -> bool {
+        self.scrub_if_due(now);
+        matches!(self, Self::Unsealed(v, _) if v.restart_due(now))
+    }
+
     /// Handle one request from `who`; returns the reply and any pushes.
     pub fn dispatch(&mut self, who: &Principal, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
         self.scrub_if_due(now);
@@ -739,6 +747,7 @@ impl<S: Storage> State<S> {
                     *self = Self::Halted;
                     return err(rid, ErrorCode::DENIED);
                 }
+                v.schedule_restart(now);
                 *self = Self::Unsealed(v, agents);
                 self.status(rid)
             }

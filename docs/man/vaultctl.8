@@ -82,6 +82,12 @@ scrub passed (Unix seconds; 0 if none yet), and on a replicated vault
 its role and whether its standby is current.
 .It Cm unseal
 Read one share, in hex, from standard input and submit it.
+.It Cm unseal Fl -pin
+On a vault with an HSM, read the HSM PIN (one line) from standard input
+and send it sealed to the keeper's unseal key.
+The keeper opens a session on the HSM with it; the master key stays in
+the HSM.
+A wrong PIN is refused and counted by the HSM.
 .It Cm unseal Fl -without-witnesses
 Approve one unseal of the database the sealed vault holds now (its root
 counter, from

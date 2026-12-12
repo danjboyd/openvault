@@ -66,6 +66,8 @@ fn roles(o: &ServeOpts) -> Vec<&'static str> {
     }
     r
 }
+/// How often an idle keeper wakes to run what is due (seconds).
+const KEEPER_TICK: u64 = 60;
 /// Pause before restarting the process set.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -541,6 +543,11 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
         Some(_) => return Err("keeper: -H (a simulated HSM) needs -D".into()),
         None => None,
     };
+    let restart_every = match o.restart_every {
+        Some(t) if dev => t,
+        Some(_) => return Err("keeper: -T needs -D".into()),
+        None => crate::service::RESTART_EVERY,
+    };
     restrict("keeper", dev, confine("keeper", ""))?;
     die_with_parent("keeper")?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
@@ -548,7 +555,8 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
         .map_err(|e| format!("keeper: {e}"))?
         .allow_admin_get(o.admin_get)
         .with_witnesses(crate::witness::Witnesses::new(witnesses, o.no_witness))
-        .with_standby(o.node == Node::Standby);
+        .with_standby(o.node == Node::Standby)
+        .restart_every(restart_every);
     if let Some(h) = hsm {
         sealed = sealed.with_hsm(Box::new(h));
     }
@@ -562,7 +570,12 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
         crate::audit::recorder::Recorder::open(crate::audit::chan::LoggerClient::new(logger))
             .map_err(|e| format!("keeper: {e}"))?;
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
-    serve_keeper(&mut chan, &mut state, &mut audit, now)
+    // Idle, the keeper wakes every minute (sooner under -T) for what is
+    // due: scrub, witness recheck, backups, the daily restart.
+    let tick = Duration::from_secs(restart_every.clamp(1, KEEPER_TICK));
+    let input = std::io::stdin();
+    let wait = || sandbox::wait_readable(&input, tick);
+    serve_keeper(&mut chan, &mut state, &mut audit, now, wait)
         .map_err(|e| format!("keeper channel: {e}"))?;
     if state.is_halted() {
         // Fail closed; the parent restarts the set, sealed.
@@ -683,6 +696,9 @@ pub struct ServeOpts {
     /// `-H FILE` (with `-D` only): a simulated HSM, for `hsm-pin` unseal
     /// without a device (M8 drills).
     pub hsm_sim: Option<std::path::PathBuf>,
+    /// `-T SECONDS` (with `-D` only): restart this long after unseal
+    /// instead of daily (N60; drills).
+    pub restart_every: Option<u64>,
 }
 
 /// A vault's part in replication.
@@ -726,6 +742,9 @@ fn keeper_args(o: &ServeOpts, with: &dyn Fn(&[&str]) -> Vec<String>) -> Vec<Stri
     }
     if let Some(h) = &o.hsm_sim {
         keeper_args.extend(["-H".to_owned(), h.display().to_string()]);
+    }
+    if let Some(t) = o.restart_every {
+        keeper_args.extend(["-T".to_owned(), t.to_string()]);
     }
     keeper_args
 }

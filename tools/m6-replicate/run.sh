@@ -19,7 +19,7 @@ SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 DEV=; [ "${SMOKE_DEV:-0}" = 1 ] && DEV=-D
 cd "$W"
 
-stop() { # data dir
+stop_node() { # data dir (not "stop": an alias in ksh)
     $SUDO pkill -TERM -f "vaultd serve -d $W/$1 " 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         pgrep -f "vaultd (serve|role [a-z]+) -d $W/$1( |\$)" >/dev/null || return 0
@@ -29,8 +29,8 @@ stop() { # data dir
 cleanup() {
     rc=$?
     set +e
-    stop data
-    stop sdata
+    stop_node data
+    stop_node sdata
     if [ "$rc" != 0 ]; then echo "--- primary.log"; cat primary.log; echo "--- standby.log"; cat standby.log; fi
     if [ -n "${SMOKE_KEEP:-}" ]; then echo "kept $W"; else $SUDO rm -rf "$W"; fi
     exit $rc
@@ -83,7 +83,7 @@ grep -q "role=standby" sst.out || { echo "FAIL: the standby doesn't say so"; exi
 grep -q "counter=$pc " sst.out || grep -q "counter=$pc\$" sst.out || { echo "FAIL: the standby isn't at the primary's counter $pc"; exit 1; }
 
 echo "--- standby down: refused, and the primary keeps serving"
-stop sdata
+stop_node sdata
 if printf 'x' | "$B/vaultctl" put app/c 2> put.err; then echo "FAIL: a write with no standby"; exit 1; fi
 cat put.err
 "$B/vaultctl" status | tee st.out
@@ -101,8 +101,8 @@ if OPENVAULT_ADDR=127.0.0.1:$SPORT OPENVAULT_NAME=127.0.0.1 "$B/vaultctl" list 2
 cat ls.err
 grep -q "not available" ls.err || { echo "FAIL: the standby refused for another reason"; exit 1; }
 
-stop data
-stop sdata
+stop_node data
+stop_node sdata
 $SUDO cmp data/root sdata/root || { echo "FAIL: the standby's root differs"; exit 1; }
 echo "both at root $($SUDO od -An -tx1 -N8 data/root | tr -d ' ')..."
 
@@ -119,7 +119,7 @@ LOAD=$!
 sleep 3
 $SUDO pkill -KILL -f "vaultd (serve|role [a-z]+) -d $W/data( |\$)" || true
 wait $LOAD || true
-stop data
+stop_node data
 echo "$(wc -l < confirmed) writes confirmed before the kill"
 [ -s confirmed ] || { echo "FAIL: no write confirmed before the kill"; exit 1; }
 
@@ -144,8 +144,8 @@ start_primary
 unseal
 if printf 'x' | "$B/vaultctl" put app/split 2> split.err; then echo "FAIL: the old primary wrote after the takeover"; exit 1; fi
 cat split.err
-stop data
-stop sdata
+stop_node data
+stop_node sdata
 echo "--- restarted with --standby by mistake, the new primary stays primary"
 start_standby
 grep -q "was promoted" standby.log || { echo "FAIL: the promoted vault took --standby"; exit 1; }

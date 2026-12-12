@@ -266,6 +266,8 @@ pub struct SealedVault<S: Storage = Store> {
     storage: S,
     shares: Sealed,
     admin_get: bool,
+    /// Seconds from unseal to the daily restart (N60).
+    restart_every: u64,
     unseal_key: AgentKemSecret,
     unseal_nonce: [u8; 16],
     /// Request IDs of shares already opened this start: a share is used
@@ -327,6 +329,7 @@ impl<S: Storage> SealedVault<S> {
             storage,
             shares: Sealed::new(),
             admin_get: false,
+            restart_every: RESTART_EVERY,
             unseal_key,
             unseal_nonce: crypto::rng::array(),
             used_rids: Vec::new(),
@@ -529,6 +532,14 @@ impl<S: Storage> SealedVault<S> {
         self
     }
 
+    /// Seconds from unseal to the daily restart; [`RESTART_EVERY`] unless
+    /// a drill shortens it (`vaultd -D -T`).
+    #[must_use]
+    pub fn restart_every(mut self, secs: u64) -> Self {
+        self.restart_every = secs.max(1);
+        self
+    }
+
     /// Give back the verified store (the store process serves it).
     #[must_use]
     pub fn into_storage(self) -> S {
@@ -630,6 +641,7 @@ impl<S: Storage> SealedVault<S> {
                 let mut v = Vault::new(self.storage, keeper, ledger);
                 v.admin_get = self.admin_get;
                 v.standby = self.standby;
+                v.restart_every = self.restart_every;
                 v.last_scrub = self.last_scrub;
                 if let Some(link) = self.link {
                     v.set_link(link);
@@ -716,7 +728,15 @@ pub struct Vault<S: Storage = Store> {
     last_backup_verify: u64,
     /// Unsealed without witnesses: what is left to check (N40).
     without: Option<crate::without::Pending>,
+    /// Seconds from unseal to the daily restart, and when it is due
+    /// (N60; `None`: this vault does not restart daily).
+    restart_every: u64,
+    restart_at: Option<u64>,
 }
+
+/// How long an HSM vault serves before the whole process set restarts
+/// and re-reads its state from disk (spec § Integrity; N53, N60).
+pub const RESTART_EVERY: u64 = 24 * 60 * 60;
 
 /// How often the integrity scrub runs (M6 piece 4).
 pub const SCRUB_EVERY: u64 = 24 * 60 * 60;
@@ -750,7 +770,25 @@ impl<S: Storage> Vault<S> {
             last_backup: 0,
             last_backup_verify: 0,
             without: None,
+            restart_every: RESTART_EVERY,
+            restart_at: None,
         }
+    }
+
+    /// Just unsealed at `now`: schedule the daily restart (N60). Only a
+    /// vault with an HSM restarts daily, since one PIN unseals it again;
+    /// a quorum-only vault or a standby does not (spec decision 3:
+    /// quorum is for recovery, MK rotation and the standby).
+    pub fn schedule_restart(&mut self, now: u64) {
+        self.restart_at = (self.keeper.record_format() == crypto::record::FORMAT_HSM
+            && !self.standby)
+            .then(|| now.saturating_add(self.restart_every));
+    }
+
+    /// Whether the daily restart is due.
+    #[must_use]
+    pub fn restart_due(&self, now: u64) -> bool {
+        self.restart_at.is_some_and(|t| now >= t)
     }
 
     /// Whether MK is held only by the HSM (unsealed by PIN, M8).

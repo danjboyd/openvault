@@ -149,5 +149,35 @@ fn the_pin_comes_sealed_to_the_keeper_and_unseals_over_the_admin_protocol() {
     let m = pin_msg(nonce(&st), PIN);
     assert!(matches!(st.handle("alice", m, NOW), VaultMsg::AdminStatusInfo(s) if !s.sealed));
     assert!(st.vault_mut().unwrap().mk_in_hsm());
+    // The daily restart (N60): due a day after the unseal, not before.
+    let day = crate::service::RESTART_EVERY;
+    assert!(!st.tick(NOW + day - 1));
+    assert!(st.tick(NOW + day));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_vault_without_an_hsm_does_not_restart_daily() {
+    use crate::admin::State;
+    use crate::agents::Agents;
+    use proto::vault::VaultMsg;
+    let d = dir();
+    let (shares, v) = service::initialise(&d, 2, 3, NOW - 10, &["v.test".into()]).unwrap();
+    drop(v);
+    let kp = crate::adminseal::KeeperPub::load(&d).unwrap();
+    let mut st = State::Sealed(SealedVault::open(&d).unwrap(), Agents::new());
+    for s in &shares[..2] {
+        let State::Sealed(sv, _) = &st else { panic!() };
+        let m = crate::adminseal::unseal_message(
+            &kp,
+            crypto::rng::array(),
+            &sv.unseal_nonce(),
+            s.as_slice(),
+        )
+        .unwrap();
+        st.handle("alice", VaultMsg::AdminUnseal(m), NOW);
+    }
+    assert!(st.is_unsealed());
+    assert!(!st.tick(NOW + 10 * crate::service::RESTART_EVERY));
     std::fs::remove_dir_all(&d).unwrap();
 }

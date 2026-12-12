@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_vault() {
-    $SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -N -D -H $W/hsm.sim >> $W/serve.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -N -D -H $W/hsm.sim ${EXTRA:-} >> $W/serve.log 2>&1 < /dev/null &"
     sleep 2
 }
 unseal_shares() {
@@ -73,4 +73,23 @@ unseal_shares
 grep -q "^app/a.2$" list.out || { echo "FAIL: quorum unseal lost a version"; exit 1; }
 printf 'three' | "$B/vaultctl" rotate app/a
 "$B/vaultctl" status
+stop_vault
+
+echo "--- the daily restart (shortened to 6 s with -T): sealed again, the PIN unseals"
+EXTRA="-T 6" start_vault
+echo 0001-drill-pin | "$B/vaultctl" unseal --pin
+sealed=
+i=0
+while [ $i -lt 30 ]; do
+    i=$((i + 1))
+    sleep 1
+    if "$B/vaultctl" status 2>/dev/null | grep -q '^sealed'; then sealed=1; break; fi
+done
+[ -n "$sealed" ] || { echo "FAIL: no restart after -T 6"; exit 1; }
+grep -q "restarting all children" serve.log || { echo "FAIL: the parent did not restart the set"; exit 1; }
+echo 0001-drill-pin | "$B/vaultctl" unseal --pin
+"$B/vaultctl" list app/ | tee list.out
+grep -q "^app/a.3$" list.out || { echo "FAIL: lost a version across the restart"; exit 1; }
+"$B/vaultctl" audit tail 50 | grep -q "daily-restart" || { echo "FAIL: no daily-restart in the audit log"; exit 1; }
+"$B/vaultctl" audit verify
 echo "m8-hsm: PASS"

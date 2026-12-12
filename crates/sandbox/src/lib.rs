@@ -414,6 +414,30 @@ pub fn pass_fds(
     Ok(())
 }
 
+/// Wait up to `timeout` for `fd` to have input (or be closed). `false`
+/// when the time ran out or a signal came; `true` otherwise, also on a
+/// `poll` error, so the caller's next read reports it. Allowed under
+/// `pledge("stdio")` and the seccomp base set.
+#[cfg(unix)]
+#[must_use]
+pub fn wait_readable(fd: &impl std::os::fd::AsRawFd, timeout: core::time::Duration) -> bool {
+    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, count 1; poll writes only its revents.
+    let n = unsafe { libc::poll(&raw mut p, 1, ms) };
+    if n == 0 {
+        return false;
+    }
+    if n < 0 {
+        return std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted;
+    }
+    true
+}
+
 /// Take ownership of extra descriptor `fd` (3, 4, …; see [`pass_fds`]);
 /// marks it close-on-exec. Succeeds once per descriptor per process.
 ///

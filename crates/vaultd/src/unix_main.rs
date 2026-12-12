@@ -57,6 +57,7 @@ struct Opts {
     admin_get: bool,
     no_witness: bool,
     hsm_sim: Option<PathBuf>,
+    restart_every: Option<u64>,
 }
 
 impl Opts {
@@ -68,6 +69,7 @@ impl Opts {
             no_witness: self.no_witness,
             node: self.node.clone(),
             hsm_sim: self.hsm_sim.clone(),
+            restart_every: self.restart_every,
         }
     }
 }
@@ -109,6 +111,7 @@ fn parse(args: &[String]) -> Option<Opts> {
             }
             "-o" => o.out = Some(PathBuf::from(val)),
             "-H" => o.hsm_sim = Some(PathBuf::from(val)),
+            "-T" => o.restart_every = Some(val.parse().ok()?),
             "-l" => o.listen = Some(val.clone()),
             "-L" => o.collector = Some(val.clone()),
             "-C" => o

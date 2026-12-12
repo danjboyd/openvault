@@ -626,15 +626,33 @@ fn reply_frame(reply: &VaultMsg) -> Result<Zeroizing<Vec<u8>>, IpcError> {
 /// [`IpcError::Io`] when the audit log can't be written: the reply is then
 /// withheld, the keeper exits and the parent restarts the set sealed.
 /// Returns `Ok` after reporting a halt, so the caller exits and the parent
-/// restarts.
+/// restarts; also when the daily restart is due (N60).
+///
+/// `wait` waits a while for the next request: `false` if none came, and
+/// the keeper then runs what is due ([`State::tick`]), so an idle vault
+/// still scrubs, rechecks its witnesses and restarts on time.
 pub fn serve_keeper<S: Storage, T: Read + Write, L: Read + Write>(
     chan: &mut Channel<T>,
     state: &mut State<S>,
     audit: &mut Recorder<L>,
     now: impl Fn() -> u64,
+    mut wait: impl FnMut() -> bool,
 ) -> Result<(), IpcError> {
     let logged = |r: Result<(), crate::audit::chan::LogError>| r.map_err(|_| IpcError::Io);
-    while let Some((op, body)) = chan.recv()? {
+    loop {
+        while !wait() {
+            let t = now();
+            if state.tick(t) {
+                logged(audit.event(state, "daily-restart", None, t))?;
+                return Ok(());
+            }
+            if state.is_halted() {
+                return Ok(());
+            }
+        }
+        let Some((op, body)) = chan.recv()? else {
+            return Ok(());
+        };
         let mut r = Reader::new(&body);
         let (frame, pushes) = match op {
             K_REQ => {
@@ -681,8 +699,13 @@ pub fn serve_keeper<S: Storage, T: Read + Write, L: Read + Write>(
             chan.send(K_HALTED, &[])?;
             return Ok(());
         }
+        // A busy vault restarts on time too, between requests.
+        let t = now();
+        if state.tick(t) {
+            logged(audit.event(state, "daily-restart", None, t))?;
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// The frontend's handle on the keeper.
@@ -844,7 +867,13 @@ mod tests {
             let mut state =
                 State::Sealed(SealedVault::open(&d).unwrap(), crate::agents::Agents::new());
             let mut rec = Recorder::open(crate::audit::chan::LoggerClient::new(k_log)).unwrap();
-            serve_keeper(&mut Channel::new(k_front), &mut state, &mut rec, || 7)
+            serve_keeper(
+                &mut Channel::new(k_front),
+                &mut state,
+                &mut rec,
+                || 7,
+                || true,
+            )
         });
         let req = VaultMsg::AdminStatus(proto::vault::AdminSimple {
             request_id: [9; 16],

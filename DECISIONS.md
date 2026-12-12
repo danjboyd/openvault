@@ -1247,3 +1247,19 @@ behind its seam until the owner decides otherwise.
   probe. A wrong PIN is DENIED and the device counts it. The shares still
   unseal the same vault (MK sealed under RK; format 2 in software). Built
   against `hsm::Simulated`; the YubiHSM 2 back end waits for a device.
+
+- **N60. The daily restart: an HSM vault's whole set, 24 hours after
+  each unseal (M8, 2026-12-11; Dan's answer C to ask 11876, N53).** The
+  keeper, 24 hours after an unseal, writes `daily-restart` to the audit
+  log and exits; the parent restarts the whole set, sealed, and it
+  re-reads everything from disk (spec § Detection). The vault then
+  waits for the PIN (spec decision 3). Counted from the unseal, not the
+  start, so the restart comes about when an operator was there the day
+  before, not at the hour a crash last restarted the set. Only a vault
+  with an HSM restarts daily: a quorum-only vault or a standby would
+  need k admins every day, which decision 3 keeps for recovery, MK
+  rotation and the standby. An idle keeper now wakes every minute
+  (`poll` on its channel, allowed under `pledge("stdio")`) to run what
+  is due, so the scrub, the witness recheck and the backups no longer
+  wait for a request. `vaultd -D -T SECONDS` shortens the day for drills.
+

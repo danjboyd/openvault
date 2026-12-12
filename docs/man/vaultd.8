@@ -14,6 +14,7 @@
 .Fl s Ar name Ns Op , Ns Ar name ...
 .Op Fl a Ar admin Ns = Ns Ar spki ...
 .Op Fl o Ar outdir Op Fl C Ar name Ns Op , Ns Ar name ... Op Fl S Ar name Ns Op , Ns Ar name ...
+.Op Fl D Fl H Ar file
 .Nm vaultd
 .Cm serve
 .Fl d Ar dir
@@ -21,6 +22,8 @@
 .Op Fl L Ar host : Ns Ar port | Fl N
 .Op Fl R Ar host : Ns Ar port | Fl -standby
 .Op Fl Dg
+.Op Fl H Ar file
+.Op Fl T Ar seconds
 .Sh DESCRIPTION
 .Nm
 stores secrets sealed under a master key that exists only in memory after a
@@ -117,6 +120,28 @@ is given.
 .It Fl D
 Development: run without memory locking or a sandbox where they are not
 available, with a warning.
+.It Fl H Ar file
+With
+.Fl D
+only: use a simulated HSM kept in
+.Ar file .
+.Cm init Fl H
+puts the master key into it behind the PIN in the environment variable
+.Ev OPENVAULT_HSM_PIN
+and writes
+.Pa keys.hsm ;
+.Cm serve Fl H
+lets
+.Nm vaultctl Cm unseal Fl -pin
+unseal with that PIN.
+The shares still unseal the same vault.
+The file holds the master key in the clear: for drills and development,
+never for a vault with real secrets.
+A YubiHSM 2 replaces it when one is available.
+.It Fl T Ar seconds
+With
+.Fl D
+only: restart this many seconds after an unseal instead of daily (drills).
 .It Fl g
 Allow administrators to read secret values
 .Pq break-glass ;
