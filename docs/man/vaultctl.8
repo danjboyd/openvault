@@ -77,7 +77,9 @@ for
 .Xr vaultd 8
 .Cm init .
 .It Cm status
-Show whether the vault is sealed, and its record counter.
+Show whether the vault is sealed, its record counter, when its last
+scrub passed (Unix seconds; 0 if none yet), and on a replicated vault
+its role and whether its standby is current.
 .It Cm unseal
 Read one share, in hex, from standard input and submit it.
 .It Cm put Ar name

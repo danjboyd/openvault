@@ -192,6 +192,13 @@ impl Ledger {
         Ok(())
     }
 
+    /// The committed tree: its size and Merkle root, as the keeper holds
+    /// them.
+    #[must_use]
+    pub fn tree(&self) -> (u64, Hash) {
+        (self.frontier.size(), self.frontier.root())
+    }
+
     /// Whether the keeper knows a committed record for this name and version.
     #[must_use]
     pub fn has(&self, name: &SecretName, version: u64) -> bool {

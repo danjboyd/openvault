@@ -238,6 +238,8 @@ pub struct SealedVault<S: Storage = Store> {
     standby: bool,
     /// A primary's link to its standby, handed to the vault at unseal.
     link: Option<Box<dyn crate::replica::Link + Send>>,
+    /// When the last scrub passed (0: not yet).
+    last_scrub: u64,
 }
 
 /// Shares accepted per keeper start before it refuses more (a restart
@@ -288,7 +290,28 @@ impl<S: Storage> SealedVault<S> {
             witnesses: crate::witness::Witnesses::none_needed(),
             standby: false,
             link: None,
+            last_scrub: 0,
         })
+    }
+
+    /// When the last scrub passed (0: not yet).
+    #[must_use]
+    pub const fn last_scrub(&self) -> u64 {
+        self.last_scrub
+    }
+
+    /// The sealed scrub: the store's part only (no key to check the inner
+    /// AEAD tags with). See [`Vault::scrub`].
+    ///
+    /// # Errors
+    /// The failure; the caller halts.
+    pub fn scrub(&mut self, now: u64) -> Result<()> {
+        if let Err(e) = self.storage.scrub() {
+            eprintln!("vaultd[keeper]: scrub failed, halting: {e}");
+            return Err(e.into());
+        }
+        self.last_scrub = now;
+        Ok(())
     }
 
     /// Run as a standby (M6 piece 3): apply the primary's replication;
@@ -458,6 +481,7 @@ impl<S: Storage> SealedVault<S> {
                 let mut v = Vault::new(self.storage, keeper, ledger);
                 v.admin_get = self.admin_get;
                 v.standby = self.standby;
+                v.last_scrub = self.last_scrub;
                 if let Some(link) = self.link {
                     v.set_link(link);
                 }
@@ -513,7 +537,12 @@ pub struct Vault<S: Storage = Store> {
     link: Option<crate::replica::Linked>,
     /// A standby's first promote vote: the admin's key and when (N44).
     promote_vote: Option<([u8; 32], u64)>,
+    /// When the last scrub passed (Unix seconds; 0: not yet).
+    last_scrub: u64,
 }
+
+/// How often the integrity scrub runs (M6 piece 4).
+pub const SCRUB_EVERY: u64 = 24 * 60 * 60;
 
 /// How long a first promote vote waits for the second admin's.
 pub const PROMOTE_WINDOW: u64 = 15 * 60;
@@ -534,6 +563,57 @@ impl<S: Storage> Vault<S> {
             standby: false,
             link: None,
             promote_vote: None,
+            last_scrub: 0,
+        }
+    }
+
+    /// When the last scrub passed (0: not yet).
+    #[must_use]
+    pub const fn last_scrub(&self) -> u64 {
+        self.last_scrub
+    }
+
+    /// The integrity scrub (M6 piece 4): the store re-reads everything
+    /// from disk against what it holds and the signed root; then every
+    /// committed record must be the one the keeper's ledger committed,
+    /// and every sealed value must decrypt (its inner AEAD tag). Any
+    /// failure halts the vault: nothing is repaired in memory.
+    ///
+    /// # Errors
+    /// The failure, after halting.
+    pub fn scrub(&mut self, now: u64) -> Result<()> {
+        self.live()?;
+        let r = (|| -> Result<()> {
+            self.store.scrub()?;
+            let (size, merkle) = self.ledger.tree();
+            let root = self.store.root()?;
+            let corrupt = || ServiceError::Store(StoreError::Corrupt);
+            if root.as_ref().map_or(0, |r| r.body.tree_size) != size
+                || root
+                    .as_ref()
+                    .is_some_and(|r| !crypto::ct_eq(&r.body.merkle_root, &merkle))
+            {
+                return Err(corrupt());
+            }
+            for i in 0..size {
+                let rec = self.store.record(i)?;
+                self.ledger.verify(rec.name(), rec.version(), &rec)?;
+                if let Some(sealed) = rec.sealed() {
+                    drop(self.keeper.open_record(&rec.aad(), &sealed)?);
+                }
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => {
+                self.last_scrub = now;
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("vaultd[keeper]: scrub failed, halting: {e}");
+                self.halted = true;
+                Err(e)
+            }
         }
     }
 

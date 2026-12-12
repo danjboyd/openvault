@@ -681,6 +681,57 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The integrity scrub (M6 piece 4): re-read the snapshot, the log and
+    /// the signed root from disk, and check that every committed record
+    /// on disk is byte for byte the one held in memory, that the root
+    /// file is the one held (and verifies), and that the Merkle root over
+    /// the records read back is the signed one. Reads only.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] on any mismatch; [`StoreError::Io`].
+    pub fn scrub(&self) -> Result<(), StoreError> {
+        let corrupt = Err(StoreError::Corrupt);
+        if self.failed {
+            return corrupt;
+        }
+        let root = load_root(&self.dir, &self.root_pk)?;
+        if root != self.root {
+            return corrupt;
+        }
+        let size = root
+            .as_ref()
+            .map_or(Ok(0), |r| to_usize(r.body.tree_size))?;
+        let (mut disk, snap_frontier) = snapshot::read(&self.dir)?.unwrap_or_default();
+        let snap_len = disk.len();
+        let log_bytes = fsutil::read_opt(&self.dir.join(log::LOG_FILE))?.unwrap_or_default();
+        let scan = log::scan(&log_bytes)?;
+        // Log entries the snapshot already holds (a compaction cut short)
+        // were checked at open; take the rest.
+        let skip = to_usize(to_u64(snap_len)?.saturating_sub(scan.base))?;
+        disk.extend(scan.entries.into_iter().skip(skip).map(|e| e.record));
+        let (Some(on_disk), Some(held)) = (disk.get(..size), self.records.get(..size)) else {
+            return corrupt;
+        };
+        if on_disk
+            .iter()
+            .zip(held)
+            .any(|(d, m)| d.encode() != m.encode())
+        {
+            return corrupt;
+        }
+        // A snapshot holds only committed records.
+        if snap_len > size {
+            return corrupt;
+        }
+        let frontier = rebuild(on_disk, snap_len, &snap_frontier)?;
+        match &root {
+            Some(r) if !crypto::ct_eq(&frontier.root(), &r.body.merkle_root) => corrupt,
+            _ => Ok(()),
+        }
+    }
+}
+
 fn load_root(dir: &Path, pk: &DualPublicKey) -> Result<Option<SignedRoot>, StoreError> {
     let Some(bytes) = fsutil::read_opt(&dir.join(ROOT_FILE))? else {
         return Ok(None);

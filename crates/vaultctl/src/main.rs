@@ -276,9 +276,10 @@ fn show(reply: VaultMsg) -> Result<(), String> {
     match reply {
         VaultMsg::AdminOk(_) => println!("ok"),
         VaultMsg::AdminStatusInfo(s) => println!(
-            "{} counter={}{}{}",
+            "{} counter={} last_scrub={}{}{}",
             if s.sealed { "sealed" } else { "unsealed" },
             s.counter,
+            s.last_scrub,
             if s.role == proto::vault::NodeRole::Standby {
                 " role=standby"
             } else {

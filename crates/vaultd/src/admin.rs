@@ -43,7 +43,8 @@ pub enum State<S: Storage = Store> {
     Unsealed(Vault<S>, Agents),
     /// Transitional placeholder while ownership moves; never observed.
     Poisoned,
-    /// A sealed standby whose store failed: it restarts (sealed).
+    /// A sealed vault whose store failed (a standby's replication, or the
+    /// scrub): it serves only status, and restarts (sealed).
     Halted,
 }
 
@@ -114,9 +115,7 @@ impl<S: Storage> State<S> {
         match self {
             Self::Sealed(sv, _) => sv.is_standby(),
             Self::Unsealed(v, _) => v.is_standby(),
-            Self::Poisoned => false,
-            // Only a standby halts this way; it serves nothing either way.
-            Self::Halted => true,
+            Self::Poisoned | Self::Halted => false,
         }
     }
 
@@ -148,8 +147,30 @@ impl<S: Storage> State<S> {
         }
     }
 
+    /// Run the integrity scrub if one is due (every [`service::SCRUB_EVERY`];
+    /// the first at the first request after start). A failure halts.
+    fn scrub_if_due(&mut self, now: u64) {
+        let due = |last: u64| last == 0 || now.saturating_sub(last) >= crate::service::SCRUB_EVERY;
+        match self {
+            Self::Unsealed(v, _) if !v.is_halted() && due(v.last_scrub()) => {
+                // A failure halts the vault; the error is logged there.
+                let _ = v.scrub(now);
+            }
+            Self::Sealed(sv, _) if due(sv.last_scrub()) => {
+                if sv.scrub(now).is_err() {
+                    *self = Self::Halted;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Handle one request from `who`; returns the reply and any pushes.
     pub fn dispatch(&mut self, who: &Principal, req: VaultMsg, now: u64) -> (VaultMsg, Vec<Push>) {
+        self.scrub_if_due(now);
+        if matches!(self, Self::Halted) && !matches!(req, VaultMsg::AdminStatus(_)) {
+            return (err(*req.request_id(), ErrorCode::UNAVAILABLE), Vec::new());
+        }
         if matches!(who, Principal::Node) {
             if crate::replica::is_repl_msg(&req) {
                 return (self.replicate(&req), Vec::new());
@@ -602,12 +623,17 @@ impl<S: Storage> State<S> {
             ),
             Self::Poisoned | Self::Halted => (true, 0, [0; 16], None),
         };
+        let last_scrub = match self {
+            Self::Unsealed(v, _) => v.last_scrub(),
+            Self::Sealed(sv, _) => sv.last_scrub(),
+            Self::Poisoned | Self::Halted => 0,
+        };
         VaultMsg::AdminStatusInfo(AdminStatusInfo {
             request_id,
             sealed,
             role,
             counter,
-            last_scrub: 0,
+            last_scrub,
             unseal_nonce,
             receipt: Vec::new(),
             standby_current,
@@ -1281,6 +1307,75 @@ mod tests {
         assert!(
             matches!(st.handle("alice", backup, 5), VaultMsg::Error(e) if e.code == ErrorCode::UNAVAILABLE)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_scrub_runs_daily_and_a_flipped_bit_halts_the_vault() {
+        let dir = tmp();
+        let (_shares, mut vault) =
+            service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+        let name = SecretName::new("app/db").unwrap();
+        vault.put(&name, b"one", [0; 32], 1).unwrap();
+        vault.put(&name, b"two", [0; 32], 2).unwrap();
+        let mut st = State::Unsealed(vault, Agents::new());
+        let status = |st: &mut State, t: u64| match st
+            .dispatch(
+                &Principal::Admin {
+                    name: "x".into(),
+                    cert: [0; 32],
+                },
+                VaultMsg::AdminStatus(AdminSimple {
+                    request_id: crypto::rng::array(),
+                }),
+                t,
+            )
+            .0
+        {
+            VaultMsg::AdminStatusInfo(i) => Some(i.last_scrub),
+            // A halted vault answers with an error.
+            _ => None,
+        };
+        // The first request scrubs; the next only after a day.
+        let t0 = 1_000;
+        assert_eq!(status(&mut st, t0), Some(t0));
+        assert_eq!(status(&mut st, t0 + service::SCRUB_EVERY - 1), Some(t0));
+        // A bit flips on disk under the running vault: the next scrub
+        // halts it.
+        let log = dir.join(crate::store::log::LOG_FILE);
+        let mut b = std::fs::read(&log).unwrap();
+        let at = b.len() - 3;
+        b[at] ^= 0x01;
+        std::fs::write(&log, &b).unwrap();
+        assert!(!st.is_halted());
+        status(&mut st, t0 + service::SCRUB_EVERY);
+        assert!(st.is_halted());
+        drop(st);
+        // Sealed (the store verified at open, then damaged): the same.
+        b[at] ^= 0x01;
+        std::fs::write(&log, &b).unwrap();
+        let sv = SealedVault::open(&dir).unwrap();
+        let mut st = State::Sealed(sv, Agents::new());
+        assert_eq!(status(&mut st, t0), Some(t0));
+        b[at] ^= 0x01;
+        std::fs::write(&log, &b).unwrap();
+        status(&mut st, t0 + service::SCRUB_EVERY);
+        assert!(st.is_halted());
+        // Halted, it serves status only.
+        let rid = [9; 16];
+        let (reply, _) = st.dispatch(
+            &Principal::Admin {
+                name: "x".into(),
+                cert: [0; 32],
+            },
+            VaultMsg::AdminList(proto::vault::AdminList {
+                request_id: rid,
+                prefix: String::new(),
+                after: None,
+            }),
+            t0 + service::SCRUB_EVERY + 1,
+        );
+        assert!(matches!(reply, VaultMsg::Error(e) if e.code == ErrorCode::UNAVAILABLE));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

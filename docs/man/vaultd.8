@@ -173,6 +173,16 @@ rollback protection by a forgotten flag.
 For a single test node.
 .El
 .Pp
+At its first request after starting, and then at the first request after
+each 24 hours, the vault scrubs its database: the store re-reads every
+record, the snapshot and the signed root from disk and checks them
+against what it holds and the root key, and, unsealed, the keeper checks
+every record against its own ledger and decrypts every value.
+Any mismatch halts the vault, which restarts sealed; nothing is repaired
+in memory.
+.Nm vaultctl Cm status
+shows when the last scrub passed.
+.Pp
 Hosts enroll and fetch secrets through
 .Xr vault-agent 8 ;
 what each may read is set by

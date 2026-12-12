@@ -642,3 +642,37 @@ fn a_standby_drops_a_pending_record_the_primary_never_signed() {
     assert_ne!(s.root().cloned(), root);
     assert_eq!(s.latest(&name("c")), Some(&rec));
 }
+
+#[test]
+fn scrub_passes_a_sound_store_and_catches_any_flipped_bit() {
+    let d = TempDir::new();
+    let k = DualSigningKey::generate().unwrap();
+    let mut s = populated(&d.0, &k);
+    s.scrub().unwrap();
+    // Compacted, then a write on top, then one pending: still sound.
+    s.compact().unwrap();
+    s.scrub().unwrap();
+    put(&mut s, &k, &value("c", 1, b"after"));
+    s.append(&value("d", 1, b"pending")).unwrap();
+    s.scrub().unwrap();
+    s.discard_pending().unwrap();
+    // A bit flipped anywhere in a committed log entry or the snapshot or
+    // the root file, under the running store, is caught.
+    for file in [log::LOG_FILE, snapshot::SNAPSHOT_FILE, ROOT_FILE] {
+        let path = d.0.join(file);
+        let good = fs::read(&path).unwrap();
+        let start = if file == log::LOG_FILE {
+            usize::try_from(log::HEADER_LEN).unwrap() + 4
+        } else {
+            0
+        };
+        for at in [start, usize::midpoint(start, good.len()), good.len() - 1] {
+            let mut bad = good.clone();
+            bad[at] ^= 0x10;
+            fs::write(&path, &bad).unwrap();
+            assert!(s.scrub().is_err(), "{file} byte {at}");
+        }
+        fs::write(&path, &good).unwrap();
+        s.scrub().unwrap();
+    }
+}

@@ -1122,3 +1122,18 @@ behind its seam until the owner decides otherwise.
   bounds its connect (5 s) and each read and write (15 s), and fails
   fast for 2 s after a failure, so an unreachable standby can't hold
   the keeper for minutes per write.
+
+- **N53. The scrub runs at requests, not on a timer (M6, 2026-12-11).**
+  The spec's 24-hour scrub runs in the keeper at the first request after
+  start and then at the first request after each 24 hours: the keeper
+  wakes only for requests, and a timer thread there would be new
+  machinery for the same effect, since monitoring polls `status` (which
+  is a request). The store's part re-reads the snapshot, log and root
+  from disk and checks them byte for byte against memory and the root
+  key; the keeper's checks each record against its ledger and decrypts
+  every value. A failure halts (sealed or not); the restart then fails
+  at open on the same damage, so the vault stays down until an operator
+  restores. The scrub of a large vault blocks the request that triggers
+  it. Not done yet: the spec's 24-hour child restarts (the keeper's
+  means resealing daily under quorum-only unseal; to be put to Dan
+  before it is turned on).

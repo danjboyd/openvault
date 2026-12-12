@@ -183,6 +183,13 @@ pub trait Storage {
     fn catch_up_finish(&mut self) -> Result<(), StoreError> {
         Err(StoreError::Invalid)
     }
+    /// See [`Store::scrub`].
+    ///
+    /// # Errors
+    /// Store errors.
+    fn scrub(&mut self) -> Result<(), StoreError> {
+        Err(StoreError::Invalid)
+    }
 }
 
 impl Storage for Store {
@@ -197,6 +204,9 @@ impl Storage for Store {
     }
     fn discard_pending(&mut self) -> Result<(), StoreError> {
         Self::discard_pending(self)
+    }
+    fn scrub(&mut self) -> Result<(), StoreError> {
+        Self::scrub(self)
     }
     fn mark_promoted(&mut self) -> Result<(), StoreError> {
         fsutil::replace(self.dir(), PROMOTED, b"promoted\n")
