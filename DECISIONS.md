@@ -1342,5 +1342,7 @@ behind its seam until the owner decides otherwise.
   a layer of encryption here would be inventing crypto. Needs curl
   (`pkg_add curl` on OpenBSD). Drill: `tools/m9-upload` (a local
   write-only PUT server in place of the bucket), and one real upload to
-  the bucket from the OpenBSD build VM on 2026-12-12 (listing refused
-  with the URL).
+  the bucket from the OpenBSD build VM on 2026-12-12 (seen by devops;
+  the URL is AnyObjectWrite, so no reads or listing). The retention lock
+  was set the same day and takes effect 2026-12-26 (OCI's 14-day delay);
+  until then the rule is enforced but editable.
