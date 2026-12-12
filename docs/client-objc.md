@@ -10,6 +10,10 @@ Foundation too (not yet tested: M7).
     cargo build --release -p openvault-client-ffi
     OPENVAULT_LIBDIR=$PWD/target/release sh crates/client-objc/build.sh out/
 
+On Linux the library's SONAME is `libvaultclient.so.0`: from a cargo
+build, add the link an install would make,
+`ln -s libvaultclient.so target/release/libvaultclient.so.0`.
+
 This makes `out/libvclient.so`. Link your program with `-fobjc-arc
 -fblocks`, `gnustep-config --objc-flags --base-libs`, `-ldispatch` and
 `-lvclient`.

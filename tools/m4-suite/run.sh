@@ -65,6 +65,12 @@ until grep -q '^ready' "$work/agent.out" 2>/dev/null; do
 done
 export OPENVAULT_AGENT_SOCKET="$sock" OPENVAULT_CASES="$cases"
 export OPENVAULT_LIBDIR="$target/release"
+# On Linux the library's SONAME is libvaultclient.so.0 (client-ffi's
+# build.rs): what an install provides, and what a program linked against
+# it looks for at run time.
+if readelf -d "$OPENVAULT_LIBDIR/libvaultclient.so" 2>/dev/null | grep -q 'SONAME.*libvaultclient\.so\.0'; then
+	ln -sf libvaultclient.so "$OPENVAULT_LIBDIR/libvaultclient.so.0"
+fi
 
 ran=1
 skipped=

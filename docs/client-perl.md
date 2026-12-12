@@ -47,5 +47,9 @@ cd crates/client-perl
 OPENVAULT_LIBDIR=$PWD/../../target/release perl Makefile.PL && make && make install
 ```
 
+On Linux the library's SONAME is `libvaultclient.so.0`: from a cargo
+build, add the link an install would make,
+`ln -s libvaultclient.so target/release/libvaultclient.so.0`.
+
 The module is linked with an rpath to `OPENVAULT_LIBDIR`; install
 `libvaultclient.so` there (or in the system library path) on the target.

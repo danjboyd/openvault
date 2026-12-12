@@ -59,17 +59,44 @@ control() { # package destroot depends description...
 	} > "$d/DEBIAN/control"
 }
 
+# Depends from what the binaries really link (dpkg-shlibdeps' job, done
+# with the shlibs files of the release we build on): each NEEDED library
+# maps to its package and minimum version. Built on Debian 13, the
+# packages are for Debian 13.
+shlibdeps() { # binaries...
+	for lib in $(for b in "$@"; do readelf -d "$b"; done |
+	    sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u); do
+		dep $lib
+	done | sort -u | paste -sd, - | sed 's/,/, /g'
+}
+dep() { # libNAME.so.N: "package (>= version)" from the shlibs files
+	name=${1%%.so.*} soversion=${1##*.so.}
+	case $1 in ld-linux*) return ;; esac
+	line=$(cat /var/lib/dpkg/info/*.shlibs 2>/dev/null |
+	    awk -v n="$name" -v v="$soversion" '$1 == n && $2 == v { $1 = ""; $2 = ""; print; exit }')
+	[ -n "$line" ] || { echo "build-deb: no shlibs entry for $1" >&2; exit 1; }
+	echo "$line" | sed 's/^ *//'
+}
+
 # openvault-agent
 a=$work/agent
 install -d -m 0755 "$a/usr/sbin" "$a/usr/lib" "$a/usr/include" "$a/lib/systemd/system"
 install -m 0755 "$rel/vault-agent" "$a/usr/sbin/vault-agent"
-install -m 0644 "$rel/libvaultclient.so" "$a/usr/lib/libvaultclient.so"
+# Installed under its SONAME (set by crates/client-ffi/build.rs), with
+# the unversioned name for linking (-lvaultclient) and the bindings.
+soname=$(readelf -d "$rel/libvaultclient.so" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+[ "$soname" = libvaultclient.so.0 ] || { echo "build-deb: libvaultclient.so has SONAME '$soname'" >&2; exit 1; }
+install -m 0644 "$rel/libvaultclient.so" "$a/usr/lib/$soname"
+ln -s "$soname" "$a/usr/lib/libvaultclient.so"
 install -m 0644 "$root/crates/client-ffi/include/vaultclient.h" "$a/usr/include/vaultclient.h"
 install -m 0644 "$root/packaging/linux/vault-agent.service" "$a/lib/systemd/system/vault-agent.service"
 man vault-agent 8 "$a"
 man vaultclient 3 "$a"
 doc openvault-agent "$a"
-control openvault-agent "$a" "libc6, adduser" \
+# The TCTI loader opens the device TCTI at run time (/dev/tpmrm0): a
+# dependency readelf can't see.
+tcti=$(dep libtss2-tcti-device.so.0)
+control openvault-agent "$a" "$(shlibdeps "$rel/vault-agent" "$rel/libvaultclient.so"), $tcti, adduser" \
     "OpenVault host agent and client library" \
     "vault-agent fetches secrets from an OpenVault server for the" \
     "applications on this host, caches them in locked memory, and serves" \
@@ -104,7 +131,7 @@ install -d -m 0755 "$c/usr/bin"
 install -m 0755 "$rel/vaultctl" "$c/usr/bin/vaultctl"
 man vaultctl 8 "$c"
 doc openvault-vaultctl "$c"
-control openvault-vaultctl "$c" "libc6" \
+control openvault-vaultctl "$c" "$(shlibdeps "$rel/vaultctl")" \
     "OpenVault administration tool" \
     "vaultctl unseals and administers an OpenVault server: secrets, hosts," \
     "policy, admins, backups and the audit log."
