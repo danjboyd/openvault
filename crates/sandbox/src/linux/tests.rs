@@ -109,6 +109,24 @@ fn run_case(case: &str) -> i32 {
             unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
             9
         }
+        "inet-raw" => {
+            pledge("stdio inet").unwrap();
+            // TCP and UDP, with the flags std uses, pass...
+            for kind in [
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            ] {
+                // SAFETY: a plain syscall with valid arguments; the test is whether the filter lets it through.
+                if unsafe { libc::socket(libc::AF_INET, kind, 0) } < 0 {
+                    return 2;
+                }
+            }
+            // ... a raw socket does not (it would fail anyway without
+            // CAP_NET_RAW; the filter must kill before that).
+            // SAFETY: as above.
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP) };
+            9
+        }
         "getpw-dns" => {
             pledge("stdio inet dns unix getpw").unwrap();
             // Reads the passwd file, may ask the kernel for addresses, but
@@ -178,6 +196,11 @@ fn rpath_reads_but_does_not_write() {
 #[test]
 fn inet_is_not_unix() {
     assert!(killed(run("inet-unix", None)));
+}
+
+#[test]
+fn inet_is_tcp_and_udp_only() {
+    assert!(killed(run("inet-raw", None)));
 }
 
 #[test]

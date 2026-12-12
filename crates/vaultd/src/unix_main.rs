@@ -254,6 +254,12 @@ fn init(o: &Opts) -> Result<(), String> {
                 .map_err(|e| format!("standby certificate: {e}"))?;
             write_private(&out.join(service::STANDBY_KEY), &sk.key_pkcs8)?;
             write_private(&out.join(service::STANDBY_CERT), &sk.cert_der)?;
+            // Its own node certificate, for after a takeover (re-seeding).
+            let snk = vault
+                .issue_node(t)
+                .map_err(|e| format!("standby node certificate: {e}"))?;
+            write_private(&out.join(service::STANDBY_NODE_KEY), &snk.key_pkcs8)?;
+            write_private(&out.join(service::STANDBY_NODE_CERT), &snk.cert_der)?;
         }
         let mut listed = Vec::new();
         for (name, spki) in &spkis {
@@ -284,6 +290,10 @@ fn serve(o: &Opts) -> Result<(), String> {
     let (Some(dir), Some(listen)) = (&o.dir, &o.listen) else {
         return Err("serve needs -d and -l".into());
     };
+    // Refused here, not only in the keeper (which would crash-loop).
+    if !o.dev && (o.hsm_sim.is_some() || o.restart_every.is_some()) {
+        return Err("-H and -T are for development only: they need -D".into());
+    }
     privsep::run_parent(dir, listen, &o.serve())
 }
 

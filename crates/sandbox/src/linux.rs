@@ -412,8 +412,19 @@ fn rules_for(promises: &[&str]) -> Result<Vec<Rule>, Error> {
         );
     }
     if inet {
-        allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_INET))], &mut r);
-        allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_INET6))], &mut r);
+        // TCP and UDP sockets only: not SOCK_RAW or SOCK_PACKET, which
+        // a root child could use to sniff or spoof the host's traffic.
+        for family in [AF_INET, AF_INET6] {
+            for kind in [SOCK_STREAM, SOCK_DGRAM] {
+                for flags in [0, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_CLOEXEC | SOCK_NONBLOCK] {
+                    allow_if(
+                        SYS_socket,
+                        &[Cond::Eq32(0, u(family)), Cond::Eq32(1, u(kind | flags))],
+                        &mut r,
+                    );
+                }
+            }
+        }
     }
     if dns {
         // getaddrinfo asks the kernel for local addresses (AI_ADDRCONFIG).

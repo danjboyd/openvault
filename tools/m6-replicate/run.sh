@@ -53,7 +53,7 @@ unseal() {
 
 "$B/vaultctl" keygen alice >/dev/null
 "$B/vaultctl" keygen bob >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" -S 127.0.0.1 > init.out
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost,127.0.0.1 -a alice=alice.spki -a bob=bob.spki -o "$W/out" -S 127.0.0.1 > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
@@ -149,4 +149,29 @@ stop_node sdata
 echo "--- restarted with --standby by mistake, the new primary stays primary"
 start_standby
 grep -q "was promoted" standby.log || { echo "FAIL: the promoted vault took --standby"; exit 1; }
+stop_node sdata
+
+echo "--- re-seed (docs/runbooks/standby.md): the old primary becomes the new one's standby"
+# The new primary takes its own node certificate, from init -S.
+$SUDO cp out/standby-node.crt sdata/node.crt
+$SUDO cp out/standby-node.key sdata/node.key
+# The old primary's data is discarded (it may hold writes nobody
+# confirmed); it starts again from a copy of the new primary's, with
+# its own server certificate, no node key and no "promoted" marker.
+$SUDO mv data data.old
+$SUDO cp -a sdata data
+$SUDO rm -f data/node.crt data/node.key data/promoted
+$SUDO cp data.old/tls.crt data.old/tls.key data/
+$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -N --standby $DEV >> $W/reseed-standby.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $B/vaultd serve -d $W/sdata -l 127.0.0.1:$SPORT -N -R 127.0.0.1:$PORT $DEV >> $W/reseed-primary.log 2>&1 < /dev/null &"
+sleep 2
+export OPENVAULT_ADDR=127.0.0.1:$SPORT OPENVAULT_NAME=127.0.0.1
+unseal
+printf 'reseeded' | "$B/vaultctl" put app/reseeded
+"$B/vaultctl" status | tee st.out
+grep -q "standby=current" st.out || { echo "FAIL: the re-seeded standby is not current"; cat reseed-primary.log reseed-standby.log; exit 1; }
+stop_node sdata
+stop_node data
+$SUDO cmp data/root sdata/root || { echo "FAIL: the re-seeded standby's root differs"; exit 1; }
+echo "re-seeded standby at the new primary's root"
 echo "m6-replicate: PASS"

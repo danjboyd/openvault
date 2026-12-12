@@ -52,6 +52,12 @@ pub const NODE_KEY: &str = "node.key";
 pub const STANDBY_CERT: &str = "standby.crt";
 /// See [`STANDBY_CERT`].
 pub const STANDBY_KEY: &str = "standby.key";
+/// The standby's own node certificate and key, written to `init -o`: the
+/// operator installs them as the standby's `node.crt` and `node.key`, so
+/// once promoted it can replicate to a new standby (re-seeding).
+pub const STANDBY_NODE_CERT: &str = "standby-node.crt";
+/// See [`STANDBY_NODE_CERT`].
+pub const STANDBY_NODE_KEY: &str = "standby-node.key";
 /// The logger's key (PKCS#8, unencrypted, 0600, like [`TLS_KEY`]).
 pub const LOGGER_KEY: &str = "logger.key";
 /// The collector's server certificate, in `vaultd init -o`'s output.
@@ -1637,8 +1643,13 @@ impl<S: Storage> Vault<S> {
         if !self.ledger.has(name, v) {
             return Err(ServiceError::NotFound);
         }
-        // A tombstone version reads as not found.
-        let rec = self.store.get(name, v)?.ok_or(ServiceError::NotFound)?;
+        // The ledger holds this version: a store that says it has no such
+        // record is lying or damaged, not "not found" (a tombstone is a
+        // record, and reads as not found below).
+        let rec = self
+            .store
+            .get(name, v)?
+            .ok_or(ServiceError::Store(StoreError::Corrupt))?;
         // The store is a separate process: the record must be exactly the
         // one the keeper committed (the AAD alone would not catch an older
         // version or another name's record).

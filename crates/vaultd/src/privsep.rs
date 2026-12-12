@@ -2,8 +2,9 @@
 //!
 //! `vaultd serve` is the parent. It binds the listening socket, creates four
 //! socketpairs and re-executes itself once per role, passing each child its
-//! channels as stdin and stdout, and the keeper two more as descriptors 3
-//! and 4 (`sandbox::pass_fds`):
+//! channels as stdin and stdout, and the keeper more as descriptors 3 to 5
+//! (attest, policy, logger), and 6 with a standby (the replica;
+//! `sandbox::pass_fds`):
 //!
 //! | role     | stdin                 | stdout            | restrictions ([`confine`]) |
 //! | -------- | --------------------- | ----------------- | ---------------------- |
@@ -66,6 +67,8 @@ fn roles(o: &ServeOpts) -> Vec<&'static str> {
     }
     r
 }
+/// How long the rest of a frame may take once its first byte came.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often an idle keeper wakes to run what is due (seconds).
 const KEEPER_TICK: u64 = 60;
 /// Pause before restarting the process set.
@@ -548,6 +551,14 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
         Some(_) => return Err("keeper: -T needs -D".into()),
         None => crate::service::RESTART_EVERY,
     };
+    // The frontend's channel, set up before the sandbox: once a frame
+    // starts, the rest must follow within FRAME_TIMEOUT, or the keeper
+    // exits and the set restarts sealed (a stalled frame would otherwise
+    // hold off the scrub, the witness recheck and the daily restart).
+    let front = UnixStream::from(stdin_fd()?);
+    front
+        .set_read_timeout(Some(FRAME_TIMEOUT))
+        .map_err(|e| format!("keeper: channel timeout: {e}"))?;
     restrict("keeper", dev, confine("keeper", ""))?;
     die_with_parent("keeper")?;
     let store = StoreClient::new(UnixStream::from(stdout_fd()?));
@@ -569,7 +580,7 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
     let mut audit =
         crate::audit::recorder::Recorder::open(crate::audit::chan::LoggerClient::new(logger))
             .map_err(|e| format!("keeper: {e}"))?;
-    let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
+    let mut chan = Channel::new(front);
     // Idle, the keeper wakes every minute (sooner under -T) for what is
     // due: scrub, witness recheck, backups, the daily restart.
     let tick = Duration::from_secs(restart_every.clamp(1, KEEPER_TICK));

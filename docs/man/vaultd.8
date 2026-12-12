@@ -83,6 +83,19 @@ the node key), and install the standby key and certificate there as
 .Pa tls.key
 and
 .Pa tls.crt .
+The standby's own node certificate is in
+.Ar outdir
+as
+.Pa standby-node.key
+and
+.Pa standby-node.crt :
+install them there as
+.Pa node.key
+and
+.Pa node.crt ,
+so that once promoted it can replicate to a new standby (the old primary,
+re-seeded from it; see
+.Pa docs/runbooks/standby.md ) .
 .Pp
 .Cm serve
 starts sealed and listens on
