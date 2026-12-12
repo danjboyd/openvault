@@ -216,6 +216,15 @@ seven).
 Restore the newest bundle into a scratch directory and check it there:
 its signed root under this vault's root key, and every record against
 the root's Merkle tree (the vault also does this each week).
+.It Cm restore Fl -allow-rollback Ar counter
+Ask to restore the database from the backup bundle with this root
+counter: a rollback, which loses every write since.
+A second administrator must approve it
+.Pq Cm approve .
+The vault signs the bundle's records under a new root with a higher
+counter, so its rollback witnesses accept it, and tells agents to drop
+every secret they cached (version numbers may be issued again).
+A standby must then be seeded again from this vault.
 .It Cm audit check Ar log
 Check a copy of the audit log offline, with only
 .Pa keeper.pub

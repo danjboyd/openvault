@@ -2,7 +2,9 @@
 # M6 piece 2 drill (docs/m6-plan.md): a vault restored from an older copy
 # of its data directory must refuse to unseal, because the audit collector
 # (a rollback witness) has seen a newer root; with the collector down it
-# must refuse too (N40); with it back, it unseals.
+# must refuse too (N40); with it back, it unseals. Then a two-admin
+# restore --allow-rollback from a backup bundle rolls back under a newer
+# root, which the witness accepts after a restart (N55).
 #   sh tools/m6-rollback/run.sh target/release
 # Needs root (doas or sudo) for memory locking. SMOKE_DEV=1 adds -D.
 set -eu
@@ -53,7 +55,8 @@ unseal() {
 }
 
 "$B/vaultctl" keygen alice >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -o "$W/out" -C 127.0.0.1 > init.out
+"$B/vaultctl" keygen bob >/dev/null
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" -C 127.0.0.1 > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
@@ -95,5 +98,31 @@ grep -q "no rollback witness" unseal.err || { echo "FAIL: not refused for want o
 echo "--- collector back: unseals"
 start_collector
 unseal
+"$B/vaultctl" status
+
+echo "--- restore --allow-rollback from a bundle: two admins, a newer root"
+"$B/vaultctl" backup now
+"$B/vaultctl" backup verify
+C=$($SUDO ls data/backup | tail -1 | sed 's/\.ovb$//; s/^0*//')
+printf 'three' | "$B/vaultctl" rotate app/a
+before=$("$B/vaultctl" status | sed 's/.*counter=\([0-9]*\).*/\1/')
+"$B/vaultctl" restore --allow-rollback "$C" > op.out
+OP=$(awk '$1=="op"{print $2}' op.out)
+[ -n "$OP" ] || { cat op.out; echo "FAIL: no pending restore"; exit 1; }
+if "$B/vaultctl" approve -y "$OP"; then echo "FAIL: the requester approved their own restore"; exit 1; fi
+OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$B/vaultctl" approve -y "$OP"
+# app/a: one, two at the backup (rotated to three since): back to 2.
+"$B/vaultctl" list app/ | tee list.out
+grep -q "^app/a.2$" list.out || { echo "FAIL: not rolled back to the bundle"; exit 1; }
+after=$("$B/vaultctl" status | sed 's/.*counter=\([0-9]*\).*/\1/')
+[ "$after" -gt "$before" ] || { echo "FAIL: counter $after not above $before"; exit 1; }
+grep -q "restored backup $C" serve.log || { echo "FAIL: no restore in the vault's log"; exit 1; }
+printf 'four' | "$B/vaultctl" rotate app/a
+sleep 2   # the logger ships the new root
+stop_vault
+start_vault
+unseal
+"$B/vaultctl" list app/ | tee list.out
+grep -q "^app/a.3$" list.out || { echo "FAIL: lost after restart"; exit 1; }
 "$B/vaultctl" status
 echo "m6-rollback: PASS"

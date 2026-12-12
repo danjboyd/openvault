@@ -300,5 +300,130 @@ pub fn restore_into(dir: &Path, b: &Bundle) -> Result<(), StoreError> {
     fsutil::sync_dir(dir)
 }
 
+/// A restore in progress: written before the database is replaced, and
+/// removed after; [`finish`] completes one cut short.
+pub const RESTORE_FILE: &str = "restore";
+
+/// The bundle with this root counter, from the spool.
+///
+/// # Errors
+/// [`StoreError::NotFound`]; [`StoreError::Corrupt`] for a damaged one.
+pub fn load(dir: &Path, counter: u64) -> Result<Bundle, StoreError> {
+    let bytes = fsutil::read_opt(&dir.join(BACKUP_DIR).join(file_name(counter)))?
+        .ok_or(StoreError::NotFound)?;
+    let b = Bundle::decode(&bytes)?;
+    if b.root.body.counter != counter {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(b)
+}
+
+/// The Merkle root over `records`, checked against `root`'s tree.
+fn tree_matches(records: &[Record], root: &SignedRoot) -> Result<(), StoreError> {
+    let mut f = crate::store::merkle::Frontier::new();
+    for r in records {
+        f.push_record(&r.encode())?;
+    }
+    if f.size() != root.body.tree_size || !crypto::ct_eq(&f.root(), &root.body.merkle_root) {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(())
+}
+
+/// Check that the bundle with this counter can be restored into `store`:
+/// its root verifies under the store's root key, its records are that
+/// root's tree, and its key files are this vault's (the same master key,
+/// or its records wouldn't open). Returns the bundle's root.
+///
+/// # Errors
+/// [`StoreError::NotFound`]; [`StoreError::Corrupt`] for a bundle that
+/// fails or is another vault's.
+pub fn restore_check(store: &Store, counter: u64) -> Result<SignedRoot, StoreError> {
+    let b = load(store.dir(), counter)?;
+    b.root
+        .verify(store.root_pk())
+        .map_err(|_| StoreError::Corrupt)?;
+    tree_matches(&b.records, &b.root)?;
+    for (k, v) in &b.files {
+        if fsutil::read_opt(&store.dir().join(k.file_name()))?.as_ref() != Some(v) {
+            return Err(StoreError::Corrupt);
+        }
+    }
+    if b.files.len() != FILES.len() {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(b.root)
+}
+
+/// Replace `store`'s database with the bundle's records under `new_root`:
+/// the keeper's new root over the bundle's tree, with a counter above the
+/// store's (a rollback becomes a newer root, so no witness refuses it).
+/// A marker is written first, so a crash part way is finished at the next
+/// open ([`finish`]).
+///
+/// # Errors
+/// [`StoreError::Conflict`] with a write or catch-up pending;
+/// [`StoreError::Corrupt`] for a root that doesn't fit; I/O errors.
+pub fn restore_install(
+    store: &mut Store,
+    counter: u64,
+    new_root: &SignedRoot,
+) -> Result<(), StoreError> {
+    if store.has_pending() || store.catching_up() {
+        return Err(StoreError::Conflict);
+    }
+    let bundle_root = restore_check(store, counter)?;
+    let pk = store.root_pk().clone();
+    new_root.verify(&pk).map_err(|_| StoreError::Corrupt)?;
+    if new_root.body.tree_size != bundle_root.body.tree_size
+        || !crypto::ct_eq(&new_root.body.merkle_root, &bundle_root.body.merkle_root)
+        || new_root.body.counter <= Store::root(store).map_or(0, |r| r.body.counter)
+    {
+        return Err(StoreError::Corrupt);
+    }
+    let dir = store.dir().to_path_buf();
+    let mut marker = counter.to_be_bytes().to_vec();
+    marker.extend_from_slice(&new_root.encode());
+    fsutil::replace(&dir, RESTORE_FILE, &marker)?;
+    crate::failpoint("restore.after_marker");
+    finish(&dir, &pk)?;
+    *store = Store::open(&dir, &pk)?;
+    Ok(())
+}
+
+/// Complete a restore cut short (a [`RESTORE_FILE`] marker): install the
+/// bundle's records under the marker's root, then remove the marker. No
+/// marker: nothing to do. Run by [`Store::open`] before anything else.
+///
+/// # Errors
+/// [`StoreError::Corrupt`] for a marker or bundle that doesn't check out
+/// (the store then refuses to open); I/O errors.
+pub fn finish(dir: &Path, root_pk: &DualPublicKey) -> Result<(), StoreError> {
+    let Some(marker) = fsutil::read_opt(&dir.join(RESTORE_FILE))? else {
+        return Ok(());
+    };
+    let (c, root) = marker.split_at_checked(8).ok_or(StoreError::Corrupt)?;
+    let counter = u64::from_be_bytes(c.try_into().map_err(|_| StoreError::Corrupt)?);
+    let root = SignedRoot::decode(root).map_err(|_| StoreError::Corrupt)?;
+    root.verify(root_pk).map_err(|_| StoreError::Corrupt)?;
+    let b = load(dir, counter)?;
+    tree_matches(&b.records, &root)?;
+    let refs: Vec<&Record> = b.records.iter().collect();
+    log::rewrite(dir, 0, &refs)?;
+    crate::failpoint("restore.after_log");
+    for f in [
+        crate::store::snapshot::SNAPSHOT_FILE,
+        crate::store::CATCHUP_FILE,
+    ] {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    fsutil::replace(dir, crate::store::ROOT_FILE, &root.encode())?;
+    std::fs::remove_file(dir.join(RESTORE_FILE))?;
+    fsutil::sync_dir(dir)
+}
+
 #[cfg(test)]
 mod tests;

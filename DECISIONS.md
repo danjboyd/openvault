@@ -1157,3 +1157,25 @@ behind its seam until the owner decides otherwise.
   are logged and retried hourly, and don't stop the vault. Shipping
   bundles off-box (object storage with a retention lock) needs a bucket:
   Dan's spend, when we get there.
+
+- **N55. `restore --allow-rollback`: same vault, newer root (M6,
+  2026-12-11).** A restore is a two-person operation (`Op::Restore`,
+  signed like a delete, approved with `approve`) naming a bundle in the
+  vault's own `backup/` by its root counter. Checks: the bundle's root
+  verifies under the vault's root key (store and keeper), its records are
+  that root's Merkle tree, and its key files are this vault's (the same
+  master key, or its records wouldn't open). The keeper signs a new root
+  over the bundle's tree with the next counter, so the rollback is a
+  newer root and no witness (standby, collector) refuses it; the old and
+  new counters go to the log. The store writes a `restore` marker (the
+  bundle's counter and the new root), rewrites the log, drops the
+  snapshot, writes the root, then removes the marker; a crash in between
+  is finished at the next open. After it: the keeper reloads its ledger
+  and policy (a policy version number may now mean other text), and
+  agents get an INVALIDATE for every name the vault held before, since
+  version numbers may be issued again for other values (offline agents
+  drop theirs at soft expiry). A linked standby holds a different history
+  and refuses to be written over, so writes fail until it is seeded
+  again from this vault (runbook). Restoring onto other hardware, where
+  `unseal.key` and the TLS key must be brought or made (N54), is still
+  open.

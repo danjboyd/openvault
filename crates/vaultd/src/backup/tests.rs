@@ -144,3 +144,99 @@ fn nothing_kept_in_clear_goes_into_a_bundle() {
     assert!(b.files.iter().all(|(k, _)| *k != KeyFile::UnsealKey));
     assert!(!bytes.windows(13).any(|w| w == b"seed in clear"));
 }
+
+/// The keeper's new root over `bundle_root`'s tree, with `counter`.
+fn resign(key: &DualSigningKey, bundle_root: &SignedRoot, counter: u64) -> SignedRoot {
+    RootBody {
+        tree_size: bundle_root.body.tree_size,
+        merkle_root: bundle_root.body.merkle_root,
+        counter,
+        timestamp: 1_900_000_000,
+    }
+    .sign(key)
+    .unwrap()
+}
+
+#[test]
+fn a_restore_rolls_back_under_a_newer_root() {
+    let src = dir();
+    let (key, mut st) = vault(&src.0);
+    assert_eq!(write(&mut st).unwrap(), 3);
+    let at_backup = st.list("");
+    put(&mut st, &key, "c", 1);
+    put(&mut st, &key, "a", 3);
+    st.compact().unwrap();
+    let old = restore_check(&st, 3).unwrap();
+    // Refused: a counter that isn't above ours, or a root over another
+    // tree.
+    assert!(restore_install(&mut st, 3, &resign(&key, &old, 5)).is_err());
+    let other = st.root().unwrap().clone();
+    assert!(restore_install(&mut st, 3, &resign(&key, &other, 6)).is_err());
+    assert_eq!(st.root().unwrap().body.counter, 5);
+    // Installed: the bundle's records under counter 6.
+    let new_root = resign(&key, &old, 6);
+    restore_install(&mut st, 3, &new_root).unwrap();
+    assert_eq!(st.root(), Some(&new_root));
+    assert_eq!(st.list(""), at_backup);
+    st.scrub().unwrap();
+    assert!(!src.0.join(RESTORE_FILE).exists());
+    drop(st);
+    let mut st = Store::open(&src.0, key.public()).unwrap();
+    assert_eq!(st.root(), Some(&new_root));
+    // And it carries on from there.
+    put(&mut st, &key, "c", 1);
+    assert_eq!(st.root().unwrap().body.counter, 7);
+}
+
+#[test]
+fn a_restore_cut_short_is_finished_at_open() {
+    for step in 0..3 {
+        let src = dir();
+        let (key, mut st) = vault(&src.0);
+        write(&mut st).unwrap();
+        put(&mut st, &key, "c", 1);
+        st.compact().unwrap();
+        put(&mut st, &key, "d", 1);
+        let old = restore_check(&st, 3).unwrap();
+        let new_root = resign(&key, &old, 6);
+        drop(st);
+        // The marker, then (step 1) the log, then (step 2) the root: each
+        // as a crash would leave it.
+        let mut marker = 3u64.to_be_bytes().to_vec();
+        marker.extend_from_slice(&new_root.encode());
+        std::fs::write(src.0.join(RESTORE_FILE), &marker).unwrap();
+        let b = load(&src.0, 3).unwrap();
+        if step >= 1 {
+            let refs: Vec<&Record> = b.records.iter().collect();
+            log::rewrite(&src.0, 0, &refs).unwrap();
+        }
+        if step >= 2 {
+            std::fs::write(src.0.join(crate::store::ROOT_FILE), new_root.encode()).unwrap();
+        }
+        let st = Store::open(&src.0, key.public()).unwrap();
+        assert_eq!(st.root(), Some(&new_root), "step {step}");
+        assert_eq!(st.committed_size(), 3, "step {step}");
+        st.scrub().unwrap();
+        assert!(!src.0.join(RESTORE_FILE).exists());
+    }
+}
+
+#[test]
+fn a_forged_restore_marker_is_refused() {
+    let src = dir();
+    let (key, mut st) = vault(&src.0);
+    write(&mut st).unwrap();
+    let old = restore_check(&st, 3).unwrap();
+    drop(st);
+    // Signed by another key: the store won't open (nothing is changed).
+    let other = DualSigningKey::generate().unwrap();
+    let mut marker = 3u64.to_be_bytes().to_vec();
+    marker.extend_from_slice(&resign(&other, &old, 9).encode());
+    std::fs::write(src.0.join(RESTORE_FILE), &marker).unwrap();
+    let log_before = std::fs::read(src.0.join(log::LOG_FILE)).unwrap();
+    assert!(Store::open(&src.0, key.public()).is_err());
+    assert_eq!(
+        std::fs::read(src.0.join(log::LOG_FILE)).unwrap(),
+        log_before
+    );
+}

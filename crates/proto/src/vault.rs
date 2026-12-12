@@ -1010,14 +1010,19 @@ impl Message for AdminAuditTail {
     }
 }
 
-/// `ADMIN_RESTORE`: restore an older database (`--allow-rollback`; second
-/// approval).
+/// `ADMIN_RESTORE`: restore an older database (`--allow-rollback`; the
+/// first admin's signed request, approved by a second).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminRestore {
     pub request_id: RequestId,
-    /// Which backup to restore.
-    pub backup_id: String,
+    /// Which backup to restore: its root counter.
+    pub counter: u64,
+    /// Must be set: a restore always rolls the database back.
     pub allow_rollback: bool,
+    /// When the admin signed it (Unix seconds).
+    pub issued_at: u64,
+    /// The admin's signature over the operation.
+    pub auth: AdminAuth,
 }
 
 impl Message for AdminRestore {
@@ -1025,16 +1030,19 @@ impl Message for AdminRestore {
 
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         out.extend_from_slice(&self.request_id);
-        put_string(out, &self.backup_id)?;
+        put_u64(out, self.counter);
         put_bool(out, self.allow_rollback);
-        Ok(())
+        put_u64(out, self.issued_at);
+        self.auth.write(out)
     }
 
     fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
         Ok(Self {
             request_id: read_rid(r)?,
-            backup_id: r.string()?,
+            counter: r.u64()?,
             allow_rollback: r.bool()?,
+            issued_at: r.u64()?,
+            auth: AdminAuth::read(r)?,
         })
     }
 }
@@ -2390,8 +2398,13 @@ mod tests {
             VaultMsg::AdminBackupVerify(simple.clone()),
             VaultMsg::AdminRestore(AdminRestore {
                 request_id: RID,
-                backup_id: "2026-12-09".into(),
+                counter: 41,
                 allow_rollback: true,
+                issued_at: 1_800_000_000,
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 64],
+                },
             }),
             VaultMsg::AdminRekeyShares(AdminRekeyShares {
                 request_id: RID,

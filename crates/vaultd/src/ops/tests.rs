@@ -590,3 +590,55 @@ fn a_removed_admins_requests_stay_dead_if_the_name_returns() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_restore_needs_two_admins_and_rolls_back_under_a_newer_root() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    v.put(&n("db/pw"), b"one", [0; 32], NOW).unwrap();
+    let at = v.backup_now(NOW).unwrap();
+    v.put(&n("db/pw"), b"two", [0; 32], NOW).unwrap();
+    v.put(&n("app/new"), b"later", [0; 32], NOW).unwrap();
+    let before = v.root().unwrap().unwrap().body.counter;
+    // No such backup: refused at the request.
+    assert_eq!(
+        ask(&mut a, &mut v, &alice, Op::Restore(at + 1000)),
+        Err(ServiceError::Store(crate::store::StoreError::NotFound))
+    );
+    let id = ask(&mut a, &mut v, &alice, Op::Restore(at)).unwrap();
+    let list = pending(&mut a, &mut v, NOW).unwrap();
+    assert!(
+        list[0]
+            .summary
+            .starts_with(&format!("restore the database from backup {at}"))
+    );
+    // Not yet; not by the asker.
+    assert_eq!(v.get(&n("db/pw"), None).unwrap().value.as_slice(), b"two");
+    assert_eq!(
+        alice.approve(&mut a, &mut v, &id, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    let Ok(Done::Restored(names)) = bob.approve(&mut a, &mut v, &id, NOW) else {
+        panic!("not restored");
+    };
+    // Agents are told to drop every name the vault held before.
+    assert!(names.contains(&n("db/pw")) && names.contains(&n("app/new")));
+    // Rolled back, under a newer root.
+    assert_eq!(v.get(&n("db/pw"), None).unwrap().value.as_slice(), b"one");
+    assert_eq!(
+        v.get(&n("app/new"), None).err(),
+        Some(ServiceError::NotFound)
+    );
+    // (The pending record and its removal took two roots; the restore
+    // is the next.)
+    assert_eq!(v.root().unwrap().unwrap().body.counter, before + 3);
+    // It serves and takes writes from there, and scrubs clean.
+    v.put(&n("db/pw"), b"three", [0; 32], NOW).unwrap();
+    v.scrub(NOW).unwrap();
+    // The operation is gone with the history it was written in.
+    assert!(pending(&mut a, &mut v, NOW).unwrap().is_empty());
+    drop(v);
+    std::fs::remove_dir_all(dir).unwrap();
+}

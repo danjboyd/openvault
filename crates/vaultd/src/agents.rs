@@ -1031,6 +1031,13 @@ impl Agents {
         self.apply_policy(v, text, issued_at, now)
     }
 
+    /// Forget which policy the policy process holds, so the next request
+    /// loads the stored one (after a restore, a version number may mean
+    /// other text).
+    pub fn forget_policy_sync(&mut self) {
+        self.synced = Synced::Unknown;
+    }
+
     /// Make the policy process hold record `ver` (whose text is `text`),
     /// or the empty policy for `None`.
     fn sync_to(&mut self, ver: Option<u64>, text: &[u8]) -> Result<(), ServiceError> {

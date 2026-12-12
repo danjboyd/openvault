@@ -45,7 +45,7 @@ mod signer;
 use proto::vault::{
     AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminAuditTail, AdminById, AdminDelete,
     AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet,
-    AdminPolicyPush, AdminSimple, Tier, VaultMsg,
+    AdminPolicyPush, AdminRestore, AdminSimple, Tier, VaultMsg,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify|restore --allow-rollback COUNTER"
     );
     ExitCode::from(2)
 }
@@ -474,6 +474,9 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd, file] if cmd == "policy" => policy_push(&c, file)?,
         [cmd, file] if cmd == "ekca" => ekca_push(&c, file)?,
         [cmd, n] if cmd == "delete" => delete(&c, name(n)?)?,
+        [cmd, flag, n] if cmd == "restore" && flag == "--allow-rollback" => {
+            restore(&c, n.parse().map_err(|_| "bad backup counter")?)?
+        }
         [cmd, rest @ ..] if cmd == "list" && rest.len() <= 1 => {
             let prefix = rest.first().cloned().unwrap_or_default();
             return list_all(&c, &prefix).map(Some);
@@ -684,6 +687,27 @@ fn delete(c: &Conn, name: SecretName) -> Result<VaultMsg, String> {
     }))
 }
 
+/// A restore request (always a rollback), signed with this admin's key,
+/// issued now. It waits for a second admin.
+fn restore(c: &Conn, counter: u64) -> Result<VaultMsg, String> {
+    let issued_at = now()?;
+    let op = vaultd::ops::Op::Restore(counter)
+        .encode()
+        .map_err(|e| e.to_string())?;
+    let auth = sign(
+        c,
+        vaultd::ops::OP_LABEL,
+        &vaultd::ops::op_message(issued_at, &op),
+    )?;
+    Ok(VaultMsg::AdminRestore(AdminRestore {
+        request_id: rid(),
+        counter,
+        allow_rollback: true,
+        issued_at,
+        auth,
+    }))
+}
+
 /// The second admin's step. vaultctl fetches the pending record, decodes
 /// it itself, shows what it would do, and signs the hash of exactly that
 /// record, after the admin confirms (`-y` skips the question, not the
@@ -728,6 +752,9 @@ fn approve_op(c: &Conn, id: &str, yes: bool) -> Result<(), String> {
             hex32(&crypto::hash::sha256(spki))
         ),
         Op::AdminRemove(name) => println!("  REMOVE ADMIN {name}"),
+        Op::Restore(c) => println!(
+            "  RESTORE THE DATABASE from backup {c}: a ROLLBACK, every write since is lost"
+        ),
         Op::Policy { text, issued_at } => {
             println!("  REPLACE THE POLICY (signed at {issued_at}) with:");
             println!("----- policy -----");

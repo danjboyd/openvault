@@ -53,6 +53,7 @@ const KIND_POLICY: u8 = 2;
 const KIND_GET: u8 = 3;
 const KIND_ADMIN_ADD: u8 = 4;
 const KIND_ADMIN_REMOVE: u8 = 5;
+const KIND_RESTORE: u8 = 6;
 
 /// An operation that needs a second admin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +84,9 @@ pub enum Op {
     },
     /// Take every certificate of an admin off the list.
     AdminRemove(String),
+    /// Restore the database from the backup bundle with this root counter
+    /// (`restore --allow-rollback`, M6 piece 5).
+    Restore(u64),
 }
 
 impl Op {
@@ -93,6 +97,7 @@ impl Op {
             Self::Get { .. } => KIND_GET,
             Self::AdminAdd { .. } => KIND_ADMIN_ADD,
             Self::AdminRemove(_) => KIND_ADMIN_REMOVE,
+            Self::Restore(_) => KIND_RESTORE,
         }
     }
 
@@ -116,6 +121,10 @@ impl Op {
             Self::AdminAdd { name, spki } => put_string(&mut out, name)
                 .and_then(|()| put_blob(&mut out, spki, proto::vault::MAX_ADMIN_SPKI)),
             Self::AdminRemove(name) => put_string(&mut out, name),
+            Self::Restore(counter) => {
+                put_u64(&mut out, *counter);
+                Ok(())
+            }
         };
         r.map_err(|_| ServiceError::Policy)?;
         Ok(out)
@@ -143,6 +152,7 @@ impl Op {
                 spki: r.blob(proto::vault::MAX_ADMIN_SPKI)?.to_vec(),
             },
             KIND_ADMIN_REMOVE => Self::AdminRemove(r.string()?),
+            KIND_RESTORE => Self::Restore(r.u64()?),
             _ => return Err(proto::ProtoError::BadValue),
         })
     }
@@ -362,6 +372,7 @@ fn runnable<S: Storage>(v: &mut Vault<S>, op: &Op) -> Result<(), ServiceError> {
         Op::Get { name, version } => v.get(name, *version).map(drop),
         Op::AdminAdd { name, spki } => admins::check_add(v, name, spki),
         Op::AdminRemove(name) => admins::check_remove(v, name),
+        Op::Restore(counter) => v.restore_check(*counter).map(drop),
         Op::Policy { .. } => Ok(()),
     }
 }
@@ -451,6 +462,9 @@ fn summarize<S: Storage>(a: &mut Agents, v: &mut Vault<S>, p: &Pending) -> Strin
             hex32(&crypto::hash::sha256(spki))
         ),
         Op::AdminRemove(name) => format!("remove admin {name}"),
+        Op::Restore(c) => {
+            format!("restore the database from backup {c} (a rollback: later writes are lost)")
+        }
         Op::Get { name, version } => {
             let v = version.map_or_else(|| "latest".to_owned(), |x| format!("version {x}"));
             match &p.approved_by {
@@ -500,6 +514,9 @@ pub enum Done {
     Released,
     /// The admin list changed.
     Admins,
+    /// The database was restored; every name it held before (agents drop
+    /// what they cached: versions may be issued again).
+    Restored(Vec<SecretName>),
 }
 
 /// The second admin's approval: verify it, remove the pending record, and
@@ -560,6 +577,14 @@ pub fn approve<S: Storage>(
         Op::Get { .. } => Ok(Done::Released),
         Op::AdminAdd { name, spki } => admins::add(v, &name, &spki, now).map(|()| Done::Admins),
         Op::AdminRemove(name) => admins::remove(v, &name, now).map(|()| Done::Admins),
+        Op::Restore(counter) => {
+            let before: Vec<SecretName> = v.list("")?.into_iter().map(|(n, _)| n).collect();
+            v.restore(counter, now)?;
+            // The restored policy may reuse a version number with other
+            // text: load it afresh.
+            a.forget_policy_sync();
+            Ok(Done::Restored(before))
+        }
     }
 }
 

@@ -290,8 +290,11 @@ TPM unseal: with Dan, ask 11876) and the in-memory MACs.
 
 Status (2026-12-11): bundles, `backup now`, `backup verify`, daily and
 weekly runs done (N54); the replication drill backs up and verifies.
-Not done: restore (and with it bringing the unseal key, which bundles
-leave out), shipping off-box (needs a bucket), the restore drill.
+Restore on the same vault done (N55): `restore --allow-rollback`,
+two-person, a newer root; the rollback drill restores, restarts and
+unseals past its witness. Not done: restoring onto other hardware
+(bringing the unseal and TLS keys, which bundles leave out), shipping
+off-box (needs a bucket).
 
 ### 6. Docs and runbooks
 

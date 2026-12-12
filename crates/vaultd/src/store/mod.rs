@@ -155,6 +155,8 @@ impl Store {
     /// fails, or if records exist without a root; [`StoreError::Io`].
     pub fn open(dir: &Path, root_pk: &DualPublicKey) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir)?;
+        // A restore cut short is completed first (M6 piece 5).
+        crate::backup::finish(dir, root_pk)?;
         let log_path = dir.join(log::LOG_FILE);
         let log_bytes = fsutil::read_opt(&log_path)?;
         let snap = snapshot::read(dir)?;

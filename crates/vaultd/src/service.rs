@@ -603,6 +603,63 @@ impl<S: Storage> Vault<S> {
         Ok(c)
     }
 
+    /// Restore the database from the backup bundle with this root counter
+    /// (`restore --allow-rollback`, after two admins). The keeper signs a
+    /// new root over the bundle's tree with the next counter, so the
+    /// rollback is a newer root and no witness refuses it; the audit log
+    /// gets both counters. A standby linked to this vault now holds a
+    /// different history: it refuses to be written over (writes then
+    /// fail) until it is seeded again from this vault.
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] on a standby; store errors for a missing
+    /// bundle or one that isn't this vault's.
+    pub fn restore(&mut self, counter: u64, now: u64) -> Result<u64> {
+        let old = self.restore_check(counter)?;
+        let next = self.ledger.next_counter()?;
+        let root = self.keeper.sign_root(RootBody {
+            tree_size: old.body.tree_size,
+            merkle_root: old.body.merkle_root,
+            counter: next,
+            timestamp: now,
+        })?;
+        if let Err(e) = self.store.restore_install(counter, &root) {
+            // The store finishes or refuses at its next open; don't serve
+            // a view that may be half one and half the other.
+            self.halted = true;
+            return Err(e.into());
+        }
+        eprintln!(
+            "vaultd[keeper]: restored backup {counter} (root counter {}) as root counter {next}",
+            old.body.counter
+        );
+        self.new_roots.push(root);
+        if let Some(l) = self.link.as_mut() {
+            l.current = false;
+        }
+        if let Err(e) = self.refresh_ledger() {
+            self.halted = true;
+            return Err(e);
+        }
+        Ok(next)
+    }
+
+    /// Whether the bundle with this counter can be restored here: its root
+    /// (checked by the store, and here under the keeper's root key).
+    ///
+    /// # Errors
+    /// [`ServiceError::Policy`] on a standby; store errors.
+    pub fn restore_check(&mut self, counter: u64) -> Result<SignedRoot> {
+        self.live()?;
+        if self.standby {
+            return Err(ServiceError::Policy);
+        }
+        let old = self.store.restore_check(counter)?;
+        old.verify(self.keeper.root_public())
+            .map_err(|_| ServiceError::Store(StoreError::Corrupt))?;
+        Ok(old)
+    }
+
     /// The nightly backup and the weekly check, when due (a primary only;
     /// a standby's copy is the primary's). Failures are logged and tried
     /// again an hour later; they don't stop the vault.

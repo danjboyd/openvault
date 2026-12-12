@@ -205,6 +205,22 @@ pub trait Storage {
     fn backup_verify(&mut self) -> Result<u64, StoreError> {
         Err(StoreError::Invalid)
     }
+    /// The root of the bundle with this counter, if it can be restored
+    /// here ([`crate::backup::restore_check`]).
+    ///
+    /// # Errors
+    /// Store errors.
+    fn restore_check(&mut self, _counter: u64) -> Result<SignedRoot, StoreError> {
+        Err(StoreError::Invalid)
+    }
+    /// Install that bundle under the keeper's new root
+    /// ([`crate::backup::restore_install`]).
+    ///
+    /// # Errors
+    /// Store errors.
+    fn restore_install(&mut self, _counter: u64, _root: &SignedRoot) -> Result<(), StoreError> {
+        Err(StoreError::Invalid)
+    }
 }
 
 impl Storage for Store {
@@ -228,6 +244,12 @@ impl Storage for Store {
     }
     fn backup_verify(&mut self) -> Result<u64, StoreError> {
         crate::backup::verify_newest(self.dir(), self.root_pk())
+    }
+    fn restore_check(&mut self, counter: u64) -> Result<SignedRoot, StoreError> {
+        crate::backup::restore_check(self, counter)
+    }
+    fn restore_install(&mut self, counter: u64, root: &SignedRoot) -> Result<(), StoreError> {
+        crate::backup::restore_install(self, counter, root)
     }
     fn mark_promoted(&mut self) -> Result<(), StoreError> {
         fsutil::replace(self.dir(), PROMOTED, b"promoted\n")

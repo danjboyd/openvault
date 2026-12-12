@@ -146,6 +146,8 @@ const S_MARK_PROMOTED: u8 = 17;
 const S_SCRUB: u8 = 18;
 const S_BACKUP: u8 = 19;
 const S_BACKUP_VERIFY: u8 = 20;
+const S_RESTORE_CHECK: u8 = 21;
+const S_RESTORE_INSTALL: u8 = 22;
 const R_OK: u8 = 0x80;
 const R_ERR: u8 = 0x81;
 
@@ -190,6 +192,40 @@ fn read_opt_blob<'a>(r: &mut Reader<'a>) -> Result<Option<&'a [u8]>, IpcError> {
 }
 
 /// The catch-up store requests (a standby's, M6 piece 3).
+/// Backups and restores (M6 piece 5): store ops 19 to 22.
+fn backup_op<S: Storage>(
+    store: &mut S,
+    op: u8,
+    mut r: Reader<'_>,
+) -> Result<Result<Vec<u8>, StoreError>, IpcError> {
+    let mut out = Vec::new();
+    let res = match op {
+        S_BACKUP | S_BACKUP_VERIFY => {
+            r.finish()?;
+            if op == S_BACKUP {
+                store.backup()
+            } else {
+                store.backup_verify()
+            }
+            .map(|c| put_u64(&mut out, c))
+        }
+        S_RESTORE_CHECK => {
+            let counter = r.u64()?;
+            r.finish()?;
+            store.restore_check(counter).and_then(|root| {
+                put_blob(&mut out, &root.encode(), MAX_FRAME).map_err(|_| StoreError::Invalid)
+            })
+        }
+        _ => {
+            let counter = r.u64()?;
+            let root = SignedRoot::decode(r.blob(MAX_FRAME)?).map_err(|_| IpcError::Protocol)?;
+            r.finish()?;
+            store.restore_install(counter, &root)
+        }
+    };
+    Ok(res.map(|()| out))
+}
+
 fn catch_up_op<S: Storage>(
     store: &mut S,
     op: u8,
@@ -268,6 +304,9 @@ fn store_op<S: Storage>(
         | S_MARK_PROMOTED | S_SCRUB => {
             return catch_up_op(store, op, r).map(|res| res.map(|()| out));
         }
+        S_BACKUP | S_BACKUP_VERIFY | S_RESTORE_CHECK | S_RESTORE_INSTALL => {
+            return backup_op(store, op, r);
+        }
         S_ROOT => {
             r.finish()?;
             store.root().and_then(|o| {
@@ -294,15 +333,6 @@ fn store_op<S: Storage>(
             let name = SecretName::read(&mut r)?;
             r.finish()?;
             store.next_version(&name).map(|v| put_u64(&mut out, v))
-        }
-        S_BACKUP | S_BACKUP_VERIFY => {
-            r.finish()?;
-            if op == S_BACKUP {
-                store.backup()
-            } else {
-                store.backup_verify()
-            }
-            .map(|c| put_u64(&mut out, c))
         }
         S_LIST => {
             let prefix = r.string()?;
@@ -459,6 +489,21 @@ impl<T: Read + Write> Storage for StoreClient<T> {
 
     fn catch_up_finish(&mut self) -> Result<(), StoreError> {
         self.call(S_CATCHUP_FINISH, &[]).map(|_| ())
+    }
+
+    fn restore_check(&mut self, counter: u64) -> Result<SignedRoot, StoreError> {
+        let out = self.call(S_RESTORE_CHECK, &counter.to_be_bytes())?;
+        let mut r = Reader::new(&out);
+        let root = SignedRoot::decode(r.blob(MAX_FRAME).map_err(|_| StoreError::Corrupt)?)
+            .map_err(|_| StoreError::Corrupt)?;
+        r.finish().map_err(|_| StoreError::Corrupt)?;
+        Ok(root)
+    }
+
+    fn restore_install(&mut self, counter: u64, root: &SignedRoot) -> Result<(), StoreError> {
+        let mut b = counter.to_be_bytes().to_vec();
+        put_blob(&mut b, &root.encode(), MAX_FRAME).map_err(|_| StoreError::Invalid)?;
+        self.call(S_RESTORE_INSTALL, &b).map(|_| ())
     }
 
     fn discard_pending(&mut self) -> Result<(), StoreError> {

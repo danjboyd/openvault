@@ -300,6 +300,7 @@ impl<S: Storage> State<S> {
                 | VaultMsg::AdminApprove(_)
                 | VaultMsg::AdminAdminAdd(_)
                 | VaultMsg::AdminAdminRemove(_)
+                | VaultMsg::AdminRestore(_)
         ) {
             let reply = self.two_person(req, now, &mut pushes);
             return (reply, pushes);
@@ -450,6 +451,12 @@ impl<S: Storage> State<S> {
                 let op = Op::AdminRemove(m.name.clone());
                 ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
             }),
+            // A restore is always a rollback: the flag says the admin knows.
+            VaultMsg::AdminRestore(m) if !m.allow_rollback => err(rid, ErrorCode::BAD_REQUEST),
+            VaultMsg::AdminRestore(m) => self.with_vault(rid, |v, a| {
+                let op = Op::Restore(m.counter);
+                ops::request(a, v, op, m.issued_at, &m.auth, now).map(|p| pending_op(rid, p))
+            }),
             VaultMsg::AdminOpsPending(_) => self.with_vault(rid, |v, a| {
                 ops::pending(a, v, now).map(|entries| {
                     VaultMsg::AdminOpList(AdminOpList {
@@ -478,7 +485,9 @@ impl<S: Storage> State<S> {
                     Some(Done::Deleted(name)) => {
                         pushes.extend(invalidate_pushes(core::slice::from_ref(&name)));
                     }
-                    Some(Done::Policy(changed)) => pushes.extend(invalidate_pushes(&changed)),
+                    Some(Done::Policy(changed) | Done::Restored(changed)) => {
+                        pushes.extend(invalidate_pushes(&changed));
+                    }
                     Some(Done::Released | Done::Admins) | None => {}
                 }
                 r
