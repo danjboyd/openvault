@@ -167,7 +167,14 @@ pub fn recover(
         fsutil::replace(&adir, LOG_FILE, bytes)?;
         fsutil::sync_dir(dir)?;
     }
-    append_recovery(dir, &keeper, &root, from, now)?;
+    append_root_and_event(
+        dir,
+        &keeper,
+        &root,
+        OP_RECOVER,
+        format!("backup:{from}"),
+        now,
+    )?;
 
     let mut store = Store::open(dir, &root_pk)?;
     let ledger = Ledger::rebuild(&mut store, &root_pk)?;
@@ -205,20 +212,22 @@ fn refuse_used(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Append the recovered root and a `recover` event to `dir`'s audit log,
-/// signed (counters stay one apart for the verifier).
-fn append_recovery(
+/// Append `root` and an `op` event naming `name` to the audit log in
+/// `dir`, signed (counters stay one apart for the verifier). Used by the
+/// offline ceremonies, `recover` and `rotate-master`.
+pub(crate) fn append_root_and_event(
     dir: &Path,
     keeper: &crate::keeper::Unsealed,
     root: &crate::root::SignedRoot,
-    from: u64,
+    op: &str,
+    name: String,
     now: u64,
 ) -> Result<()> {
     let mut alog = AuditFile::open(dir).map_err(|_| corrupt())?;
     let (detail, version) = root_detail(root);
     for (op, name, version, detail) in [
         (OP_ROOT, None, Some(version), detail),
-        (OP_RECOVER, Some(format!("backup:{from}")), None, Vec::new()),
+        (op, Some(name), None, Vec::new()),
     ] {
         let head = alog.head();
         let e = Entry {

@@ -412,6 +412,72 @@ impl Sealed {
     }
 }
 
+/// What [`Sealed::rotate`] made: the keeper under the old master key (to
+/// open the records), the keeper under the new one (to seal them again),
+/// and the new `mk.blob` and `keys.blob`, both sealed under the same RK.
+#[derive(Debug)]
+pub struct Rotation {
+    /// The keeper with the old MK.
+    pub old: Unsealed,
+    /// The keeper with the new MK; the signing keys, CA key and admin-seal
+    /// key are the same.
+    pub new: Unsealed,
+    /// The new MK, sealed under RK (kind [`KIND_MK`]: software, format 1).
+    pub mk_blob: Vec<u8>,
+    /// The same key bundle, sealed under RK with the new MK's check value.
+    pub keys_blob: Vec<u8>,
+}
+
+impl Sealed {
+    /// Master key rotation (`vaultd rotate-master`, DECISIONS N65): with
+    /// the threshold of shares held, rebuild RK, open both blobs, make a
+    /// new MK and seal it and the same key bundle under RK again. A vault
+    /// whose MK was of the HSM kind comes out with a software MK. Wipes
+    /// RK and the shares.
+    ///
+    /// # Errors
+    /// As [`Sealed::unseal`]; crypto failures.
+    pub fn rotate(&mut self, mk_blob: &[u8], keys_blob: &[u8]) -> Result<Rotation> {
+        let result = self.rotate_inner(mk_blob, keys_blob);
+        self.reset();
+        result
+    }
+
+    fn rotate_inner(&self, mk_blob: &[u8], keys_blob: &[u8]) -> Result<Rotation> {
+        let views: Vec<&[u8]> = self.shares.iter().map(LockedBuf::as_slice).collect();
+        let rk = shamir::combine(&views).map_err(|_| KeeperError::BadShare)?;
+        let kind = mk_blob.get(5).copied().ok_or(KeeperError::BadBlob)?;
+        if kind != KIND_MK && kind != KIND_MK_HSM {
+            return Err(KeeperError::BadBlob);
+        }
+        let (old_bytes, old_kcv) = open_blob(&rk, kind, mk_blob)?;
+        let (bundle, keys_kcv) = open_blob(&rk, KIND_KEYS, keys_blob)?;
+        if old_bytes.len() != KEY_LEN || !ct_eq(&old_kcv, &keys_kcv) {
+            return Err(KeeperError::BadBlob);
+        }
+        if !kcv::verify(old_bytes.as_slice(), MK_KCV_LABEL, &old_kcv)? {
+            return Err(KeeperError::MkCorrupt);
+        }
+        let old_key = Key32::from_slice(old_bytes.as_slice())?;
+        let old_mk = if kind == KIND_MK_HSM {
+            Mk::Ccm(SoftWrap(old_key))
+        } else {
+            Mk::Xchacha(old_key)
+        };
+        let new_key = Key32::generate()?;
+        let new_kcv = kcv::compute(new_key.expose(), MK_KCV_LABEL)?;
+        let new_mk_blob = seal_blob(&rk, KIND_MK, &new_kcv, new_key.expose())?;
+        let new_keys_blob = seal_blob(&rk, KIND_KEYS, &new_kcv, bundle.as_slice())?;
+        drop(rk);
+        Ok(Rotation {
+            old: from_bundle(old_mk, old_kcv, bundle.as_slice())?,
+            new: from_bundle(Mk::Xchacha(new_key), new_kcv, bundle.as_slice())?,
+            mk_blob: new_mk_blob,
+            keys_blob: new_keys_blob,
+        })
+    }
+}
+
 fn from_bundle(mk: Mk, mk_kcv: [u8; kcv::KCV_LEN], bundle: &[u8]) -> Result<Unsealed> {
     let root_key = DualSigningKey::from_seeds(bundle_item(bundle, TAG_ROOT_SEEDS)?)?;
     let audit_key = DualSigningKey::from_seeds(bundle_item(bundle, TAG_AUDIT_SEEDS)?)?;

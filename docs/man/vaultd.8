@@ -24,6 +24,10 @@
 .Op Fl o Ar outdir Op Fl C Ar name Ns Op , Ns Ar name ... Op Fl S Ar name Ns Op , Ns Ar name ...
 .Op Fl D
 .Nm vaultd
+.Cm rotate-master
+.Fl d Ar dir
+.Op Fl D
+.Nm vaultd
 .Cm serve
 .Fl d Ar dir
 .Fl l Ar address : Ns Ar port
@@ -145,6 +149,27 @@ and
 .Fl S
 are as for
 .Cm init .
+.Pp
+.Cm rotate-master
+gives the stopped vault in
+.Ar dir
+a new master key, at its console.
+It reads shares from standard input as
+.Cm recover
+does; it refuses while a
+.Cm serve
+holds
+.Ar dir .
+Every value, old versions included, is sealed again under the new key
+with a new data key; the shares, signing keys, CA,
+.Pa keeper.pub
+and every certificate stay as they are.
+The new database is signed under the next root counter, the rotation is
+written to the audit log, and a backup is written under the new key.
+An interrupted rotation is completed or undone at the next start.
+A standby must be re-seeded afterwards; older backups still open with the
+old key and the shares.
+A vault with an HSM is refused.
 .Pp
 .Cm serve
 starts sealed and listens on
@@ -329,6 +354,14 @@ the audit signing key's public half, for
 .Nm vaultctl Cm audit check
 .It Ar dir Ns /audit/log
 the hash-chained audit log, written only by the logger process
+.It Ar dir Ns /serve.lock
+locked by
+.Cm serve
+while it runs, so
+.Cm recover
+and
+.Cm rotate-master
+refuse
 .El
 .Sh SEE ALSO
 .Xr vaultclient 3 ,

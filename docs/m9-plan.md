@@ -14,9 +14,9 @@ Status 2026-12-11. Done tonight:
 
 ## Left, and how
 
-1. **Per-process users.** Done on Linux (N64): every child drops to
-   `_vaultd`/`vaultd` after locking its memory; drills check it. The
-   OpenBSD run waits on the next VM start.
+1. **Per-process users.** Done (N64): every child drops to
+   `_vaultd`/`vaultd` after locking its memory; drills check it on Linux
+   and OpenBSD.
 2. **Windows restricted token (N48).** Split the agent: a small TPM
    broker with the unrestricted service SID that only signs and
    decrypts with the agent's key, and the agent itself under a write-
@@ -24,9 +24,9 @@ Status 2026-12-11. Done tonight:
    message set. Needs the Windows VM to build and test.
 3. **Clone claims from the frontend.** Done (N61): a claim suspends the
    host until an admin re-approves it, rather than revoking it for good.
-4. **Master key rotation**, which also moves an existing vault onto an
-   HSM (m8-plan.md): a new MK, a compaction that rewraps every DEK, two
-   admins. The compromise runbook waits on it.
+4. **Master key rotation.** Done (N65): `vaultd rotate-master`, an offline
+   console ceremony with k shares; drill `tools/m9-rotate`. Moving a
+   vault onto an HSM waits on a device (no HSM for now).
 5. **Restore onto new hardware.** Done (N62): `vaultd recover`, a console
    ceremony with k shares; drill `tools/m9-recover`.
 6. **Lint the man pages** with mandoc on the next OpenBSD start (tonight's

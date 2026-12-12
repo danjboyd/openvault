@@ -49,14 +49,21 @@ fn u64_of(n: usize) -> Result<u64, StoreError> {
     u64::try_from(n).map_err(|_| StoreError::Corrupt)
 }
 
-/// Atomically replace the log with `base` and the given records.
-pub(crate) fn rewrite(dir: &Path, base: u64, records: &[&Record]) -> Result<Vec<u64>, StoreError> {
+/// A log file's bytes with `base` and the given records, and each
+/// record's offset.
+pub(crate) fn encode(base: u64, records: &[&Record]) -> Result<(Vec<u8>, Vec<u64>), StoreError> {
     let mut bytes = header(base);
     let mut offsets = Vec::with_capacity(records.len());
     for r in records {
         offsets.push(u64_of(bytes.len())?);
         push_entry(&mut bytes, &r.encode())?;
     }
+    Ok((bytes, offsets))
+}
+
+/// Atomically replace the log with `base` and the given records.
+pub(crate) fn rewrite(dir: &Path, base: u64, records: &[&Record]) -> Result<Vec<u64>, StoreError> {
+    let (bytes, offsets) = encode(base, records)?;
     fsutil::replace(dir, LOG_FILE, &bytes)?;
     Ok(offsets)
 }

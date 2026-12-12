@@ -1369,3 +1369,37 @@ behind its seam until the owner decides otherwise.
   does too (uid 800, a placeholder). The drills run with `-u nobody`,
   and m2-smoke checks that every child runs as that user. vault-collect
   still runs as root: it is a separate host and a later step.
+
+- **N65. Master key rotation: `vaultd rotate-master`, an offline console
+  ceremony (M9, 2026-12-12; Dan: "do 1-3"). A deviation from spec §
+  Commands, which lists `rotate-master` under vaultctl (quorum).** The
+  quorum is the same: k shares rebuild RK, which the new MK must be
+  sealed under. Taking them at the stopped vault's console, as `recover`
+  does (N62), keeps RK out of a serving keeper and adds no network
+  command. The reserved `ADMIN_ROTATE_MASTER` frame stays unused. The
+  vault being stopped is checked, not assumed: `serve`'s parent holds
+  `serve.lock` (flock) for its lifetime, and `recover` and
+  `rotate-master` refuse without it. A second `serve` on the same
+  directory now refuses too.
+  **What changes:** a new MK, sealed under RK as `mk.blob` (software kind,
+  format 1). The same key bundle is re-sealed as `keys.blob` with the new
+  MK's check value. Every value record, every version, is opened under
+  the old MK and sealed again by the keeper's own record path, with a new
+  DEK and the read-back check; tombstones are kept as they are. The
+  shares, signing keys, CA, admin-seal key, `keeper.pub` and every
+  certificate stay the same. The new log is signed under the next root
+  counter. The audit log must end at the current root (or be absent);
+  the root and a `rotate-master` event are appended and signed, so the
+  chain verifies and the collector takes it. A backup under the new MK is
+  written at the end.
+  **Crash safety:** every changed file is staged as `NAME.rotate`, the
+  `rotate` marker commits, and `rotate::finish` (run by `Store::open`)
+  renames forward after the marker or discards before it. Tested by
+  aborting a child at both points.
+  **Limits:** an HSM vault (`keys.hsm`) is refused until a device exists
+  (Dan, 2026-12-12: no HSM for now). A recovered HSM vault comes out in
+  software. A standby must be re-seeded. Older bundles still open with
+  the old MK and the shares; after a compromise, old copies of the
+  database stay readable by whoever holds the old MK, so the runbook
+  still says to change every secret at its source. Drill:
+  `tools/m9-rotate`.

@@ -3,6 +3,7 @@
 //! ```text
 //! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C NAMES] [-S NAMES]]
 //! vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C NAMES] [-S NAMES]]
+//! vaultd rotate-master -d DIR
 //! vaultd serve -d DIR -l ADDR:PORT [-L HOST:PORT | -N] [-R HOST:PORT | --standby] [-u USER] [-g] [-D]
 //! ```
 //!
@@ -25,7 +26,7 @@ use vaultd::service::{self, CA_CERT};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-R STANDBY:PORT | --standby] [-u USER] [-g] [-D]"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd rotate-master -d DIR [-D]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-R STANDBY:PORT | --standby] [-u USER] [-g] [-D]"
     );
     ExitCode::from(2)
 }
@@ -273,31 +274,14 @@ fn recover(o: &Opts) -> Result<(), String> {
         .as_ref()
         .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
         .transpose()?;
+    let _lock = if dir.exists() {
+        Some(privsep::lock_dir(dir)?)
+    } else {
+        None
+    };
     // The shares rebuild RK, which opens MK: no core dumps, no swap.
     privsep::harden("recover", o.dev)?;
-    let mut sealed = vaultd::keeper::Sealed::new();
-    let stdin = std::io::stdin();
-    let mut line = zeroize::Zeroizing::new(String::new());
-    loop {
-        eprint!("share: ");
-        line.clear();
-        if std::io::BufRead::read_line(&mut stdin.lock(), &mut line).map_err(|e| e.to_string())?
-            == 0
-        {
-            return Err("not enough shares".into());
-        }
-        let Some(share) = unhex(line.trim()) else {
-            eprintln!("vaultd: not a share (hex); type it again");
-            continue;
-        };
-        match sealed.submit(&share) {
-            Ok(vaultd::keeper::Progress::Ready) => break,
-            Ok(vaultd::keeper::Progress::NeedMore { have, need }) => {
-                eprintln!("vaultd: {have} of {need} shares");
-            }
-            Err(_) => eprintln!("vaultd: not a valid share; type it again"),
-        }
-    }
+    let mut sealed = read_shares()?;
     let t = now();
     let mut r = vaultd::recover::recover(dir, &bytes, log.as_deref(), &mut sealed, t, &o.names)
         .map_err(|e| format!("recover: {e}"))?;
@@ -324,6 +308,70 @@ fn recover(o: &Opts) -> Result<(), String> {
             .as_ref()
             .map(|d| format!(" (in {})", d.display()))
             .unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Read shares from standard input, one per line in hex, until the
+/// threshold is held (the offline ceremonies).
+fn read_shares() -> Result<vaultd::keeper::Sealed, String> {
+    let mut sealed = vaultd::keeper::Sealed::new();
+    let stdin = std::io::stdin();
+    let mut line = zeroize::Zeroizing::new(String::new());
+    loop {
+        eprint!("share: ");
+        line.clear();
+        if std::io::BufRead::read_line(&mut stdin.lock(), &mut line).map_err(|e| e.to_string())?
+            == 0
+        {
+            return Err("not enough shares".into());
+        }
+        let Some(share) = unhex(line.trim()) else {
+            eprintln!("vaultd: not a share (hex); type it again");
+            continue;
+        };
+        match sealed.submit(&share) {
+            Ok(vaultd::keeper::Progress::Ready) => break,
+            Ok(vaultd::keeper::Progress::NeedMore { have, need }) => {
+                eprintln!("vaultd: {have} of {need} shares");
+            }
+            Err(_) => eprintln!("vaultd: not a valid share; type it again"),
+        }
+    }
+    Ok(sealed)
+}
+
+/// `rotate-master`: a new master key for the stopped vault in DIR, with k
+/// shares typed at its console (N65).
+fn rotate_master(o: &Opts) -> Result<(), String> {
+    let Some(dir) = &o.dir else {
+        return Err("rotate-master needs -d".into());
+    };
+    let _lock = privsep::lock_dir(dir)?;
+    // The shares rebuild RK and both master keys pass through: no core
+    // dumps, no swap.
+    privsep::harden("rotate-master", o.dev)?;
+    let mut sealed = read_shares()?;
+    let r = vaultd::rotate::rotate_master(dir, &mut sealed, now()).map_err(|e| match e {
+        service::ServiceError::Policy => {
+            "this vault has an HSM (keys.hsm): rotating its master key needs the device; not built"
+                .to_owned()
+        }
+        e => format!("rotate-master: {e}"),
+    })?;
+    println!(
+        "master key rotated in {}: {} values sealed again, {} tombstones kept; root {}.",
+        dir.display(),
+        r.values,
+        r.tombstones,
+        r.root_counter
+    );
+    match r.backup {
+        Some(c) => println!("A backup under the new key: backup root {c}."),
+        None => println!("No backup was written: run vaultctl backup now once it is up."),
+    }
+    println!(
+        "Shares, admin and host certificates and keeper.pub are unchanged. A standby must be\nre-seeded from this vault. Older backups still open with the old key (and the shares)."
     );
     Ok(())
 }
@@ -487,6 +535,7 @@ pub(crate) fn main() -> ExitCode {
     let r = match cmd.as_str() {
         "init" => init(&opts),
         "recover" => recover(&opts),
+        "rotate-master" => rotate_master(&opts),
         "serve" => serve(&opts),
         c => match c.strip_prefix("role:") {
             Some(name) => role(name, &opts),

@@ -13,7 +13,7 @@ drill fails is wrong. Run a drill with `sh tools/NAME/run.sh target/release`
 | [standby.md](standby.md) | Setting up a standby; takeover when the primary fails; re-seeding | m6-replicate |
 | [restore.md](restore.md) | Backups, checking them, rolling back to one; a rolled-back disk; recovery onto new hardware | m6-rollback, m6-replicate, m9-recover |
 | [hosts.md](hosts.md) | Adding a host; revoking a stolen one; adding or removing an admin | m2-smoke, m3-tpm |
-| [compromise.md](compromise.md) | Suspected master key compromise | none: MK rotation isn't built |
+| [compromise.md](compromise.md) | Suspected master key compromise: rotating the master key | m9-rotate |
 
 Throughout, `vaultctl` reads its connection from the environment:
 

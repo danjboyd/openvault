@@ -28,6 +28,7 @@ pub mod privsep;
 pub mod recover;
 pub mod replica;
 pub mod root;
+pub mod rotate;
 pub mod service;
 pub mod session;
 pub mod storage;

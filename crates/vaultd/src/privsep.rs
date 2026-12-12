@@ -109,6 +109,35 @@ pub fn set_child_user(uid: u32, gid: u32) {
     let _ = CHILD_USER.set((uid, gid));
 }
 
+/// The lock `serve`'s parent holds on its data directory for as long as
+/// it runs; the offline ceremonies (`recover`, `rotate-master`) take it
+/// too, so they never run beside a live vault.
+pub const SERVE_LOCK: &str = "serve.lock";
+
+/// Take the data directory's [`SERVE_LOCK`] without waiting. Keep the
+/// file open to hold it.
+///
+/// # Errors
+/// The directory holds a running vault, or the file can't be opened.
+pub fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let p = dir.join(SERVE_LOCK);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&p)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    f.try_lock().map_err(|_| {
+        format!(
+            "{} is in use: a vaultd serve is running on it (stop it first)",
+            dir.display()
+        )
+    })?;
+    Ok(f)
+}
+
 /// Hand the data directory tree to `uid`:`gid` (the parent, as root,
 /// before it confines itself): the store and logger write there as that
 /// user, and files `init` or `recover` made are root's. Symbolic links
@@ -960,6 +989,9 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
     // Before any spawn: std's exec-error pipe must not take a number
     // pass_fds overwrites in the child.
     sandbox::reserve_fds().map_err(|e| format!("reserve descriptors: {e}"))?;
+    // Held until the parent exits: no ceremony runs beside this vault,
+    // nor a second vault on the same directory.
+    let _lock = lock_dir(dir)?;
     if let Some((uid, gid)) = o.user {
         give_dir(dir, uid, gid)?;
     }
