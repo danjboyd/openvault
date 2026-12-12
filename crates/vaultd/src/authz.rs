@@ -10,6 +10,7 @@
 //! not reserved, latest version): this process can only narrow them.
 
 use crate::agents::is_reserved;
+use crate::guard::Guarded;
 use crate::policy::{self, Lease, Location, Policy, Requester, Tier};
 use proto::SecretName;
 use proto::codec::{put_blob, put_count, put_string};
@@ -69,28 +70,55 @@ fn changed_names(old: &Policy, new: &Policy) -> Vec<SecretName> {
     out
 }
 
-/// Evaluate policy in this process.
-#[derive(Debug, Default)]
+/// Evaluate policy in this process. Only the policy's text outlives a
+/// request, under an in-memory MAC ([`crate::guard`], N57); it is parsed
+/// again for each decision, so the parsed rules never outlive one.
+#[derive(Debug)]
 pub struct Local {
-    policy: Policy,
+    text: Guarded<Vec<u8>>,
+}
+
+const POLICY_TEXT: &str = "policy text";
+
+impl Default for Local {
+    fn default() -> Self {
+        Self {
+            text: Guarded::new(POLICY_TEXT, Vec::new()),
+        }
+    }
+}
+
+fn parse_text(text: &[u8]) -> Result<Policy, Reject> {
+    let src = core::str::from_utf8(text).map_err(|_| Reject::Invalid)?;
+    let parsed = policy::parse(src).map_err(|_| Reject::Invalid)?;
+    if parsed.secrets.keys().any(|n| is_reserved(n.as_str())) {
+        return Err(Reject::Invalid);
+    }
+    Ok(parsed)
 }
 
 impl Local {
-    fn parse(&self, text: &[u8]) -> Result<(Policy, Vec<SecretName>), Reject> {
-        let src = core::str::from_utf8(text).map_err(|_| Reject::Invalid)?;
-        let parsed = policy::parse(src).map_err(|_| Reject::Invalid)?;
-        if parsed.secrets.keys().any(|n| is_reserved(n.as_str())) {
-            return Err(Reject::Invalid);
+    /// The loaded policy, parsed from its checked text (empty: the empty
+    /// policy). It parsed when loaded, so a failure now is corruption.
+    fn current(&self) -> Policy {
+        let text = self.text.get();
+        if text.is_empty() {
+            return Policy::default();
         }
-        let changed = changed_names(&self.policy, &parsed);
+        parse_text(text).unwrap_or_else(|_| crate::guard::corrupted(POLICY_TEXT))
+    }
+
+    fn parse(&self, text: &[u8]) -> Result<(Policy, Vec<SecretName>), Reject> {
+        let parsed = parse_text(text)?;
+        let changed = changed_names(&self.current(), &parsed);
         Ok((parsed, changed))
     }
 }
 
 impl Authorizer for Local {
     fn load(&mut self, text: &[u8]) -> Result<Vec<SecretName>, Reject> {
-        let (parsed, changed) = self.parse(text)?;
-        self.policy = parsed;
+        let (_, changed) = self.parse(text)?;
+        self.text = Guarded::new(POLICY_TEXT, text.to_vec());
         Ok(changed)
     }
 
@@ -103,7 +131,7 @@ impl Authorizer for Local {
         name: &SecretName,
         who: &Requester<'_>,
     ) -> Result<Option<Lease>, Reject> {
-        Ok(self.policy.authorize(name, who))
+        Ok(self.current().authorize(name, who))
     }
 }
 

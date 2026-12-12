@@ -1199,3 +1199,19 @@ behind its seam until the owner decides otherwise.
   ends the checks; any other root, or a bare counter above the newest,
   halts the vault. Both admins and the outcome are in the vault's log;
   the requests are audit entries (`unseal-without-witnesses`).
+
+- **N57. In-memory MACs: what is guarded, and a mismatch stops the
+  process (M6, 2026-12-11).** `guard::Guarded<T>` keeps HMAC-SHA-256
+  over a value's canonical bytes, under a random key made once per
+  process, and checks it on every read. Guarded: the keeper's ledger
+  tree (frontier size, Merkle root, counter), each name's head (latest
+  version, deleted) and each record's leaf hash, each with the name it
+  is filed under, so one MAC per use whatever the history's length; and
+  the policy process's policy text, parsed again for each decision, so
+  the parsed rules never outlive a request. Enrollments aren't cached
+  (read from the store per request). The store's memory is checked by
+  the keeper on use (every record against its leaf hash; a root commits
+  only if the trees match) and by the daily scrub. A mismatch aborts the
+  process: memory can't be trusted, any child's exit restarts the set
+  sealed, and the state is rebuilt and checked from disk. A wrong answer
+  is never served; the cost is an unseal after a real bit flip.

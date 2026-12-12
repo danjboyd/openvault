@@ -274,9 +274,11 @@ Status (2026-12-10, overnight):
   frontier), checked on use: a flipped bit stops the process.
 
 Status (2026-12-11): the scrub is done (N53): store and keeper parts,
-daily, halting on any mismatch, `status` shows the last pass. Not done:
-the in-memory MACs. The daily child restarts move to M8 (Dan, ask
-11876): any restart reseals the whole set until `hsm-pin` unseal.
+daily, halting on any mismatch, `status` shows the last pass. The
+in-memory MACs are done (N57): the keeper's ledger tree, each name's
+head and each leaf, and the policy process's policy text. The daily
+child restarts move to M8 (Dan, ask 11876): any restart reseals the
+whole set until `hsm-pin` unseal.
 
 ### 5. Backups
 

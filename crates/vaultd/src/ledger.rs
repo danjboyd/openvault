@@ -9,7 +9,11 @@
 //! under its own key. From then on it extends its own frontier and counter
 //! for each write, and checks every record the store returns against the
 //! leaf hash it recorded.
+//!
+//! The tree and each name's view carry an in-memory MAC checked on every
+//! use ([`crate::guard`], N57).
 
+use crate::guard::{Canon, Guarded};
 use crate::root::SignedRoot;
 use crate::storage::Storage;
 use crate::store::StoreError;
@@ -20,19 +24,76 @@ use crypto::sign::DualPublicKey;
 use proto::SecretName;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Default, Clone)]
-struct NameView {
-    /// version → leaf hash of the record (values and tombstones).
-    leaves: BTreeMap<u64, Hash>,
+/// A name's latest version and whether it is deleted. The name it is
+/// filed under is in the MAC, so a changed map key shows.
+#[derive(Debug, Clone)]
+struct Head {
+    name: SecretName,
     latest: u64,
     deleted: bool,
 }
 
+/// The leaf hash of one record (value or tombstone).
+#[derive(Debug, Clone)]
+struct Leaf {
+    name: SecretName,
+    version: u64,
+    hash: Hash,
+}
+
+fn put_name(out: &mut Vec<u8>, n: &SecretName) {
+    let n = n.as_str().as_bytes();
+    out.extend_from_slice(&(n.len() as u64).to_be_bytes());
+    out.extend_from_slice(n);
+}
+
+impl Canon for Head {
+    fn canon(&self, out: &mut Vec<u8>) {
+        put_name(out, &self.name);
+        out.extend_from_slice(&self.latest.to_be_bytes());
+        out.push(u8::from(self.deleted));
+    }
+}
+
+impl Canon for Leaf {
+    fn canon(&self, out: &mut Vec<u8>) {
+        put_name(out, &self.name);
+        out.extend_from_slice(&self.version.to_be_bytes());
+        out.extend_from_slice(&self.hash);
+    }
+}
+
+/// One name: its head and its records' leaves, each guarded (one small
+/// MAC per use, whatever the number of versions).
+#[derive(Debug, Clone)]
+struct NameView {
+    head: Guarded<Head>,
+    leaves: BTreeMap<u64, Guarded<Leaf>>,
+}
+
+#[derive(Debug, Clone)]
+struct Tree {
+    frontier: Frontier,
+    counter: u64,
+}
+
+impl Canon for Tree {
+    fn canon(&self, out: &mut Vec<u8>) {
+        // The root hashes every frontier node, so a change to one shows.
+        out.extend_from_slice(&self.frontier.size().to_be_bytes());
+        out.extend_from_slice(&self.frontier.root());
+        out.extend_from_slice(&self.counter.to_be_bytes());
+    }
+}
+
+const TREE: &str = "ledger tree";
+const HEAD: &str = "ledger name";
+const LEAF: &str = "ledger leaf";
+
 /// What the keeper knows about the committed history.
 #[derive(Debug, Clone)]
 pub struct Ledger {
-    frontier: Frontier,
-    counter: u64,
+    tree: Guarded<Tree>,
     names: BTreeMap<SecretName, NameView>,
 }
 
@@ -87,8 +148,13 @@ impl Ledger {
         let root: SignedRoot = store.root()?.ok_or(StoreError::Corrupt)?;
         root.verify(root_pk).map_err(|_| StoreError::Corrupt)?;
         let mut l = Self {
-            frontier: Frontier::new(),
-            counter: root.body.counter,
+            tree: Guarded::new(
+                TREE,
+                Tree {
+                    frontier: Frontier::new(),
+                    counter: root.body.counter,
+                },
+            ),
             names: BTreeMap::new(),
         };
         for i in 0..root.body.tree_size {
@@ -96,9 +162,8 @@ impl Ledger {
             let next = l.next(&rec).map_err(|_| StoreError::Corrupt)?;
             l.apply_tree(next);
         }
-        if l.frontier.size() != root.body.tree_size
-            || !crypto::ct_eq(&l.frontier.root(), &root.body.merkle_root)
-        {
+        let (size, merkle) = l.tree();
+        if size != root.body.tree_size || !crypto::ct_eq(&merkle, &root.body.merkle_root) {
             return Err(StoreError::Corrupt);
         }
         Ok((l, root))
@@ -109,7 +174,11 @@ impl Ledger {
     /// # Errors
     /// [`StoreError::Invalid`] at `u64::MAX`.
     pub fn next_counter(&self) -> Result<u64, StoreError> {
-        self.counter.checked_add(1).ok_or(StoreError::Invalid)
+        self.tree
+            .get()
+            .counter
+            .checked_add(1)
+            .ok_or(StoreError::Invalid)
     }
 
     /// Check `rec` against the version rules and compute the tree after it.
@@ -118,7 +187,7 @@ impl Ledger {
     /// [`StoreError::Conflict`] for a wrong version; [`StoreError::NotFound`]
     /// for a tombstone on a missing or deleted name.
     pub fn next(&self, rec: &Record) -> Result<Next, StoreError> {
-        let view = self.names.get(rec.name());
+        let view = self.head(rec.name());
         let latest = view.map_or(0, |v| v.latest);
         if rec.version() != latest.checked_add(1).ok_or(StoreError::Invalid)? {
             return Err(StoreError::Conflict);
@@ -129,7 +198,7 @@ impl Ledger {
         }
         let bytes = rec.encode();
         let leaf = hash::leaf_hash(&bytes);
-        let mut frontier = self.frontier.clone();
+        let mut frontier = self.tree.get().frontier.clone();
         frontier.push(leaf)?;
         Ok(Next {
             frontier,
@@ -140,35 +209,61 @@ impl Ledger {
         })
     }
 
+    /// `name`'s head, checked: its MAC, and that it is filed under its
+    /// own name.
+    fn head(&self, name: &SecretName) -> Option<&Head> {
+        let h = self.names.get(name)?.head.get();
+        if h.name != *name {
+            crate::guard::corrupted(HEAD);
+        }
+        Some(h)
+    }
+
+    /// The leaf hash of `name` at `version`, checked likewise.
+    fn leaf(&self, name: &SecretName, version: u64) -> Option<&Hash> {
+        let l = self.names.get(name)?.leaves.get(&version)?.get();
+        if l.name != *name || l.version != version {
+            crate::guard::corrupted(LEAF);
+        }
+        Some(&l.hash)
+    }
+
     fn apply_tree(&mut self, next: Next) {
-        let v = self.names.entry(next.name).or_default();
-        v.leaves.insert(next.version, next.leaf);
-        v.latest = next.version;
-        v.deleted = next.tombstone;
-        self.frontier = next.frontier;
+        let head = Head {
+            name: next.name.clone(),
+            latest: next.version,
+            deleted: next.tombstone,
+        };
+        let leaf = Leaf {
+            name: next.name.clone(),
+            version: next.version,
+            hash: next.leaf,
+        };
+        let view = self.names.entry(next.name).or_insert_with(|| NameView {
+            head: Guarded::new(HEAD, head.clone()),
+            leaves: BTreeMap::new(),
+        });
+        view.head = Guarded::new(HEAD, head);
+        view.leaves.insert(next.version, Guarded::new(LEAF, leaf));
+        self.tree.update(|t| t.frontier = next.frontier);
     }
 
     /// Record a committed write (after its root is durable).
     pub fn apply(&mut self, next: Next, counter: u64) {
         self.apply_tree(next);
-        self.counter = counter;
+        self.tree.update(|t| t.counter = counter);
     }
 
     /// The version a new write of `name` must carry.
     #[must_use]
     pub fn next_version(&self, name: &SecretName) -> u64 {
-        self.names
-            .get(name)
-            .map_or(1, |v| v.latest.saturating_add(1))
+        self.head(name).map_or(1, |v| v.latest.saturating_add(1))
     }
 
     /// The latest live version of `name`, if any.
     #[must_use]
     pub fn latest(&self, name: &SecretName) -> Option<u64> {
-        self.names
-            .get(name)
-            .filter(|v| !v.deleted)
-            .map(|v| v.latest)
+        self.head(name).filter(|v| !v.deleted).map(|v| v.latest)
     }
 
     /// Check that `rec` is exactly the committed record for its name and
@@ -178,11 +273,7 @@ impl Ledger {
     /// [`StoreError::Corrupt`] if the keeper has no such record or the bytes
     /// differ.
     pub fn verify(&self, name: &SecretName, version: u64, rec: &Record) -> Result<(), StoreError> {
-        let leaf = self
-            .names
-            .get(name)
-            .and_then(|v| v.leaves.get(&version))
-            .ok_or(StoreError::Corrupt)?;
+        let leaf = self.leaf(name, version).ok_or(StoreError::Corrupt)?;
         if rec.name() != name
             || rec.version() != version
             || !crypto::ct_eq(&hash::leaf_hash(&rec.encode()), leaf)
@@ -196,15 +287,14 @@ impl Ledger {
     /// them.
     #[must_use]
     pub fn tree(&self) -> (u64, Hash) {
-        (self.frontier.size(), self.frontier.root())
+        let t = self.tree.get();
+        (t.frontier.size(), t.frontier.root())
     }
 
     /// Whether the keeper knows a committed record for this name and version.
     #[must_use]
     pub fn has(&self, name: &SecretName, version: u64) -> bool {
-        self.names
-            .get(name)
-            .is_some_and(|v| v.leaves.contains_key(&version))
+        self.leaf(name, version).is_some()
     }
 
     /// Live names under `prefix` with their latest versions, in name order,
@@ -222,7 +312,11 @@ impl Ledger {
         let start = after.map_or(Bound::Unbounded, |a| Bound::Excluded(a.clone()));
         self.names
             .range((start, Bound::Unbounded))
+            .map(|(n, v)| (n, v.head.get()))
             .filter(|(n, v)| {
+                if v.name != **n {
+                    crate::guard::corrupted(HEAD);
+                }
                 !v.deleted
                     && n.as_str().starts_with(prefix)
                     && skip.is_none_or(|s| !n.as_str().starts_with(s))
@@ -338,6 +432,42 @@ mod tests {
         s.submit(shares[0].as_slice()).unwrap();
         s.submit(shares[1].as_slice()).unwrap();
         s.unseal().map_err(|b| b.1)
+    }
+
+    /// A flipped bit in the tree or in a name's view fails its MAC (the
+    /// keeper would then stop: `guard::corrupted`).
+    #[test]
+    fn the_tree_and_each_view_are_guarded() {
+        use crate::root::RootBody;
+        let key = crypto::sign::DualSigningKey::generate().unwrap();
+        let r: [u8; 8] = crypto::rng::array();
+        let dir = std::env::temp_dir().join(format!("ov-ledger-g-{}", u64::from_be_bytes(r)));
+        let mut st = Store::open(&dir, key.public()).unwrap();
+        st.append(&crate::store::tests::value("a", 1, b"x"))
+            .unwrap();
+        let root = RootBody {
+            tree_size: st.tree_size(),
+            merkle_root: st.merkle_root(),
+            counter: st.next_counter(),
+            timestamp: 1,
+        }
+        .sign(&key)
+        .unwrap();
+        st.commit_root(&root).unwrap();
+        let mut l = super::Ledger::rebuild(&mut st, key.public()).unwrap();
+        assert_eq!(l.latest(&n("a")), Some(1));
+        assert!(l.tree.intact());
+        l.tree.raw_mut().counter ^= 1;
+        assert!(!l.tree.intact());
+        let view = l.names.values_mut().next().unwrap();
+        assert!(view.head.intact());
+        view.head.raw_mut().deleted = true;
+        assert!(!view.head.intact());
+        let leaf = view.leaves.values_mut().next().unwrap();
+        assert!(leaf.intact());
+        leaf.raw_mut().hash[0] ^= 1;
+        assert!(!leaf.intact());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
