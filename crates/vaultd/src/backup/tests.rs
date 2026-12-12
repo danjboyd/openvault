@@ -240,3 +240,18 @@ fn a_forged_restore_marker_is_refused() {
         log_before
     );
 }
+
+/// Writes a real bundle, without its trailing hash, as the seed for the
+/// `backup_bundle` fuzz target: `OV_FUZZ_SEED=path cargo test -- --ignored`.
+#[test]
+#[ignore = "writes a fuzz seed"]
+fn write_fuzz_seed() {
+    let Ok(out) = std::env::var("OV_FUZZ_SEED") else {
+        return;
+    };
+    let src = dir();
+    let (_key, mut st) = vault(&src.0);
+    write(&mut st).unwrap();
+    let bytes = std::fs::read(newest(&src.0)).unwrap();
+    std::fs::write(out, &bytes[..bytes.len() - 32]).unwrap();
+}
