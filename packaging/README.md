@@ -9,3 +9,12 @@
 
 Not built yet: the .rpm, the Windows MSI and the macOS .pkg (M5 and M7
 hosts), and release signing (signify(1), with a key the owner holds).
+
+## Off-host backups
+
+`backup-upload.sh` installs as `openvault-backup-upload` with vaultd. It
+sends new backup bundles to the backup bucket's write-only URL (N63;
+docs/runbooks/restore.md). Linux: `linux/openvault-backup-upload.timer`
+(installed, not enabled). OpenBSD: a root crontab line, which the
+install script prints, and `pkg_add curl`. Drill: `sh tools/m9-upload/run.sh`.
+

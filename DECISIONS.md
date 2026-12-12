@@ -1315,3 +1315,29 @@ behind its seam until the owner decides otherwise.
   in software (N58), and the shares unseal it. Moving it onto a new HSM
   is MK rotation (m9-plan.md). A standby is set up afresh with `-S`.
   Drill: `tools/m9-recover`.
+
+- **N63. Off-host backups: a nightly upload by a root script, outside the
+  vault's processes (M9, 2026-12-12; Dan's yes to ask 11901, item 2, and
+  to ask 11922 for devops to build the bucket).** The target is an OCI
+  Object Storage bucket (private, versioning on, a 90-day retention rule
+  locked once the first upload drill passes) that devops builds. The
+  vault gets a write-only pre-authenticated request URL (object writes,
+  no read, no list) in `/etc/openvault/backup-url`, mode 0600. A restore
+  credential with read access stays off the vault hosts. The vault's
+  processes keep no network beyond what they have: the store writes
+  bundles to the spool as before, and `openvault-backup-upload`
+  (packaging/backup-upload.sh) runs from cron or a systemd timer. It
+  PUTs each bundle not yet sent under `HOST/TIMESTAMP-COUNTER.ovb`, so
+  no name is reused, and lists what it sent in `backup/.uploaded`. A
+  failure is retried on the next run. It passes the URL to curl on
+  stdin, so `ps` doesn't show it, and refuses a URL file that others can
+  read or that isn't https ending in `/o/`. A stolen URL can only add
+  objects, and retention keeps every version.
+  **What the bucket holds:** bundles, with values sealed under MK and MK
+  and the signing keys sealed under RK, so they are useless without k
+  shares. Secret names, versions and times are in clear, as in the
+  vault's own log on disk; that is the spec's record format, and adding
+  a layer of encryption here would be inventing crypto. Needs curl
+  (`pkg_add curl` on OpenBSD). Drill: `tools/m9-upload` (a local
+  write-only PUT server in place of the bucket); the bucket drill waits
+  on devops.

@@ -65,6 +65,11 @@ install -d -m 0755 "$D$sbin"
 for b in $bins; do
 	install -m 0555 "$bindir/$b" "$D$sbin/$b"
 done
+# The off-host backup upload (N63), for the vault only. Not enabled: it
+# needs the bucket's URL in /etc/openvault/backup-url (root only) first.
+if [ "$collector" = 0 ]; then
+	install -m 0555 "$here/backup-upload.sh" "$D$sbin/openvault-backup-upload"
+fi
 # The data directory: root only. Kept if it exists (it holds the vault).
 if [ ! -d "$D$data" ]; then
 	install -d -m 0700 "$D$data"
@@ -88,6 +93,10 @@ OpenBSD)
 	fi
 	echo "installed: $sbin/{$(echo $bins | tr ' ' ',')}, /etc/rc.d/$rc, $data"
 	echo "next: rcctl start $rc (after the key ceremony, for vaultd)"
+	if [ "$collector" = 0 ]; then
+		echo "off-host backups: put the bucket URL in /etc/openvault/backup-url (mode 0600), then add to root's crontab:"
+		echo "  30 4 * * * $sbin/openvault-backup-upload"
+	fi
 	echo "--- pf.conf snippet (review; replace the tables):"
 	if [ "$collector" = 1 ]; then
 		cat <<PF
@@ -116,6 +125,9 @@ PF
 Linux)
 	install -d -m 0755 "$D/etc/systemd/system" "$D/etc/openvault"
 	install -m 0644 "$here/linux/vaultd.service" "$D/etc/systemd/system/vaultd.service"
+	for u in openvault-backup-upload.service openvault-backup-upload.timer; do
+		install -m 0644 "$here/linux/$u" "$D/etc/systemd/system/$u"
+	done
 	if [ ! -f "$D/etc/openvault/vaultd.env" ]; then
 		umask 077
 		printf 'VAULTD_LISTEN=%s\n# e.g. -L vaultlog.example:7444 -R vault2.example:7443\nVAULTD_FLAGS=\n' \
@@ -127,6 +139,8 @@ Linux)
 	fi
 	echo "installed: $sbin/{$(echo $bins | tr ' ' ',')}, vaultd.service, /etc/openvault/vaultd.env, $data"
 	echo "next: edit /etc/openvault/vaultd.env; systemctl start vaultd (after the key ceremony)"
+	echo "off-host backups: put the bucket URL in /etc/openvault/backup-url (mode 0600), then"
+	echo "  systemctl enable --now openvault-backup-upload.timer"
 	echo "--- firewall: allow tcp/$port from clients, admins and the other vault; ssh from admins only"
 	;;
 esac

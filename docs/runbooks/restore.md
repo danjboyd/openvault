@@ -16,8 +16,22 @@ vaultctl backup now
 vaultctl backup verify
 ```
 
-Copy the bundles off the host. The nightly upload to an off-host bucket
-is being set up; until then, copy them by hand.
+Bundles go off the host nightly: `openvault-backup-upload` (installed
+by install-vaultd.sh) sends each new one to the backup bucket, write-only.
+Set it up once the bucket exists:
+
+```sh
+umask 077; echo 'https://objectstorage.REGION.oraclecloud.com/p/TOKEN/n/NS/b/openvault-backups/o/' \
+    > /etc/openvault/backup-url                   # from devops; a credential
+openvault-backup-upload                          # sends what's in the spool; prints "N sent"
+systemctl enable --now openvault-backup-upload.timer   # Linux; OpenBSD: the crontab line it printed
+```
+
+A failed upload says so and is sent on the next run. The bucket keeps
+every bundle for 90 days; nobody can delete one early. Secret names,
+versions and times are readable in a bundle; values and keys are not.
+To restore from the bucket, get a read credential from devops, fetch the
+bundle you want, and use it as below.
 
 ## A disk that was rolled back
 

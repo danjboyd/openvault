@@ -1,0 +1,11 @@
+# Nightly, after the vault's own backup.
+[Unit]
+Description=OpenVault off-host backup upload, nightly
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=15m
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

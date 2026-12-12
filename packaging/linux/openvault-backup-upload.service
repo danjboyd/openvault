@@ -1,0 +1,12 @@
+# Upload new backup bundles off the host (packaging/backup-upload.sh).
+[Unit]
+Description=OpenVault off-host backup upload
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/openvault-backup-upload
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

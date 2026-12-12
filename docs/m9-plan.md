@@ -36,4 +36,7 @@ Status 2026-12-11. Done tonight:
    ceremony with k shares; drill `tools/m9-recover`.
 6. **Lint the man pages** with mandoc on the next OpenBSD start (tonight's
    edits to vaultd.8 and vaultctl.8 are unlinted).
-7. **Release signing** with signify(1), a key the owner holds.
+7. **Off-host backups** (N63): the uploader and its drill are done; the
+   drill against the real bucket waits on devops, then devops locks the
+   retention rule.
+8. **Release signing** with signify(1), a key the owner holds.
