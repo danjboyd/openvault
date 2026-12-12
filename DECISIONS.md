@@ -1403,3 +1403,38 @@ behind its seam until the owner decides otherwise.
   database stay readable by whoever holds the old MK, so the runbook
   still says to change every secret at its source. Drill:
   `tools/m9-rotate`.
+
+- **N66. The Windows agent is a TPM broker and a write-restricted child
+  (M9, 2026-12-12; Dan: "do 1-3"; completes N48).** The service process
+  keeps the unrestricted service SID the Platform Crypto Provider needs,
+  loads the TPM keys, and starts `vault-agent [conn] child` with
+  `CreateProcessAsUserW` under a write-restricted copy of its own token
+  (no extra privilege needed for a restricted copy of one's own token).
+  The restricting SIDs are the account, Everyone, `WRITE RESTRICTED`
+  (S-1-5-33) and the logon SID, as the SCM uses for
+  `SERVICE_SID_TYPE_RESTRICTED`. The child serves the pipe and the vault
+  connection; it refuses to serve unless `IsTokenRestricted` says so.
+  **Protocol** (`agent::broker`): the child's stdin and stdout, frames
+  `op ‖ u32 len ‖ body` up to 64 KiB, and only these ops: identity
+  point, KEM seed (once per connection), sign a 32-byte digest, quote a
+  nonce over the **broker's** PCR set (the child can't pick PCRs),
+  activate a credential through the AK or the identity key. No key
+  creation, export or deletion: enrollment runs as an administrator, in
+  one process, as before. A TPM failure is an answer; a malformed frame
+  ends the connection, and the broker kills the child.
+  **Lifetimes:** only the three standard handles are inherited
+  (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); the child is in a
+  kill-on-close job; the broker hardens itself (no child processes)
+  right after the spawn; when the child exits, the broker exits and the
+  SCM restarts the service.
+  **What the child still can do:** sign with the identity key and get
+  quotes, through the broker, for as long as it runs: the same as
+  before, which is what the agent needs. What it loses is write access
+  wherever a DACL doesn't also grant one of its restricting SIDs.
+  **Tested on the Windows vTPM VM:** enrolled, fetched `app/key` through
+  the pipe with both processes running as `NT SERVICE\vault-agent`; a
+  child started directly (unrestricted) refused; killing the child
+  stopped the broker and the SCM restarted both; killing the broker took
+  the child with it; a fetch worked after the restart. The broker
+  protocol has unit tests on Linux (round trips, the PCR set, one seed,
+  malformed frames).

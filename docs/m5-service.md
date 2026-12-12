@@ -25,14 +25,20 @@ service with the Service Control Manager:
 
 - **Account:** the virtual account `NT SERVICE\vault-agent`: no password,
   no profile shared with anything else, and its own service SID.
-- **Service SID type: unrestricted (N48).** The token carries the service
-  SID, so ACLs can name the agent alone. The spec's "restricted service
-  token" (a write-restricted token, where the service SID is also a
-  restricting SID) was tried: the Platform Crypto Provider then can't
-  open the TPM, which the agent needs for as long as it runs. So a
-  compromised agent can write wherever an ordinary local account can.
-  M9 hardening splits out a small TPM broker so the network- and
-  pipe-facing process can run write-restricted.
+- **Service SID type: unrestricted, and a write-restricted agent (N48,
+  N66).** The Platform Crypto Provider can't open the TPM from a
+  write-restricted token, so the service process keeps the unrestricted
+  service SID and is only a **TPM broker**: it loads the agent's keys,
+  starts the agent proper (`vault-agent [conn] child`) under a
+  write-restricted copy of its own token, and answers a fixed set of TPM
+  requests over the child's standard input and output (sign a digest,
+  quote its own PCR set, activate a credential, unseal the KEM seed once).
+  The child is what talks to the network and serves the pipe; it refuses
+  to start unless its token is restricted. The child's restricting SIDs
+  are the account, Everyone, `WRITE RESTRICTED` and the logon SID, as the
+  Service Control Manager would give a restricted service. The child is
+  in a job that dies with the broker, and the broker stops when the child
+  exits, so the service manager restarts both.
 - **Required privileges:** only `SeChangeNotifyPrivilege` (and
   `SeIncreaseWorkingSetPrivilege`, for locking memory), so the SCM strips
   every other privilege from the token.

@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 /// The TPM back end for this target: the Platform Crypto Provider on
-/// Windows (`platform_win`), `tss-esapi` elsewhere (`platform_tpm`, which
+/// Windows (`platform_win`, or through the TPM broker: N66), `tss-esapi` elsewhere (`platform_tpm`, which
 /// fails closed where there is no TPM stack).
 #[cfg(windows)]
-type Tpm = platform_win::Pcp;
+type Tpm = crate::broker::WinTpm;
 #[cfg(not(windows))]
 type Tpm = platform_tpm::Tpm;
 
@@ -256,6 +256,33 @@ fn private_dir(dir: &Path) -> Result<(), AgentError> {
     )))
 }
 
+/// Open the TPM named in `dir` and load the agent's keys into it: the
+/// TPM, the stored blobs and the TCTI string.
+fn open_tpm_parts(dir: &Path) -> Result<(Tpm, platform_tpm::Blobs, String), AgentError> {
+    let read = |f: &str| {
+        std::fs::read(dir.join(f))
+            .map(Zeroizing::new)
+            .map_err(|e| AgentError::State(format!("{}: {e}", dir.join(f).display())))
+    };
+    let tcti = String::from_utf8(read(TCTI_FILE)?.to_vec())
+        .map_err(|_| AgentError::State("bad tcti file".into()))?;
+    let tcti = tcti.trim().to_owned();
+    let blobs = platform_tpm::Blobs::decode(&read(TPM_FILE)?).map_err(tpm_err)?;
+    let mut tpm = Tpm::open(&tcti).map_err(tpm_err)?;
+    tpm.load(&blobs).map_err(tpm_err)?;
+    Ok((tpm, blobs, tcti))
+}
+
+/// The TPM back end with the agent's keys from `dir` loaded (the
+/// Windows broker serves from it).
+///
+/// # Errors
+/// [`AgentError::State`].
+#[cfg(windows)]
+pub(crate) fn open_tpm(dir: &Path) -> Result<Tpm, AgentError> {
+    open_tpm_parts(dir).map(|(t, _, _)| t)
+}
+
 fn tpm_err(e: platform_tpm::Error) -> AgentError {
     AgentError::State(format!("tpm: {e}"))
 }
@@ -339,11 +366,7 @@ impl Identity {
             .and_then(|s| vaultd::pki::parse_hex16(s.trim()))
             .ok_or_else(|| AgentError::State("bad enrollment file".into()))?;
         if dir.join(TPM_FILE).exists() {
-            let tcti = String::from_utf8(read(TCTI_FILE)?.to_vec())
-                .map_err(|_| AgentError::State("bad tcti file".into()))?;
-            let blobs = platform_tpm::Blobs::decode(&read(TPM_FILE)?).map_err(tpm_err)?;
-            let mut tpm = Tpm::open(tcti.trim()).map_err(tpm_err)?;
-            tpm.load(&blobs).map_err(tpm_err)?;
+            let (mut tpm, blobs, tcti) = open_tpm_parts(dir)?;
             let seed = tpm.unseal_seed().map_err(tpm_err)?;
             let kem = AgentKemSecret::from_seed(&seed).map_err(|_| AgentError::Crypto)?;
             let point = tpm.ident_point().map_err(tpm_err)?;
@@ -353,7 +376,7 @@ impl Identity {
                     tpm: Mutex::new(tpm),
                     point,
                     blobs,
-                    tcti: tcti.trim().to_owned(),
+                    tcti,
                 })),
                 kem,
             });

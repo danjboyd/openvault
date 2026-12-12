@@ -17,11 +17,9 @@ Status 2026-12-11. Done tonight:
 1. **Per-process users.** Done (N64): every child drops to
    `_vaultd`/`vaultd` after locking its memory; drills check it on Linux
    and OpenBSD.
-2. **Windows restricted token (N48).** Split the agent: a small TPM
-   broker with the unrestricted service SID that only signs and
-   decrypts with the agent's key, and the agent itself under a write-
-   restricted token, talking to the broker over a pipe with a fixed
-   message set. Needs the Windows VM to build and test.
+2. **Windows restricted token (N48).** Done (N66): the service is a TPM
+   broker and the agent proper runs as its write-restricted child;
+   tested on the Windows VM.
 3. **Clone claims from the frontend.** Done (N61): a claim suspends the
    host until an admin re-approves it, rather than revoking it for good.
 4. **Master key rotation.** Done (N65): `vaultd rotate-master`, an offline

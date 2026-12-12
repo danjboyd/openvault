@@ -16,13 +16,16 @@
 //!        -g vault-clients)
 //! ```
 //!
-//! `run` and `service` turn on the process mitigations first; `-D` carries
-//! on with a warning where that fails (development only).
+//! `run` and `service` are the TPM broker (DECISIONS N66): they load the
+//! TPM keys, start the agent proper as `vault-agent [conn] child` under a
+//! write-restricted token, and answer its TPM requests over its standard
+//! input and output. Both processes turn on the process mitigations; `-D`
+//! carries on with a warning where that fails (development only).
 
 use crate::cli::{Opts, enroll, server};
 use openvault_agent::identity::Identity;
-use openvault_agent::{Agent, local};
-use platform_win::{mitigate, pipe, service};
+use openvault_agent::{Agent, broker, local};
+use platform_win::{mitigate, pipe, restricted, service};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
@@ -33,18 +36,15 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Build the agent and its pipe; mitigations first.
+/// Build the agent and its pipe; mitigations first. In the restricted
+/// child, the TPM is the broker's.
 fn start(o: &Opts, dev: bool) -> Result<(Arc<Agent>, pipe::PipeServer), String> {
     // Locked buffers may need a bigger working set; without the privilege
     // they fail closed later, so this only warns.
     if let Err(e) = mitigate::enable_working_set_privilege() {
         eprintln!("vault-agent: WARNING: SeIncreaseWorkingSetPrivilege: {e}");
     }
-    match mitigate::harden() {
-        Ok(()) => {}
-        Err(e) if dev => eprintln!("vault-agent: WARNING: {e}; continuing (-D)"),
-        Err(e) => return Err(e.to_string()),
-    }
+    harden(dev)?;
     let ident = Identity::load(&o.dir).map_err(|e| e.to_string())?;
     let agent = Agent::new(server(o)?, ident).map_err(|e| e.to_string())?;
     let name = o.sock.to_str().ok_or("pipe name is not UTF-8")?;
@@ -57,37 +57,106 @@ fn start(o: &Opts, dev: bool) -> Result<(Arc<Agent>, pipe::PipeServer), String> 
     Ok((agent, server))
 }
 
-fn run_console(o: &Opts, dev: bool) -> Result<(), String> {
+fn harden(dev: bool) -> Result<(), String> {
+    match mitigate::harden() {
+        Ok(()) => Ok(()),
+        Err(e) if dev => {
+            eprintln!("vault-agent: WARNING: {e}; continuing (-D)");
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `child`: the agent proper, under the broker's write-restricted token;
+/// standard input and output are the broker (N66).
+fn run_child(o: &Opts, dev: bool) -> Result<(), String> {
+    use std::os::windows::io::AsHandle;
+    let own = |h: std::os::windows::io::BorrowedHandle<'_>| {
+        h.try_clone_to_owned()
+            .map(std::fs::File::from)
+            .map_err(|e| e.to_string())
+    };
+    // Fail closed: this process must be the restricted one.
+    match restricted::is_restricted() {
+        Ok(true) => {}
+        Ok(false) if dev => eprintln!("vault-agent: WARNING: child token not restricted (-D)"),
+        Ok(false) => return Err("child: the token is not restricted; refusing to serve".into()),
+        Err(e) => return Err(format!("child: reading the token: {e}")),
+    }
+    let from_broker = own(std::io::stdin().as_handle())?;
+    let to_broker = own(std::io::stdout().as_handle())?;
+    broker::use_broker(broker::Client::new(from_broker, to_broker));
     let (agent, server) = start(o, dev)?;
-    eprintln!("vault-agent: serving {}", o.sock.display());
+    eprintln!(
+        "vault-agent: serving {} (restricted, TPM through the broker)",
+        o.sock.display()
+    );
     local::serve_pipe(server, &agent);
-    Ok(())
+    Err("the pipe server stopped".into())
+}
+
+/// The broker (N66): load the TPM keys, start the agent proper as a
+/// write-restricted child, then answer its TPM requests until it exits.
+/// `on_start` gets the child, so a service stop can end it.
+fn run_broker(
+    o: &Opts,
+    dev: bool,
+    on_start: impl FnOnce(Arc<restricted::Process>),
+) -> Result<(), String> {
+    let mut tpm = broker::open_keys(&o.dir).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut args = conn_args(o)?;
+    args.push("child".into());
+    if dev {
+        args.push("-D".into());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let child = restricted::spawn(&exe, &refs).map_err(|e| format!("starting the agent: {e}"))?;
+    // After the spawn: the mitigations forbid child processes.
+    harden(dev)?;
+    let (to_child, from_child, proc_) = child.split();
+    let proc_ = Arc::new(proc_);
+    on_start(proc_.clone());
+    let served = broker::serve(&mut tpm, &vaultd::tpm_attest::PCRS, from_child, to_child);
+    // Whatever ended it, the child goes too.
+    proc_.kill();
+    let code = proc_.wait().map_err(|e| e.to_string())?;
+    match served {
+        Ok(()) => Err(format!("the agent exited (code {code})")),
+        Err(e) => Err(format!(
+            "the agent broke the broker protocol ({e}); stopped it"
+        )),
+    }
+}
+
+fn run_console(o: &Opts, dev: bool) -> Result<(), String> {
+    run_broker(o, dev, |_| eprintln!("vault-agent: broker running"))
 }
 
 fn run_service(o: Opts) -> Result<(), String> {
-    let slot: Arc<OnceLock<Arc<Agent>>> = Arc::new(OnceLock::new());
+    let slot: Arc<OnceLock<Arc<restricted::Process>>> = Arc::new(OnceLock::new());
     let stop_slot = slot.clone();
     service::dispatch(
         move || {
-            let (agent, server) = start(&o, false)?;
-            let _ = slot.set(agent.clone());
-            local::serve_pipe(server, &agent);
-            Err("the pipe server stopped".into())
+            run_broker(&o, false, |p| {
+                let _ = slot.set(p);
+            })
         },
         move || {
-            if let Some(a) = stop_slot.get() {
-                a.stop();
+            if let Some(p) = stop_slot.get() {
+                p.kill();
             }
         },
     )
     .map_err(|e| format!("not started by the Service Control Manager: {e}"))
 }
 
-/// The options the service will run with, as one command-line tail.
-fn service_args(o: &Opts) -> Result<String, String> {
-    let mut out = Vec::new();
+/// The connection options, as arguments (for the child and the service).
+fn conn_args(o: &Opts) -> Result<Vec<String>, String> {
     let dir = o.dir.to_str().ok_or("state directory is not UTF-8")?;
     let sock = o.sock.to_str().ok_or("pipe name is not UTF-8")?;
+    let mut out = Vec::new();
     for (flag, val) in [
         ("-H", o.addr.as_str()),
         ("-N", &o.name),
@@ -96,9 +165,20 @@ fn service_args(o: &Opts) -> Result<String, String> {
         ("-s", sock),
         ("-g", &o.group),
     ] {
-        if val.is_empty() {
-            continue;
+        if !val.is_empty() {
+            out.push(flag.to_owned());
+            out.push(val.to_owned());
         }
+    }
+    Ok(out)
+}
+
+/// The options the service will run with, as one command-line tail.
+fn service_args(o: &Opts) -> Result<String, String> {
+    let args = conn_args(o)?;
+    let mut out = Vec::new();
+    for pair in args.chunks(2) {
+        let [flag, val] = pair else { continue };
         // A trailing backslash would escape the closing quote.
         if val.contains('"') || val.ends_with('\\') {
             return Err(format!(
@@ -150,6 +230,8 @@ pub(crate) fn main() -> ExitCode {
         [cmd] if cmd == "run" => run_console(&o, false),
         [cmd, d] if cmd == "run" && d == "-D" => run_console(&o, true),
         [cmd] if cmd == "service" => run_service(o),
+        [cmd] if cmd == "child" => run_child(&o, false),
+        [cmd, d] if cmd == "child" && d == "-D" => run_child(&o, true),
         _ => return usage(),
     };
     match res {

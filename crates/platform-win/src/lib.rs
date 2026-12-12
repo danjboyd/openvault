@@ -17,6 +17,9 @@
 //! [`service`], [`mitigate`] and [`fs`] are the service wrapper, its
 //! process mitigations and its private state files (docs/m5-service.md).
 //!
+//! [`restricted`] starts the agent proper under a write-restricted
+//! token, as the TPM broker's child (DECISIONS N66).
+//!
 //! [`pipe`] is the local protocol's transport (`\\.\pipe\vault-agent`),
 //! used by the agent and by the client library.
 //!
@@ -33,6 +36,8 @@ pub mod mitigate;
 mod pcp;
 #[cfg(windows)]
 pub mod pipe;
+#[cfg(windows)]
+pub mod restricted;
 #[cfg(windows)]
 mod sec;
 #[cfg(windows)]

@@ -6,6 +6,7 @@
 //! every `FETCH`, and a cache entry is only ever served back to the same
 //! caller it was released to.
 
+pub mod broker;
 pub mod cache;
 #[cfg(any(unix, windows))]
 pub mod caller;
