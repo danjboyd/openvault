@@ -1134,6 +1134,7 @@ behind its seam until the owner decides otherwise.
   every value. A failure halts (sealed or not); the restart then fails
   at open on the same damage, so the vault stays down until an operator
   restores. The scrub of a large vault blocks the request that triggers
-  it. Not done yet: the spec's 24-hour child restarts (the keeper's
-  means resealing daily under quorum-only unseal; to be put to Dan
-  before it is turned on).
+  it. Not done yet: the spec's 24-hour child restarts. Any child's exit
+  restarts the whole set sealed (M1), so under quorum-only unseal a
+  daily restart means a daily two-person unseal; put to Dan (ask 11876)
+  before anything is turned on.

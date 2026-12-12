@@ -274,8 +274,8 @@ Status (2026-12-10, overnight):
 
 Status (2026-12-11): the scrub is done (N53): store and keeper parts,
 daily, halting on any mismatch, `status` shows the last pass. Not done:
-the daily child restarts (the keeper's needs Dan's go: a daily unseal)
-and the in-memory MACs.
+the daily child restarts (any restart reseals the whole set until M8's
+TPM unseal: with Dan, ask 11876) and the in-memory MACs.
 
 ### 5. Backups
 
