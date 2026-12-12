@@ -539,10 +539,20 @@ pub struct Vault<S: Storage = Store> {
     promote_vote: Option<([u8; 32], u64)>,
     /// When the last scrub passed (Unix seconds; 0: not yet).
     last_scrub: u64,
+    /// When the nightly backup and the weekly check last ran (or were
+    /// last tried: a failure is retried after [`HOUSEKEEPING_RETRY`]).
+    last_backup: u64,
+    last_backup_verify: u64,
 }
 
 /// How often the integrity scrub runs (M6 piece 4).
 pub const SCRUB_EVERY: u64 = 24 * 60 * 60;
+/// How often a backup bundle is written (M6 piece 5).
+pub const BACKUP_EVERY: u64 = 24 * 60 * 60;
+/// How often the newest bundle is checked (`backup verify`).
+pub const BACKUP_VERIFY_EVERY: u64 = 7 * 24 * 60 * 60;
+/// How soon a failed backup or check is tried again.
+pub const HOUSEKEEPING_RETRY: u64 = 60 * 60;
 
 /// How long a first promote vote waits for the second admin's.
 pub const PROMOTE_WINDOW: u64 = 15 * 60;
@@ -564,6 +574,66 @@ impl<S: Storage> Vault<S> {
             link: None,
             promote_vote: None,
             last_scrub: 0,
+            last_backup: 0,
+            last_backup_verify: 0,
+        }
+    }
+
+    /// Write a backup bundle now (`backup now`); its root counter.
+    ///
+    /// # Errors
+    /// Store errors (nothing pending must be in the way; a standby or a
+    /// store that can't back up refuses).
+    pub fn backup_now(&mut self, now: u64) -> Result<u64> {
+        self.live()?;
+        let c = self.store.backup()?;
+        self.last_backup = now;
+        Ok(c)
+    }
+
+    /// Check the newest bundle (`backup verify`); its root counter.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] with none; [`StoreError::Corrupt`] for a
+    /// bundle that fails.
+    pub fn backup_verify(&mut self, now: u64) -> Result<u64> {
+        self.live()?;
+        let c = self.store.backup_verify()?;
+        self.last_backup_verify = now;
+        Ok(c)
+    }
+
+    /// The nightly backup and the weekly check, when due (a primary only;
+    /// a standby's copy is the primary's). Failures are logged and tried
+    /// again an hour later; they don't stop the vault.
+    pub fn backups_if_due(&mut self, now: u64) {
+        if self.standby || self.halted {
+            return;
+        }
+        let due = |last: u64, every: u64| last == 0 || now.saturating_sub(last) >= every;
+        let retry = |every: u64| now.saturating_sub(every).saturating_add(HOUSEKEEPING_RETRY);
+        if due(self.last_backup, BACKUP_EVERY) {
+            match self.backup_now(now) {
+                Ok(c) => eprintln!("vaultd[keeper]: backup written (counter {c})"),
+                // Nothing committed yet: nothing to back up.
+                Err(ServiceError::Store(StoreError::Conflict)) if self.ledger.tree().0 == 0 => {
+                    self.last_backup = now;
+                }
+                Err(e) => {
+                    eprintln!("vaultd[keeper]: backup failed: {e}");
+                    self.last_backup = retry(BACKUP_EVERY);
+                }
+            }
+        }
+        if due(self.last_backup_verify, BACKUP_VERIFY_EVERY) {
+            match self.backup_verify(now) {
+                Ok(c) => eprintln!("vaultd[keeper]: backup verified (counter {c})"),
+                Err(ServiceError::Store(StoreError::NotFound)) => self.last_backup_verify = now,
+                Err(e) => {
+                    eprintln!("vaultd[keeper]: BACKUP VERIFY FAILED: {e}");
+                    self.last_backup_verify = retry(BACKUP_VERIFY_EVERY);
+                }
+            }
         }
     }
 

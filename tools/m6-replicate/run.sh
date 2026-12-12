@@ -71,6 +71,10 @@ echo "--- writes reach both"
 printf 'one' | "$B/vaultctl" put app/a
 printf 'two' | "$B/vaultctl" put app/b
 printf 'three' | "$B/vaultctl" rotate app/a
+echo "--- backup now and verify on the primary"
+"$B/vaultctl" backup now
+"$B/vaultctl" backup verify
+$SUDO ls "$W/data/backup" | grep -q '\.ovb$' || { echo "FAIL: no backup bundle"; exit 1; }
 "$B/vaultctl" status | tee st.out
 grep -q "standby=current" st.out || { echo "FAIL: the primary doesn't show its standby current"; exit 1; }
 pc=$(sed 's/.*counter=\([0-9]*\).*/\1/' st.out)

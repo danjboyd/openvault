@@ -12,6 +12,7 @@ pub mod adminsig;
 pub mod agents;
 pub mod audit;
 pub mod authz;
+pub mod backup;
 #[cfg(test)]
 mod crashtest;
 pub mod ipc;

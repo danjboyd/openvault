@@ -288,6 +288,11 @@ TPM unseal: with Dan, ask 11876) and the in-memory MACs.
 - Drill: back up, destroy the data directory, restore, unseal with real
   shares, verify.
 
+Status (2026-12-11): bundles, `backup now`, `backup verify`, daily and
+weekly runs done (N54); the replication drill backs up and verifies.
+Not done: restore (and with it bringing the unseal key, which bundles
+leave out), shipping off-box (needs a bucket), the restore drill.
+
 ### 6. Docs and runbooks
 
 - vaultd(8), vaultctl(8) and vault-collect(8) updates; runbooks for

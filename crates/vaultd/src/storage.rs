@@ -190,6 +190,21 @@ pub trait Storage {
     fn scrub(&mut self) -> Result<(), StoreError> {
         Err(StoreError::Invalid)
     }
+    /// Write a backup bundle ([`crate::backup::write`]); its root counter.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn backup(&mut self) -> Result<u64, StoreError> {
+        Err(StoreError::Invalid)
+    }
+    /// Check the newest bundle ([`crate::backup::verify_newest`]); its
+    /// root counter.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn backup_verify(&mut self) -> Result<u64, StoreError> {
+        Err(StoreError::Invalid)
+    }
 }
 
 impl Storage for Store {
@@ -207,6 +222,12 @@ impl Storage for Store {
     }
     fn scrub(&mut self) -> Result<(), StoreError> {
         Self::scrub(self)
+    }
+    fn backup(&mut self) -> Result<u64, StoreError> {
+        crate::backup::write(self)
+    }
+    fn backup_verify(&mut self) -> Result<u64, StoreError> {
+        crate::backup::verify_newest(self.dir(), self.root_pk())
     }
     fn mark_promoted(&mut self) -> Result<(), StoreError> {
         fsutil::replace(self.dir(), PROMOTED, b"promoted\n")

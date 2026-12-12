@@ -207,6 +207,15 @@ the entry is signed yet.
 .It Cm audit verify
 Ask the vault to check its whole audit log: the hash chain, every
 signature and every signed root.
+.It Cm backup now
+Write a backup bundle of the committed database to the vault's
+.Pa backup
+directory now (the vault also writes one each day, and keeps the newest
+seven).
+.It Cm backup verify
+Restore the newest bundle into a scratch directory and check it there:
+its signed root under this vault's root key, and every record against
+the root's Merkle tree (the vault also does this each week).
 .It Cm audit check Ar log
 Check a copy of the audit log offline, with only
 .Pa keeper.pub

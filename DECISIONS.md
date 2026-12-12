@@ -1138,3 +1138,22 @@ behind its seam until the owner decides otherwise.
   restarts the whole set sealed (M1), so under quorum-only unseal a
   daily restart means a daily two-person unseal; put to Dan (ask 11876)
   before anything is turned on.
+
+- **N54. Backup bundles: one file, ciphertext and public data only (M6,
+  2026-12-11).** A bundle (`backup/<counter>.ovb` in the data
+  directory, the newest 7 kept) holds the signed root, every committed
+  record (values sealed under the master key), the sealed master-key and
+  signing-key blobs, the public root key and the CA certificate, with a
+  trailing SHA-256 that catches damage early; trust comes from the root
+  signature over the records' Merkle tree. The store process writes it
+  (it holds the data; the keeper has no filesystem). Left out, because
+  they are stored in clear and a bundle goes off-box (spec: ciphertext
+  only): `unseal.key` and the TLS, node and logger keys. So a restore
+  must bring or make the unseal key; that is for the restore command
+  (with `restore --allow-rollback`), still to come. `backup verify`
+  restores the newest bundle into a scratch directory, opens it as a
+  store would and scrubs it. An unsealed primary writes one daily and
+  checks the newest weekly, at requests like the scrub (N53); failures
+  are logged and retried hourly, and don't stop the vault. Shipping
+  bundles off-box (object storage with a retention lock) needs a bucket:
+  Dan's spend, when we get there.

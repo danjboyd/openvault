@@ -182,6 +182,10 @@ Any mismatch halts the vault, which restarts sealed; nothing is repaired
 in memory.
 .Nm vaultctl Cm status
 shows when the last scrub passed.
+An unsealed primary also writes a backup bundle each day and checks the
+newest each week
+.Pq Nm vaultctl Cm backup ;
+a failure is logged and tried again an hour later.
 .Pp
 Hosts enroll and fetch secrets through
 .Xr vault-agent 8 ;
@@ -195,6 +199,12 @@ master key, sealed under the root key
 signing keys and CA key, sealed under the root key
 .It Ar dir Ns /log
 append-only, signed record log
+.It Ar dir Ns /backup/
+backup bundles, one per root counter, the newest seven: the signed root,
+every record, and the sealed and public key files; nothing stored in
+clear (not
+.Pa unseal.key
+or any TLS key)
 .It Ar dir Ns /tls.key
 TLS server key, stored unencrypted so a sealed vault can be unsealed over TLS
 .It Ar dir Ns /unseal.key

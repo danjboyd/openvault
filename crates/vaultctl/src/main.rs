@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify"
     );
     ExitCode::from(2)
 }
@@ -184,6 +184,21 @@ fn signed(c: &Conn, mut req: VaultMsg) -> Result<VaultMsg, String> {
     adminseal::sign_request(&mut req, |label, msg| sign(c, label, msg).map_err(Error))
         .map_err(|Error(e)| e)?;
     Ok(req)
+}
+
+/// The commands that are a request ID and nothing else.
+fn simple(args: &[String]) -> Option<VaultMsg> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let m = AdminSimple { request_id: rid() };
+    Some(match words.as_slice() {
+        ["status"] => VaultMsg::AdminStatus(m),
+        ["pending"] => VaultMsg::AdminEnrollPending(m),
+        ["ops"] => VaultMsg::AdminOpsPending(m),
+        ["audit", "verify"] => VaultMsg::AdminAuditVerify(m),
+        ["backup", "now"] => VaultMsg::AdminBackupNow(m),
+        ["backup", "verify"] => VaultMsg::AdminBackupVerify(m),
+        _ => return None,
+    })
 }
 
 /// A signed one-admin request that names an ID (`revoke`, `promote`).
@@ -401,8 +416,8 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
     }
     let name = |s: &String| SecretName::new(s).map_err(|_| format!("bad secret name {s:?}"));
     let req = match rest {
+        _ if simple(rest).is_some() => simple(rest).ok_or("unreachable")?,
         [cmd, prefix] if cmd == "keygen" => return keygen(prefix).map(Some),
-        [cmd] if cmd == "status" => VaultMsg::AdminStatus(AdminSimple { request_id: rid() }),
         [cmd] if cmd == "unseal" => return unseal(&c).map(Some),
         [cmd, n] if cmd == "put" => sealed_put(&c, name(n)?, false)?,
         [cmd, flag, id, n] if cmd == "get" && flag == "--op" => {
@@ -426,16 +441,12 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
             });
             signed(&c, req)?
         }
-        [cmd] if cmd == "pending" => {
-            VaultMsg::AdminEnrollPending(AdminSimple { request_id: rid() })
-        }
         [cmd, sub, id, fp, host, rest @ ..]
             if cmd == "enroll" && sub == "approve" && rest.len() <= 1 =>
         {
             let tier = parse_tier(rest.first())?;
             return approve(&c, id, fp, host, tier).map(Some);
         }
-        [cmd] if cmd == "ops" => VaultMsg::AdminOpsPending(AdminSimple { request_id: rid() }),
         [cmd, sub, rest @ ..] if cmd == "audit" && sub == "tail" && rest.len() <= 1 => {
             let count = match rest.first() {
                 Some(n) => n.parse().map_err(|_| "bad count")?,
@@ -448,9 +459,6 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         }
         [cmd, sub, log] if cmd == "audit" && sub == "check" => {
             return audit_check(&c, log).map(Some);
-        }
-        [cmd, sub] if cmd == "audit" && sub == "verify" => {
-            VaultMsg::AdminAuditVerify(AdminSimple { request_id: rid() })
         }
         [cmd, sub, rest @ ..] if cmd == "admin" => return admin_cmd(&c, sub, rest).map(Some),
         [cmd, id] if cmd == "approve" => return approve_op(&c, id, false).map(Some),

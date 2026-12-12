@@ -144,6 +144,8 @@ const S_CATCHUP_FINISH: u8 = 15;
 const S_DISCARD_PENDING: u8 = 16;
 const S_MARK_PROMOTED: u8 = 17;
 const S_SCRUB: u8 = 18;
+const S_BACKUP: u8 = 19;
+const S_BACKUP_VERIFY: u8 = 20;
 const R_OK: u8 = 0x80;
 const R_ERR: u8 = 0x81;
 
@@ -293,6 +295,15 @@ fn store_op<S: Storage>(
             r.finish()?;
             store.next_version(&name).map(|v| put_u64(&mut out, v))
         }
+        S_BACKUP | S_BACKUP_VERIFY => {
+            r.finish()?;
+            if op == S_BACKUP {
+                store.backup()
+            } else {
+                store.backup_verify()
+            }
+            .map(|c| put_u64(&mut out, c))
+        }
         S_LIST => {
             let prefix = r.string()?;
             r.finish()?;
@@ -362,6 +373,14 @@ impl<T: Read + Write> StoreClient<T> {
             Ok(_) | Err(IpcError::Protocol) => Err(StoreError::Corrupt),
             Err(IpcError::Io) => Err(StoreError::Io),
         }
+    }
+
+    fn call_u64(&mut self, op: u8) -> Result<u64, StoreError> {
+        let out = self.call(op, &[])?;
+        let mut r = Reader::new(&out);
+        let v = r.u64().map_err(|_| StoreError::Corrupt)?;
+        r.finish().map_err(|_| StoreError::Corrupt)?;
+        Ok(v)
     }
 
     fn opt_record(out: &[u8]) -> Result<Option<Record>, StoreError> {
@@ -452,6 +471,14 @@ impl<T: Read + Write> Storage for StoreClient<T> {
 
     fn scrub(&mut self) -> Result<(), StoreError> {
         self.call(S_SCRUB, &[]).map(|_| ())
+    }
+
+    fn backup(&mut self) -> Result<u64, StoreError> {
+        self.call_u64(S_BACKUP)
+    }
+
+    fn backup_verify(&mut self) -> Result<u64, StoreError> {
+        self.call_u64(S_BACKUP_VERIFY)
     }
 
     fn root(&mut self) -> Result<Option<SignedRoot>, StoreError> {

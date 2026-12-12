@@ -340,6 +340,18 @@ impl Store {
             .map_or(1, |r| r.body.counter.saturating_add(1))
     }
 
+    /// Whether a standby's catch-up is in progress.
+    #[must_use]
+    pub fn catching_up(&self) -> bool {
+        self.catchup.is_some()
+    }
+
+    /// The root-signing public key the store checks roots with.
+    #[must_use]
+    pub fn root_pk(&self) -> &DualPublicKey {
+        &self.root_pk
+    }
+
     /// True if a record is appended but not committed.
     #[must_use]
     pub fn has_pending(&self) -> bool {

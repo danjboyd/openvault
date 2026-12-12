@@ -152,9 +152,12 @@ impl<S: Storage> State<S> {
     fn scrub_if_due(&mut self, now: u64) {
         let due = |last: u64| last == 0 || now.saturating_sub(last) >= crate::service::SCRUB_EVERY;
         match self {
-            Self::Unsealed(v, _) if !v.is_halted() && due(v.last_scrub()) => {
+            Self::Unsealed(v, _) if !v.is_halted() => {
                 // A failure halts the vault; the error is logged there.
-                let _ = v.scrub(now);
+                if due(v.last_scrub()) {
+                    let _ = v.scrub(now);
+                }
+                v.backups_if_due(now);
             }
             Self::Sealed(sv, _) if due(sv.last_scrub()) => {
                 if sv.scrub(now).is_err() {
@@ -236,6 +239,9 @@ impl<S: Storage> State<S> {
         }
         let (mut reply, pushes) = match &req {
             VaultMsg::AdminPromote(m) => (self.promote(m, signer.as_ref(), now), Vec::new()),
+            VaultMsg::AdminBackupNow(_) | VaultMsg::AdminBackupVerify(_) => {
+                (self.backup(&req, now), Vec::new())
+            }
             _ => self.admin_inner(req, now),
         };
         if let Self::Unsealed(v, _) = &*self
@@ -582,6 +588,20 @@ impl<S: Storage> State<S> {
                         more,
                     })
                 })
+        })
+    }
+
+    /// `backup now` and `backup verify` (M6 piece 5).
+    fn backup(&mut self, req: &VaultMsg, now: u64) -> VaultMsg {
+        let rid = *req.request_id();
+        let write = matches!(req, VaultMsg::AdminBackupNow(_));
+        self.with_vault(rid, |v, _| {
+            if write {
+                v.backup_now(now)
+            } else {
+                v.backup_verify(now)
+            }
+            .map(|_| ok_reply(rid))
         })
     }
 
@@ -1304,9 +1324,10 @@ mod tests {
         let backup = VaultMsg::AdminBackupNow(AdminSimple {
             request_id: [4; 16],
         });
-        assert!(
-            matches!(st.handle("alice", backup, 5), VaultMsg::Error(e) if e.code == ErrorCode::UNAVAILABLE)
-        );
+        assert!(matches!(
+            st.handle("alice", backup, 5),
+            VaultMsg::AdminOk(_)
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
