@@ -10,14 +10,27 @@
 //! write (spec: "Wrap is done twice and compared").
 //!
 //! `wrapped_dek` layout: `wrap_nonce(24) || sealed_dek(32 + 16)`.
+//!
+//! Storage format 2 (a vault with an HSM, M8, DECISIONS N58) wraps the DEK
+//! with the YubiHSM 2's Wrap Data instead ([`crate::hsmwrap`]: the HSM, or
+//! software under the same key): `wrapped_dek` is `nonce(13) ||
+//! AES-256-CCM(DEK) || tag(16)`, with no AAD. The secret's own ciphertext
+//! is still XChaCha20-Poly1305 under the DEK with the full record AAD, so a
+//! wrapped DEK moved to another record fails there. The HSM picks its own
+//! nonce, so "wrap twice and compare" becomes "wrap, unwrap, compare".
 
 use crate::aead::{self, NONCE_LEN, TAG_LEN};
 use crate::keys::{KEY_LEN, Key32};
 use crate::{Error, Result, ct_eq, rng};
 use memlock::LockedBuf;
 
-/// Storage format version this code writes.
+/// Storage format version this code writes without an HSM.
 pub const FORMAT_VERSION: u16 = 1;
+/// Storage format of a vault with an HSM: the DEK under Wrap Data.
+pub const FORMAT_HSM: u16 = 2;
+/// Length of a format 2 `wrapped_dek`.
+pub const WRAPPED_DEK_HSM_LEN: usize =
+    crate::hsmwrap::NONCE_LEN + KEY_LEN + crate::hsmwrap::TAG_LEN;
 /// Largest secret the vault stores (spec non-goal: blobs; cap 64 KiB).
 pub const MAX_SECRET_LEN: usize = 64 * 1024;
 /// Length of `wrapped_dek`.
@@ -143,6 +156,81 @@ pub fn open(mk: &Key32, aad: &RecordAad<'_>, rec: &SealedRecord) -> Result<Locke
     aead::open_locked(dek.as_slice(), &rec.nonce, &aad_bytes, &rec.ciphertext)
 }
 
+/// Wraps and unwraps DEKs under MK in the format 2 layout: the HSM, or
+/// [`crate::hsmwrap`] in software.
+pub trait DekWrap {
+    /// `nonce(13) || AES-256-CCM(dek) || tag(16)`.
+    ///
+    /// # Errors
+    /// The HSM's or the cipher's failure.
+    fn wrap_dek(&self, dek: &[u8]) -> Result<Vec<u8>>;
+    /// The DEK, in locked memory.
+    ///
+    /// # Errors
+    /// [`Error::Decrypt`] for a wrapped DEK that doesn't open.
+    fn unwrap_dek(&self, wrapped: &[u8]) -> Result<LockedBuf>;
+}
+
+/// Format 2 [`seal`]: the DEK wrapped by `w`, then unwrapped again and
+/// compared with the original in constant time.
+///
+/// # Errors
+/// As [`seal`]; [`Error::InvalidInput`] unless `aad` is format 2;
+/// [`Error::IntegrityFault`] if the unwrapped DEK differs (caller MUST
+/// abort).
+pub fn seal_hsm(w: &dyn DekWrap, aad: &RecordAad<'_>, plaintext: &[u8]) -> Result<SealedRecord> {
+    if aad.format_version != FORMAT_HSM || plaintext.is_empty() || plaintext.len() > MAX_SECRET_LEN
+    {
+        return Err(Error::InvalidInput);
+    }
+    let dek = Key32::generate()?;
+    let nonce: [u8; NONCE_LEN] = rng::array();
+    let aad_bytes = aad.encode()?;
+    let ciphertext = aead::seal(dek.expose(), &nonce, &aad_bytes, plaintext)?;
+    let wrapped_dek = w.wrap_dek(dek.expose())?;
+    let back = w
+        .unwrap_dek(&wrapped_dek)
+        .map_err(|_| Error::IntegrityFault)?;
+    if wrapped_dek.len() != WRAPPED_DEK_HSM_LEN || !ct_eq(back.as_slice(), dek.expose()) {
+        return Err(Error::IntegrityFault);
+    }
+    Ok(SealedRecord {
+        wrapped_dek,
+        nonce,
+        ciphertext,
+    })
+}
+
+/// Format 2 [`open`].
+///
+/// # Errors
+/// As [`open`].
+pub fn open_hsm(w: &dyn DekWrap, aad: &RecordAad<'_>, rec: &SealedRecord) -> Result<LockedBuf> {
+    if aad.format_version != FORMAT_HSM || rec.wrapped_dek.len() != WRAPPED_DEK_HSM_LEN {
+        return Err(Error::Decrypt);
+    }
+    let aad_bytes = aad.encode()?;
+    let dek = w.unwrap_dek(&rec.wrapped_dek)?;
+    if dek.len() != KEY_LEN {
+        return Err(Error::Decrypt);
+    }
+    aead::open_locked(dek.as_slice(), &rec.nonce, &aad_bytes, &rec.ciphertext)
+}
+
+/// [`crate::hsmwrap`] in software under one AES-256 key: format 2 without
+/// an HSM (quorum recovery, a standby, tests).
+#[derive(Debug)]
+pub struct SoftWrap(pub Key32);
+
+impl DekWrap for SoftWrap {
+    fn wrap_dek(&self, dek: &[u8]) -> Result<Vec<u8>> {
+        crate::hsmwrap::wrap(self.0.expose(), dek)
+    }
+    fn unwrap_dek(&self, wrapped: &[u8]) -> Result<LockedBuf> {
+        crate::hsmwrap::unwrap(self.0.expose(), wrapped)
+    }
+}
+
 /// Write-path step 4: decrypt what was read back from disk and compare it,
 /// in constant time, with the plaintext that was meant to be written.
 ///
@@ -175,6 +263,54 @@ mod tests {
             version,
             policy_hash: &PH,
         }
+    }
+
+    /// Unwraps every DEK to the same wrong bytes.
+    struct Liar(SoftWrap);
+
+    impl DekWrap for Liar {
+        fn wrap_dek(&self, dek: &[u8]) -> Result<Vec<u8>> {
+            self.0.wrap_dek(dek)
+        }
+        fn unwrap_dek(&self, _: &[u8]) -> Result<LockedBuf> {
+            Ok(LockedBuf::from_slice(&[7; 32])?)
+        }
+    }
+
+    #[test]
+    fn format_2_round_trips_and_binds_the_aad() {
+        let w = SoftWrap(Key32::generate().unwrap());
+        let a = RecordAad {
+            format_version: FORMAT_HSM,
+            name: "db/pw",
+            version: 1,
+            policy_hash: &PH,
+        };
+        let rec = seal_hsm(&w, &a, b"hunter2").unwrap();
+        assert_eq!(rec.wrapped_dek.len(), WRAPPED_DEK_HSM_LEN);
+        assert_eq!(open_hsm(&w, &a, &rec).unwrap().as_slice(), b"hunter2");
+        // Format 1 AAD, another name, another MK: refused.
+        assert!(seal_hsm(&w, &aad("db/pw", 1), b"x").is_err());
+        let b = RecordAad {
+            name: "db/other",
+            ..a
+        };
+        assert_eq!(open_hsm(&w, &b, &rec).unwrap_err(), Error::Decrypt);
+        let other = SoftWrap(Key32::generate().unwrap());
+        assert!(open_hsm(&other, &a, &rec).is_err());
+        // A wrapped DEK moved to another record fails at the record AEAD.
+        let rec2 = seal_hsm(&w, &a, b"other").unwrap();
+        let moved = SealedRecord {
+            wrapped_dek: rec2.wrapped_dek,
+            ..rec.clone()
+        };
+        assert_eq!(open_hsm(&w, &a, &moved).unwrap_err(), Error::Decrypt);
+        // A wrapper that unwraps to something else is an integrity fault.
+        let liar = Liar(SoftWrap(Key32::generate().unwrap()));
+        assert_eq!(
+            seal_hsm(&liar, &a, b"x").unwrap_err(),
+            Error::IntegrityFault
+        );
     }
 
     #[test]

@@ -1215,3 +1215,19 @@ behind its seam until the owner decides otherwise.
   process: memory can't be trusted, any child's exit restarts the set
   sealed, and the state is rebuilt and checked from disk. A wrong answer
   is never served; the cost is an unseal after a real bit flip.
+
+- **N58. An HSM vault wraps DEKs in the YubiHSM's own format, in
+  software too (M8, 2026-12-11; docs/m8-plan.md).** The YubiHSM 2 wraps
+  data only as AES-CCM with its 13-byte nonce and 16-byte tag, no AAD; a
+  standby has no HSM and opens the same replicated records (spec
+  § Replication). So a vault with an HSM writes storage format 2: the DEK
+  is wrapped as `nonce(13) || AES-256-CCM || tag(16)` under MK, by the
+  HSM in `hsm-pin` mode and by `crypto::hsmwrap` (RustCrypto `ccm`,
+  checked against OpenSSL's vectors) after a quorum unseal. MK is an
+  AES-256 key held in the HSM as a non-exportable wrap key and, sealed
+  under RK as today, for recovery and the standby: "MK never in host
+  memory" is a property of `hsm-pin` mode, as the spec's "RK is not used
+  day to day" implies. The record's ciphertext stays XChaCha20-Poly1305
+  under the DEK with the full AAD, which keeps the binding the format 1
+  wrap AAD gave; the double wrap becomes wrap, unwrap and compare. Format
+  1 vaults are unchanged; moving one onto an HSM is an MK rotation.

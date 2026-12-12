@@ -25,6 +25,8 @@ provider-aws-lc = ["dep:aws-lc-rs"]
 openvault-memlock = { path = "../memlock" }
 aws-lc-rs = { version = "1.19.0", optional = true }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+ccm = { version = "0.6.1", default-features = false }
+aes = { version = "0.9.4", features = ["zeroize"] }
 x-wing = { version = "0.1.1", features = ["zeroize"] }
 vsss-rs = { version = "6.0.1", default-features = false, features = ["std", "zeroize"] }
 getrandom = { version = "0.4.4", default-features = false }

@@ -27,6 +27,7 @@ compile_error!("openvault-crypto needs a provider feature; only `provider-aws-lc
 pub mod aead;
 pub mod e2e;
 pub mod hash;
+pub mod hsmwrap;
 pub mod ident;
 pub mod kcv;
 pub mod kdf;
