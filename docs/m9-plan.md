@@ -9,8 +9,10 @@ Status 2026-12-11. Done tonight:
 - Re-seeding a standby after a takeover (`init -S` issues the standby's
   own node certificate), drilled.
 - Runbooks (`docs/runbooks/`), each tied to a drill.
-- `packaging/install-vaultd.sh`, Debian packages, an OpenBSD port
-  skeleton, the external-review guide and bundle.
+- `packaging/install-vaultd.sh`, Debian packages (Depends from the
+  binaries' libraries; not yet installed on a fresh machine), the OpenBSD
+  port (built, installed and run under rcctl on OpenBSD 8.0), the
+  external-review guide and bundle.
 
 ## Left, and how
 

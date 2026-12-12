@@ -1,11 +1,14 @@
-# security/openvault: SKELETON, NOT YET BUILT in a ports tree (M9).
-# To finish it on an OpenBSD box with /usr/ports:
-#   1. Tag a release; set V and the GH_TAGNAME below.
+# security/openvault. Built and installed on OpenBSD 8.0 from a local
+# distfile (packaging/openbsd/README.md). For a release:
+#   1. Tag it; set V below.
 #   2. make makesum
-#   3. make modcargo-gen-crates > crates.inc; add ".include "crates.inc""
-#      and make makesum again.
+#   3. make modcargo-gen-crates > crates.inc (keep only the
+#      MODCARGO_CRATES lines), add '.include "crates.inc"' before
+#      bsd.port.mk, then make makesum again.
 #   4. make test; make package; make port-lib-depends-check
 #   5. make update-plist, then check pkg/PLIST against the one here.
+# The _vaultd uid/gid (800 in pkg/PLIST) is a placeholder until one is
+# reserved in infrastructure/db/user.list.
 
 COMMENT =	on-prem post-quantum secrets vault (server and tools)
 
@@ -20,10 +23,10 @@ MAINTAINER =	OpenVault <noreply@openvault.invalid>
 # ISC
 PERMIT_PACKAGE =	Yes
 
-WANTLIB +=	${MODCARGO_WANTLIB} c c++abi m pthread
+WANTLIB +=	${MODCARGO_WANTLIB} c c++abi pthread
 
 MODULES =	devel/cargo
-BUILD_DEPENDS =	devel/cmake devel/ninja lang/go
+BUILD_DEPENDS =	devel/cmake/core devel/ninja lang/go
 # aws-lc-sys builds with cmake, ninja and go (spec decision 2).
 
 CONFIGURE_STYLE =	cargo
@@ -36,9 +39,9 @@ do-install:
 	${INSTALL_PROGRAM} ${MODCARGO_TARGET_DIR}/release/vaultd \
 	    ${MODCARGO_TARGET_DIR}/release/vault-collect ${PREFIX}/sbin
 	${INSTALL_PROGRAM} ${MODCARGO_TARGET_DIR}/release/vaultctl ${PREFIX}/bin
-	.for m in vaultd.8 vault-collect.8 vaultctl.8 policy.conf.5
+.for m in vaultd.8 vault-collect.8 vaultctl.8 policy.conf.5
 	${INSTALL_MAN} ${WRKSRC}/docs/man/${m} ${PREFIX}/man/man${m:E}
-	.endfor
+.endfor
 	${INSTALL_DATA_DIR} ${PREFIX}/share/openvault/runbooks
 	${INSTALL_DATA} ${WRKSRC}/docs/runbooks/*.md ${PREFIX}/share/openvault/runbooks
 

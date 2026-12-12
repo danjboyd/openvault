@@ -1,7 +1,7 @@
 @newgroup _vaultd:800
 @newuser _vaultd:800:_vaultd:daemon:OpenVault vaultd children:/var/empty:/sbin/nologin
-@rcscript ${RCDIR}/vaultd
 @rcscript ${RCDIR}/vault_collect
+@rcscript ${RCDIR}/vaultd
 @bin bin/vaultctl
 @man man/man5/policy.conf.5
 @man man/man8/vault-collect.8
