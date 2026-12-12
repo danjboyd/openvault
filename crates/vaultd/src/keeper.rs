@@ -14,6 +14,12 @@
 //!    DECISIONS F4.
 //! 4. MK wraps every secret's DEK (`crypto::record`).
 //!
+//! A vault with an HSM (M8, N58, N59): MK is an AES-256 key (`mk.blob` of
+//! kind [`KIND_MK_HSM`]) and DEKs are wrapped in the YubiHSM's format
+//! (storage format 2). Unsealed by quorum, the keeper does that in
+//! software under MK; unsealed by PIN ([`unseal_pin`]), it holds only an
+//! HSM session, and the signing keys come from `keys.hsm`.
+//!
 //! Blob layout: `magic "OVKB" | version u8 | kind u8 | mk_kcv [32] |
 //! nonce [24] | sealed`. AAD is everything before `nonce`, so the kind and the
 //! KCV cannot be swapped. `mk_kcv` is the KCV of MK (in both blobs, so either
@@ -24,7 +30,7 @@ use crate::root::{RootBody, SignedRoot};
 use core::fmt;
 use crypto::e2e::AgentKemSecret;
 use crypto::keys::{KEY_LEN, Key32};
-use crypto::record::{self, RecordAad, SealedRecord};
+use crypto::record::{self, RecordAad, SealedRecord, SoftWrap};
 use crypto::sign::{DualPublicKey, DualSigningKey};
 use crypto::{aead, ct_eq, kcv, rng, shamir};
 use memlock::LockedBuf;
@@ -33,6 +39,8 @@ const MAGIC: &[u8; 4] = b"OVKB";
 const BLOB_VERSION: u8 = 1;
 const KIND_MK: u8 = 1;
 const KIND_KEYS: u8 = 2;
+/// `mk.blob` of a vault with an HSM: MK is the HSM's AES-256 wrap key.
+pub const KIND_MK_HSM: u8 = 3;
 const HEADER_LEN: usize = 4 + 1 + 1 + kcv::KCV_LEN;
 const MK_KCV_LABEL: &[u8] = b"openvault/mk";
 const TAG_ROOT_SEEDS: u8 = 1;
@@ -53,6 +61,8 @@ pub enum KeeperError {
     BadShare,
     /// MK no longer matches its KCV: memory corruption. Fatal.
     MkCorrupt,
+    /// The HSM refused (wrong PIN, locked, unavailable).
+    Hsm(crate::hsm::HsmError),
 }
 
 impl fmt::Display for KeeperError {
@@ -63,6 +73,7 @@ impl fmt::Display for KeeperError {
             Self::WrongKey => f.write_str("shares do not open this vault"),
             Self::BadShare => f.write_str("bad share"),
             Self::MkCorrupt => f.write_str("master key failed its check value"),
+            Self::Hsm(e) => write!(f, "{e}"),
         }
     }
 }
@@ -173,6 +184,31 @@ pub struct CeremonyOutput {
     pub keys_blob: Vec<u8>,
     /// The first signed root: empty tree, counter 1.
     pub genesis_root: SignedRoot,
+    /// With an HSM: the signing keys for the PIN path (`keys.hsm`).
+    pub keys_hsm: Option<Vec<u8>>,
+}
+
+/// MK as the keeper holds it.
+enum Mk {
+    /// Format 1: XChaCha20-Poly1305 wraps.
+    Xchacha(Key32),
+    /// Format 2 in software (an HSM vault unsealed by quorum).
+    Ccm(SoftWrap),
+    /// Format 2 in the HSM (unsealed by PIN): MK isn't here at all.
+    Hsm {
+        session: Box<dyn crate::hsm::Session>,
+        probe: Vec<u8>,
+    },
+}
+
+impl core::fmt::Debug for Mk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Xchacha(_) => "Mk::Xchacha",
+            Self::Ccm(_) => "Mk::Ccm",
+            Self::Hsm { .. } => "Mk::Hsm",
+        })
+    }
 }
 
 /// Generate RK, MK and the signing keys, seal them and the internal CA key
@@ -182,6 +218,35 @@ pub struct CeremonyOutput {
 /// # Errors
 /// Crypto or locked-memory failures; invalid `k`/`n`; an empty CA key.
 pub fn ceremony(k: u8, n: u8, now: u64, ca_key_pkcs8: &[u8]) -> Result<(CeremonyOutput, Unsealed)> {
+    ceremony_inner(k, n, now, ca_key_pkcs8, None)
+}
+
+/// [`ceremony`] for a vault with an HSM: MK is put into `device` behind
+/// `pin`, `mk.blob` is of kind [`KIND_MK_HSM`], and `keys.hsm` is written
+/// and then opened once through the device, which checks that the device
+/// holds this MK.
+///
+/// # Errors
+/// As [`ceremony`]; [`KeeperError::Hsm`] if the device refuses.
+pub fn ceremony_hsm(
+    k: u8,
+    n: u8,
+    now: u64,
+    ca_key_pkcs8: &[u8],
+    device: &mut dyn crate::hsm::Device,
+    pin: &[u8],
+) -> Result<(CeremonyOutput, Unsealed)> {
+    let (out, keeper) = ceremony_inner(k, n, now, ca_key_pkcs8, Some((device, pin)))?;
+    Ok((out, keeper))
+}
+
+fn ceremony_inner(
+    k: u8,
+    n: u8,
+    now: u64,
+    ca_key_pkcs8: &[u8],
+    hsm: Option<(&mut dyn crate::hsm::Device, &[u8])>,
+) -> Result<(CeremonyOutput, Unsealed)> {
     let rk = Key32::generate()?;
     let mk = Key32::generate()?;
     let root_key = DualSigningKey::generate()?;
@@ -189,7 +254,8 @@ pub fn ceremony(k: u8, n: u8, now: u64, ca_key_pkcs8: &[u8]) -> Result<(Ceremony
     let admin_seal = AgentKemSecret::generate()?;
     let mk_kcv = kcv::compute(mk.expose(), MK_KCV_LABEL)?;
 
-    let mk_blob = seal_blob(&rk, KIND_MK, &mk_kcv, mk.expose())?;
+    let mk_kind = if hsm.is_some() { KIND_MK_HSM } else { KIND_MK };
+    let mk_blob = seal_blob(&rk, mk_kind, &mk_kcv, mk.expose())?;
     let bundle = encode_bundle(&[
         (TAG_ROOT_SEEDS, root_key.expose_seeds()),
         (TAG_AUDIT_SEEDS, audit_key.expose_seeds()),
@@ -201,6 +267,18 @@ pub fn ceremony(k: u8, n: u8, now: u64, ca_key_pkcs8: &[u8]) -> Result<(Ceremony
     let shares = shamir::split(&rk, k, n)?;
     drop(rk);
 
+    let (mk, keys_hsm) = match hsm {
+        None => (Mk::Xchacha(mk), None),
+        Some((device, pin)) => {
+            device.put_mk(pin, mk.expose()).map_err(KeeperError::Hsm)?;
+            let soft = SoftWrap(mk);
+            let file = crate::hsm::seal_keys(&soft, &mk_kcv, bundle.as_slice())?;
+            // The device must hold this very MK: open the file through it.
+            let session = device.open(pin).map_err(KeeperError::Hsm)?;
+            crate::hsm::open_keys(session.as_ref(), &file).map_err(|_| KeeperError::WrongKey)?;
+            (Mk::Ccm(soft), Some(file))
+        }
+    };
     let keeper = Unsealed {
         mk,
         mk_kcv,
@@ -221,6 +299,7 @@ pub fn ceremony(k: u8, n: u8, now: u64, ca_key_pkcs8: &[u8]) -> Result<(Ceremony
             mk_blob,
             keys_blob,
             genesis_root,
+            keys_hsm,
         },
         keeper,
     ))
@@ -310,7 +389,11 @@ impl Sealed {
     fn unseal_inner(&self, mk_blob: &[u8], keys_blob: &[u8]) -> Result<Unsealed> {
         let views: Vec<&[u8]> = self.shares.iter().map(LockedBuf::as_slice).collect();
         let rk = shamir::combine(&views).map_err(|_| KeeperError::BadShare)?;
-        let (mk_bytes, mk_kcv) = open_blob(&rk, KIND_MK, mk_blob)?;
+        let kind = mk_blob.get(5).copied().ok_or(KeeperError::BadBlob)?;
+        if kind != KIND_MK && kind != KIND_MK_HSM {
+            return Err(KeeperError::BadBlob);
+        }
+        let (mk_bytes, mk_kcv) = open_blob(&rk, kind, mk_blob)?;
         let (bundle, keys_kcv) = open_blob(&rk, KIND_KEYS, keys_blob)?;
         drop(rk);
         if mk_bytes.len() != KEY_LEN || !ct_eq(&mk_kcv, &keys_kcv) {
@@ -319,29 +402,53 @@ impl Sealed {
         if !kcv::verify(mk_bytes.as_slice(), MK_KCV_LABEL, &mk_kcv)? {
             return Err(KeeperError::MkCorrupt);
         }
-        let mk = Key32::from_slice(mk_bytes.as_slice())?;
-        let root_key = DualSigningKey::from_seeds(bundle_item(bundle.as_slice(), TAG_ROOT_SEEDS)?)?;
-        let audit_key =
-            DualSigningKey::from_seeds(bundle_item(bundle.as_slice(), TAG_AUDIT_SEEDS)?)?;
-        let ca_key = LockedBuf::from_slice(bundle_item(bundle.as_slice(), TAG_CA_KEY)?)
-            .map_err(crypto::Error::from)?;
-        let admin_seal =
-            AgentKemSecret::from_seed(bundle_item(bundle.as_slice(), TAG_ADMIN_SEAL)?)?;
-        Ok(Unsealed {
-            mk,
-            mk_kcv,
-            root_key,
-            audit_key,
-            ca_key,
-            admin_seal,
-        })
+        let key = Key32::from_slice(mk_bytes.as_slice())?;
+        let mk = if kind == KIND_MK_HSM {
+            Mk::Ccm(SoftWrap(key))
+        } else {
+            Mk::Xchacha(key)
+        };
+        from_bundle(mk, mk_kcv, bundle.as_slice())
     }
+}
+
+fn from_bundle(mk: Mk, mk_kcv: [u8; kcv::KCV_LEN], bundle: &[u8]) -> Result<Unsealed> {
+    let root_key = DualSigningKey::from_seeds(bundle_item(bundle, TAG_ROOT_SEEDS)?)?;
+    let audit_key = DualSigningKey::from_seeds(bundle_item(bundle, TAG_AUDIT_SEEDS)?)?;
+    let ca_key =
+        LockedBuf::from_slice(bundle_item(bundle, TAG_CA_KEY)?).map_err(crypto::Error::from)?;
+    let admin_seal = AgentKemSecret::from_seed(bundle_item(bundle, TAG_ADMIN_SEAL)?)?;
+    Ok(Unsealed {
+        mk,
+        mk_kcv,
+        root_key,
+        audit_key,
+        ca_key,
+        admin_seal,
+    })
+}
+
+/// Unseal by HSM PIN (`hsm-pin` mode): `session` is the device opened
+/// with the PIN; `keys_hsm` is the `keys.hsm` file. MK stays in the HSM.
+///
+/// # Errors
+/// [`KeeperError::WrongKey`] if the file doesn't open under the HSM's key
+/// (another vault's HSM, or a damaged file); [`KeeperError::BadBlob`].
+pub fn unseal_pin(session: Box<dyn crate::hsm::Session>, keys_hsm: &[u8]) -> Result<Unsealed> {
+    let opened =
+        crate::hsm::open_keys(session.as_ref(), keys_hsm).map_err(|_| KeeperError::WrongKey)?;
+    let probe = crate::hsm::probe_of(keys_hsm).map_err(|_| KeeperError::BadBlob)?;
+    from_bundle(
+        Mk::Hsm { session, probe },
+        opened.mk_kcv,
+        opened.bundle.as_slice(),
+    )
 }
 
 /// The unsealed keeper. Dropping it wipes every key it holds.
 #[derive(Debug)]
 pub struct Unsealed {
-    mk: Key32,
+    mk: Mk,
     mk_kcv: [u8; kcv::KCV_LEN],
     root_key: DualSigningKey,
     audit_key: DualSigningKey,
@@ -398,10 +505,40 @@ impl Unsealed {
     /// # Errors
     /// [`KeeperError::MkCorrupt`] (fatal: the caller aborts).
     pub fn check_mk(&self) -> Result<()> {
-        if kcv::verify(self.mk.expose(), MK_KCV_LABEL, &self.mk_kcv)? {
+        let key = match &self.mk {
+            Mk::Xchacha(k) | Mk::Ccm(SoftWrap(k)) => k,
+            Mk::Hsm { session, probe } => {
+                return crate::hsm::check_probe(session.as_ref(), probe)
+                    .map_err(|_| KeeperError::MkCorrupt);
+            }
+        };
+        if kcv::verify(key.expose(), MK_KCV_LABEL, &self.mk_kcv)? {
             Ok(())
         } else {
             Err(KeeperError::MkCorrupt)
+        }
+    }
+
+    /// The storage format this keeper writes: 1, or 2 with an HSM.
+    #[must_use]
+    pub fn record_format(&self) -> u16 {
+        match self.mk {
+            Mk::Xchacha(_) => record::FORMAT_VERSION,
+            Mk::Ccm(_) | Mk::Hsm { .. } => record::FORMAT_HSM,
+        }
+    }
+
+    /// Whether MK is held only by the HSM (unsealed by PIN).
+    #[must_use]
+    pub const fn mk_in_hsm(&self) -> bool {
+        matches!(self.mk, Mk::Hsm { .. })
+    }
+
+    fn wrapper(&self) -> Option<&dyn record::DekWrap> {
+        match &self.mk {
+            Mk::Xchacha(_) => None,
+            Mk::Ccm(w) => Some(w),
+            Mk::Hsm { session, .. } => Some(session.as_ref()),
         }
     }
 
@@ -413,7 +550,11 @@ impl Unsealed {
     /// `IntegrityFault` if the two wraps differ).
     pub fn seal_record(&self, aad: &RecordAad<'_>, plaintext: &[u8]) -> Result<SealedRecord> {
         self.check_mk()?;
-        Ok(record::seal(&self.mk, aad, plaintext)?)
+        match (&self.mk, self.wrapper()) {
+            (Mk::Xchacha(k), _) => Ok(record::seal(k, aad, plaintext)?),
+            (_, Some(w)) => Ok(record::seal_hsm(w, aad, plaintext)?),
+            (_, None) => Err(KeeperError::Crypto(crypto::Error::InvalidInput)),
+        }
     }
 
     /// Write-path step 4: decrypt what the store read back from disk and
@@ -427,7 +568,14 @@ impl Unsealed {
         rec: &SealedRecord,
         original: &[u8],
     ) -> Result<()> {
-        Ok(record::verify_readback(&self.mk, aad, rec, original)?)
+        let pt = self
+            .open_record(aad, rec)
+            .map_err(|_| KeeperError::Crypto(crypto::Error::IntegrityFault))?;
+        if ct_eq(pt.as_slice(), original) {
+            Ok(())
+        } else {
+            Err(KeeperError::Crypto(crypto::Error::IntegrityFault))
+        }
     }
 
     /// Decrypt a stored record.
@@ -435,7 +583,16 @@ impl Unsealed {
     /// # Errors
     /// `Decrypt` for any damaged or mismatched record.
     pub fn open_record(&self, aad: &RecordAad<'_>, rec: &SealedRecord) -> Result<LockedBuf> {
-        Ok(record::open(&self.mk, aad, rec)?)
+        match (&self.mk, aad.format_version) {
+            (Mk::Xchacha(k), record::FORMAT_VERSION) => Ok(record::open(k, aad, rec)?),
+            (Mk::Ccm(_) | Mk::Hsm { .. }, record::FORMAT_HSM) => {
+                let w = self
+                    .wrapper()
+                    .ok_or(KeeperError::Crypto(crypto::Error::Decrypt))?;
+                Ok(record::open_hsm(w, aad, rec)?)
+            }
+            _ => Err(KeeperError::Crypto(crypto::Error::Decrypt)),
+        }
     }
 
     /// Write-path step 6: sign a new database root.
@@ -593,6 +750,7 @@ mod tests {
             mk_blob: mk.unwrap_or_else(|| o.mk_blob.clone()),
             keys_blob: keys.unwrap_or_else(|| o.keys_blob.clone()),
             genesis_root: o.genesis_root.clone(),
+            keys_hsm: o.keys_hsm.clone(),
         }
     }
 

@@ -63,7 +63,11 @@ fn err(request_id: [u8; 16], code: ErrorCode) -> VaultMsg {
 fn code_for(e: ServiceError) -> ErrorCode {
     match e {
         ServiceError::NotFound | ServiceError::Store(StoreError::NotFound) => ErrorCode::NOT_FOUND,
-        ServiceError::Keeper(KeeperError::BadShare | KeeperError::WrongKey)
+        ServiceError::Keeper(
+            KeeperError::BadShare
+            | KeeperError::WrongKey
+            | KeeperError::Hsm(crate::hsm::HsmError::WrongPin | crate::hsm::HsmError::Locked),
+        )
         | ServiceError::AdminAuth => ErrorCode::DENIED,
         ServiceError::Store(StoreError::Conflict | StoreError::Invalid) | ServiceError::Policy => {
             ErrorCode::BAD_REQUEST
@@ -71,9 +75,11 @@ fn code_for(e: ServiceError) -> ErrorCode {
         ServiceError::NotInitialised => ErrorCode::SEALED,
         ServiceError::RolledBack => ErrorCode::ROLLED_BACK,
         ServiceError::NoWitness => ErrorCode::NO_WITNESS,
+        // (Any other HSM error: no HSM here, or none answering.)
         ServiceError::StandbyUnavailable
         | ServiceError::StandbyDiverged
-        | ServiceError::NotReplicated => ErrorCode::UNAVAILABLE,
+        | ServiceError::NotReplicated
+        | ServiceError::Keeper(KeeperError::Hsm(_)) => ErrorCode::UNAVAILABLE,
         _ => ErrorCode::INTERNAL,
     }
 }
@@ -690,13 +696,16 @@ impl<S: Storage> State<S> {
     }
 
     fn unseal(&mut self, rid: [u8; 16], kind: UnsealKind, material: &[u8], now: u64) -> VaultMsg {
-        if kind != UnsealKind::Share {
-            // HSM unseal is decision 2's alternative; not built.
-            return err(rid, ErrorCode::UNAVAILABLE);
-        }
         let Self::Sealed(sv, _) = self else {
             return ok_reply(rid);
         };
+        if kind == UnsealKind::HsmPin {
+            let pin = match sv.open_pin(&rid, material) {
+                Ok(p) => p,
+                Err(e) => return err(rid, code_for(e)),
+            };
+            return self.finish_unseal(rid, now, Some(pin.as_slice()));
+        }
         let share = match sv.open_share(&rid, material) {
             Ok(s) => s,
             Err(e) => return err(rid, code_for(e)),
@@ -709,10 +718,19 @@ impl<S: Storage> State<S> {
             Ok(Progress::NeedMore { .. }) => return self.status(rid),
             Ok(Progress::Ready) => {}
         }
+        self.finish_unseal(rid, now, None)
+    }
+
+    /// The shares are all in, or a PIN came: unseal.
+    fn finish_unseal(&mut self, rid: [u8; 16], now: u64, pin: Option<&[u8]>) -> VaultMsg {
         let Self::Sealed(sv, agents) = core::mem::replace(self, Self::Poisoned) else {
             return err(rid, ErrorCode::INTERNAL);
         };
-        match sv.unseal() {
+        let opened = match pin {
+            Some(p) => sv.unseal_pin(p),
+            None => sv.unseal(),
+        };
+        match opened {
             Ok(mut v) => {
                 // Unsealed without witnesses: both approvals must hold up
                 // against the CA key and the allowlist, before anything

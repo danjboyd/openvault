@@ -16,6 +16,7 @@ pub mod backup;
 #[cfg(test)]
 mod crashtest;
 pub mod guard;
+pub mod hsm;
 pub mod ipc;
 pub mod keeper;
 pub mod ledger;

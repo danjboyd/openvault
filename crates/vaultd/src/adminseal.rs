@@ -124,6 +124,33 @@ pub fn unseal_info(rid: &[u8; 16], nonce: &[u8; 16]) -> Result<Vec<u8>, crypto::
     info(b"unseal", rid, &[nonce])
 }
 
+/// Context for an HSM PIN sealed to the unseal key (M8): not a share's, so
+/// neither can be sent as the other.
+///
+/// # Errors
+/// Never.
+pub fn unseal_pin_info(rid: &[u8; 16], nonce: &[u8; 16]) -> Result<Vec<u8>, crypto::Error> {
+    info(b"unseal-hsm-pin", rid, &[nonce])
+}
+
+/// An `ADMIN_UNSEAL` of kind `HsmPin` with `pin` sealed to `k`.
+///
+/// # Errors
+/// As [`seal`].
+pub fn unseal_pin_message(
+    k: &KeeperPub,
+    request_id: [u8; 16],
+    nonce: &[u8; 16],
+    pin: &[u8],
+) -> Result<AdminUnseal, crypto::Error> {
+    let sealed = seal(&k.unseal, &unseal_pin_info(&request_id, nonce)?, pin)?;
+    Ok(AdminUnseal {
+        request_id,
+        kind: UnsealKind::HsmPin,
+        material: SecretBytes::from_slice(&sealed),
+    })
+}
+
 /// Context for a break-glass value sealed to the collect request's one-time
 /// reply key.
 ///

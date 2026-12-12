@@ -18,8 +18,12 @@ use crypto::hash::{self, Hash};
 use crypto::record::{MAX_SECRET_LEN, RecordAad, SealedRecord, WRAPPED_DEK_LEN};
 use proto::SecretName;
 
-/// Record format this code writes and reads.
+/// Record format of a vault without an HSM (`crypto::record`, format 1).
 pub const RECORD_FORMAT: u16 = 1;
+/// Record format of a vault with an HSM: the DEK in the YubiHSM's wrap
+/// format (format 2, DECISIONS N58). Tombstones carry no DEK and are
+/// always format 1.
+pub const RECORD_FORMAT_HSM: u16 = crypto::record::FORMAT_HSM;
 
 // A record and a root fit a replication message (M6 piece 3).
 const _: () = assert!(MAX_RECORD_LEN <= proto::vault::MAX_REPL_RECORD);
@@ -62,6 +66,7 @@ impl Kind {
 /// A validated record. Fields are private so the MAC always matches them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Record {
+    format: u16,
     name: SecretName,
     version: u64,
     policy_hash: Hash,
@@ -84,12 +89,14 @@ impl fmt::Debug for Record {
     }
 }
 
-fn check_value_parts(wrapped_dek: &[u8], ciphertext: &[u8]) -> Result<(), StoreError> {
+/// The format a value record with this wrapped DEK is in.
+fn value_format(wrapped_dek: &[u8], ciphertext: &[u8]) -> Result<u16, StoreError> {
     let ct_ok = ciphertext.len() > TAG_LEN && ciphertext.len() <= MAX_CIPHERTEXT_LEN;
-    if wrapped_dek.len() == WRAPPED_DEK_LEN && ct_ok {
-        Ok(())
-    } else {
-        Err(StoreError::Invalid)
+    match wrapped_dek.len() {
+        _ if !ct_ok => Err(StoreError::Invalid),
+        WRAPPED_DEK_LEN => Ok(RECORD_FORMAT),
+        crypto::record::WRAPPED_DEK_HSM_LEN => Ok(RECORD_FORMAT_HSM),
+        _ => Err(StoreError::Invalid),
     }
 }
 
@@ -105,8 +112,9 @@ impl Record {
         created_at: u64,
         sealed: &SealedRecord,
     ) -> Result<Self, StoreError> {
-        check_value_parts(&sealed.wrapped_dek, &sealed.ciphertext)?;
+        let format = value_format(&sealed.wrapped_dek, &sealed.ciphertext)?;
         Ok(Self::build(
+            format,
             name.clone(),
             version,
             policy_hash,
@@ -122,6 +130,7 @@ impl Record {
     #[must_use]
     pub fn tombstone(name: &SecretName, version: u64, policy_hash: Hash, created_at: u64) -> Self {
         Self::build(
+            RECORD_FORMAT,
             name.clone(),
             version,
             policy_hash,
@@ -135,6 +144,7 @@ impl Record {
 
     #[allow(clippy::too_many_arguments)]
     fn build(
+        format: u16,
         name: SecretName,
         version: u64,
         policy_hash: Hash,
@@ -145,6 +155,7 @@ impl Record {
         ciphertext: Vec<u8>,
     ) -> Self {
         let mut r = Self {
+            format,
             name,
             version,
             policy_hash,
@@ -157,6 +168,12 @@ impl Record {
         };
         r.mac = hash::sha512_256(&[MAC_DOMAIN, &r.encode_body()]);
         r
+    }
+
+    /// Storage format: [`RECORD_FORMAT`] or [`RECORD_FORMAT_HSM`].
+    #[must_use]
+    pub fn format(&self) -> u16 {
+        self.format
     }
 
     /// Secret name.
@@ -199,7 +216,7 @@ impl Record {
     #[must_use]
     pub fn aad(&self) -> RecordAad<'_> {
         RecordAad {
-            format_version: RECORD_FORMAT,
+            format_version: self.format,
             name: self.name.as_str(),
             version: self.version,
             policy_hash: &self.policy_hash,
@@ -222,7 +239,7 @@ impl Record {
     fn encode_body(&self) -> Vec<u8> {
         let name = self.name.as_str().as_bytes();
         let mut out = Vec::new();
-        out.extend_from_slice(&RECORD_FORMAT.to_be_bytes());
+        out.extend_from_slice(&self.format.to_be_bytes());
         // SecretName guarantees 1..=255 bytes.
         out.push(u8::try_from(name.len()).unwrap_or(u8::MAX));
         out.extend_from_slice(name);
@@ -275,9 +292,7 @@ impl Record {
 
     fn decode_body(body: &[u8]) -> Result<Self, StoreError> {
         let mut c = Cur::new(body);
-        if c.u16()? != RECORD_FORMAT {
-            return Err(StoreError::Corrupt);
-        }
+        let format = c.u16()?;
         let name_len = usize::from(c.u8()?);
         let name = core::str::from_utf8(c.take(name_len)?).map_err(|_| StoreError::Corrupt)?;
         let name = SecretName::new(name).map_err(|_| StoreError::Corrupt)?;
@@ -293,15 +308,24 @@ impl Record {
         c.finish()?;
         match kind {
             Kind::Value => {
-                check_value_parts(&wrapped_dek, &ciphertext).map_err(|_| StoreError::Corrupt)?;
+                if value_format(&wrapped_dek, &ciphertext).map_err(|_| StoreError::Corrupt)?
+                    != format
+                {
+                    return Err(StoreError::Corrupt);
+                }
             }
             Kind::Tombstone => {
-                if !wrapped_dek.is_empty() || !ciphertext.is_empty() || nonce != [0u8; NONCE_LEN] {
+                if format != RECORD_FORMAT
+                    || !wrapped_dek.is_empty()
+                    || !ciphertext.is_empty()
+                    || nonce != [0u8; NONCE_LEN]
+                {
                     return Err(StoreError::Corrupt);
                 }
             }
         }
         Ok(Self::build(
+            format,
             name,
             version,
             policy_hash,

@@ -1231,3 +1231,19 @@ behind its seam until the owner decides otherwise.
   under the DEK with the full AAD, which keeps the binding the format 1
   wrap AAD gave; the double wrap becomes wrap, unwrap and compare. Format
   1 vaults are unchanged; moving one onto an HSM is an MK rotation.
+
+- **N59. `hsm-pin` unseal: the PIN opens a device session; signing keys
+  from `keys.hsm` (M8, 2026-12-11).** `vaultd init` with an HSM puts MK
+  into the device behind the PIN (a YubiHSM authentication key's
+  password) and writes `keys.hsm`: an MK probe and a fresh KEK, both
+  wrapped under MK in the device's format, and the signing-key bundle
+  sealed under the KEK. The ceremony opens `keys.hsm` once through the
+  device, which proves the device holds this MK. At unseal, vaultctl
+  seals the PIN to the keeper's unseal key under its own context
+  (`unseal-hsm-pin`, so a share can't be sent as a PIN or the reverse);
+  the keeper checks the history and witnesses as for shares, opens a
+  session, unwraps the probe and the KEK, opens the bundle and wipes the
+  KEK. MK stays in the device; the write path's MK check unwraps the
+  probe. A wrong PIN is DENIED and the device counts it. The shares still
+  unseal the same vault (MK sealed under RK; format 2 in software). Built
+  against `hsm::Simulated`; the YubiHSM 2 back end waits for a device.

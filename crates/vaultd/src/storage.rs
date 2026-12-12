@@ -30,6 +30,8 @@ pub enum KeyFile {
     /// Written when a standby is promoted (M6 piece 3): from then on it
     /// is a primary, whatever its flags say.
     Promoted,
+    /// With an HSM: the signing keys for the PIN path (M8, `keys.hsm`).
+    KeysHsm,
 }
 
 impl KeyFile {
@@ -43,6 +45,7 @@ impl KeyFile {
             Self::CaCert => crate::service::CA_CERT,
             Self::UnsealKey => crate::adminseal::UNSEAL_KEY,
             Self::Promoted => PROMOTED,
+            Self::KeysHsm => crate::service::KEYS_HSM,
         }
     }
 
@@ -56,6 +59,7 @@ impl KeyFile {
             Self::CaCert => 4,
             Self::UnsealKey => 5,
             Self::Promoted => 6,
+            Self::KeysHsm => 7,
         }
     }
 
@@ -69,6 +73,7 @@ impl KeyFile {
             4 => Self::CaCert,
             5 => Self::UnsealKey,
             6 => Self::Promoted,
+            7 => Self::KeysHsm,
             _ => return None,
         })
     }

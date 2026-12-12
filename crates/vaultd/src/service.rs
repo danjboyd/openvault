@@ -15,7 +15,7 @@ use crate::ledger::Ledger;
 use crate::pki::{Ca, PkiError};
 use crate::root::{RootBody, SignedRoot};
 use crate::storage::{KeyFile, Storage};
-use crate::store::record::{RECORD_FORMAT, Record};
+use crate::store::record::Record;
 use crate::store::{Store, StoreError, fsutil};
 use core::fmt;
 use crypto::e2e::AgentKemSecret;
@@ -30,6 +30,8 @@ use std::path::Path;
 pub const MK_BLOB: &str = "mk.blob";
 /// File holding the signing seeds sealed under RK.
 pub const KEYS_BLOB: &str = "keys.blob";
+/// With an HSM: the signing keys for the PIN path (M8).
+pub const KEYS_HSM: &str = "keys.hsm";
 /// File holding the root-signing public key (needed to verify the store
 /// before unseal).
 pub const ROOT_PUB: &str = "root.pub";
@@ -162,6 +164,35 @@ pub fn initialise(
     now: u64,
     server_names: &[String],
 ) -> Result<(Vec<LockedBuf>, Vault)> {
+    initialise_with(dir, k, n, now, server_names, None)
+}
+
+/// [`initialise`] for a vault with an HSM (M8): MK goes into `device`
+/// behind `pin`, records are format 2, and `keys.hsm` is written for the
+/// PIN path. The shares still unseal it (recovery, the standby).
+///
+/// # Errors
+/// As [`initialise`]; the device's refusal.
+pub fn initialise_hsm(
+    dir: &Path,
+    k: u8,
+    n: u8,
+    now: u64,
+    server_names: &[String],
+    device: &mut dyn crate::hsm::Device,
+    pin: &[u8],
+) -> Result<(Vec<LockedBuf>, Vault)> {
+    initialise_with(dir, k, n, now, server_names, Some((device, pin)))
+}
+
+fn initialise_with(
+    dir: &Path,
+    k: u8,
+    n: u8,
+    now: u64,
+    server_names: &[String],
+    hsm: Option<(&mut dyn crate::hsm::Device, &[u8])>,
+) -> Result<(Vec<LockedBuf>, Vault)> {
     let io = |e: std::io::Error| ServiceError::Store(StoreError::from(e));
     std::fs::create_dir_all(dir).map_err(io)?;
     #[cfg(unix)]
@@ -172,6 +203,7 @@ pub fn initialise(
     for f in [
         MK_BLOB,
         KEYS_BLOB,
+        KEYS_HSM,
         ROOT_PUB,
         CA_CERT,
         TLS_KEY,
@@ -186,15 +218,22 @@ pub fn initialise(
     }
     let ca = Ca::generate(now)?;
     let tls = ca.issue_server(server_names, now)?;
-    let (out, keeper) = keeper::ceremony(k, n, now, &ca.key_pkcs8())?;
+    let (out, keeper) = match hsm {
+        None => keeper::ceremony(k, n, now, &ca.key_pkcs8())?,
+        Some((device, pin)) => keeper::ceremony_hsm(k, n, now, &ca.key_pkcs8(), device, pin)?,
+    };
     let CeremonyOutput {
         shares,
         mk_blob,
         keys_blob,
         genesis_root,
+        keys_hsm,
     } = out;
     fsutil::replace(dir, MK_BLOB, &mk_blob)?;
     fsutil::replace(dir, KEYS_BLOB, &keys_blob)?;
+    if let Some(k) = keys_hsm {
+        fsutil::replace(dir, KEYS_HSM, &k)?;
+    }
     fsutil::replace(dir, ROOT_PUB, &keeper.root_public().encode())?;
     fsutil::replace(dir, CA_CERT, ca.cert_der())?;
     fsutil::replace(dir, TLS_CERT, &tls.cert_der)?;
@@ -242,6 +281,8 @@ pub struct SealedVault<S: Storage = Store> {
     last_scrub: u64,
     /// Admins' approvals of an unseal without witnesses (N40).
     without: Vec<crate::without::Approval>,
+    /// The HSM, for `hsm-pin` unseal (M8).
+    hsm: Option<Box<dyn crate::hsm::Device>>,
 }
 
 /// Shares accepted per keeper start before it refuses more (a restart
@@ -294,6 +335,7 @@ impl<S: Storage> SealedVault<S> {
             link: None,
             last_scrub: 0,
             without: Vec::new(),
+            hsm: None,
         })
     }
 
@@ -452,11 +494,28 @@ impl<S: Storage> SealedVault<S> {
     /// # Errors
     /// [`KeeperError::BadShare`] for anything else.
     pub fn open_share(&mut self, rid: &[u8; 16], blob: &[u8]) -> Result<LockedBuf> {
+        self.open_unseal(rid, blob, false)
+    }
+
+    /// Open an HSM PIN sealed to the unseal key (`hsm-pin`); as
+    /// [`Self::open_share`], under the PIN's own context.
+    ///
+    /// # Errors
+    /// As [`Self::open_share`].
+    pub fn open_pin(&mut self, rid: &[u8; 16], blob: &[u8]) -> Result<LockedBuf> {
+        self.open_unseal(rid, blob, true)
+    }
+
+    fn open_unseal(&mut self, rid: &[u8; 16], blob: &[u8], pin: bool) -> Result<LockedBuf> {
         let bad = ServiceError::Keeper(KeeperError::BadShare);
         if self.used_rids.contains(rid) || self.used_rids.len() >= MAX_SHARE_REQUESTS {
             return Err(bad);
         }
-        let info = adminseal::unseal_info(rid, &self.unseal_nonce)?;
+        let info = if pin {
+            adminseal::unseal_pin_info(rid, &self.unseal_nonce)?
+        } else {
+            adminseal::unseal_info(rid, &self.unseal_nonce)?
+        };
         let share = crypto::e2e::open_with(&self.unseal_key, &info, blob).map_err(|_| bad)?;
         self.used_rids.push(*rid);
         Ok(share)
@@ -502,7 +561,46 @@ impl<S: Storage> SealedVault<S> {
     /// # Errors
     /// Keeper errors; [`KeeperError::WrongKey`] also if the blobs' signing key
     /// does not match the store's root key.
-    pub fn unseal(mut self) -> core::result::Result<Vault<S>, Box<(Self, ServiceError)>> {
+    pub fn unseal(self) -> core::result::Result<Vault<S>, Box<(Self, ServiceError)>> {
+        self.unseal_with(None)
+    }
+
+    /// Unseal by HSM PIN (`hsm-pin`, M8): the device ([`Self::with_hsm`])
+    /// opens a session with `pin`, and `keys.hsm` gives the signing keys;
+    /// MK stays in the HSM. History and witnesses are checked first, as
+    /// for shares.
+    ///
+    /// # Errors
+    /// As [`Self::unseal`]; [`ServiceError::Policy`] with no HSM
+    /// configured; [`KeeperError::Hsm`] for a wrong PIN or a device
+    /// failure.
+    pub fn unseal_pin(
+        self,
+        pin: &[u8],
+    ) -> core::result::Result<Vault<S>, Box<(Self, ServiceError)>> {
+        self.unseal_with(Some(pin))
+    }
+
+    fn open_keeper(&mut self, pin: Option<&[u8]>) -> Result<keeper::Unsealed> {
+        let Some(pin) = pin else {
+            let (mk, keys) = self.blobs()?;
+            return Ok(self.shares.unseal(&mk, &keys)?);
+        };
+        let device = self.hsm.as_mut().ok_or(ServiceError::Policy)?;
+        let session = device
+            .open(pin)
+            .map_err(|e| ServiceError::Keeper(KeeperError::Hsm(e)))?;
+        let keys = self
+            .storage
+            .read_file(KeyFile::KeysHsm)?
+            .ok_or(ServiceError::NotInitialised)?;
+        Ok(keeper::unseal_pin(session, &keys)?)
+    }
+
+    fn unseal_with(
+        mut self,
+        pin: Option<&[u8]>,
+    ) -> core::result::Result<Vault<S>, Box<(Self, ServiceError)>> {
         // Rebuild and verify the history against the root key (public),
         // then ask the witnesses about that same verified root: a
         // rolled-back database never unseals, and the store is asked for
@@ -524,14 +622,9 @@ impl<S: Storage> SealedVault<S> {
             self.shares.reset();
             return Err(Box::new((self, e)));
         }
-        let (mk, keys) = match self.blobs() {
-            Ok(b) => b,
-            Err(e) => {
-                self.shares.reset();
-                return Err(Box::new((self, e)));
-            }
-        };
-        match self.shares.unseal(&mk, &keys) {
+        let opened = self.open_keeper(pin);
+        self.shares.reset();
+        match opened {
             // The history above was verified with this same key.
             Ok(keeper) if keeper.root_public() == &self.root_pk => {
                 let mut v = Vault::new(self.storage, keeper, ledger);
@@ -562,8 +655,15 @@ impl<S: Storage> SealedVault<S> {
                 self,
                 ServiceError::Keeper(KeeperError::WrongKey),
             ))),
-            Err(e) => Err(Box::new((self, e.into()))),
+            Err(e) => Err(Box::new((self, e))),
         }
+    }
+
+    /// Unseal by PIN through this HSM (`hsm-pin`).
+    #[must_use]
+    pub fn with_hsm(mut self, device: Box<dyn crate::hsm::Device>) -> Self {
+        self.hsm = Some(device);
+        self
     }
 }
 
@@ -651,6 +751,12 @@ impl<S: Storage> Vault<S> {
             last_backup_verify: 0,
             without: None,
         }
+    }
+
+    /// Whether MK is held only by the HSM (unsealed by PIN, M8).
+    #[must_use]
+    pub const fn mk_in_hsm(&self) -> bool {
+        self.keeper.mk_in_hsm()
     }
 
     /// A root this vault signed: for the audit log and, after an unseal
@@ -1445,7 +1551,7 @@ impl<S: Storage> Vault<S> {
         self.live()?;
         let version = self.ledger.next_version(name);
         let aad = RecordAad {
-            format_version: RECORD_FORMAT,
+            format_version: self.keeper.record_format(),
             name: name.as_str(),
             version,
             policy_hash: &policy_hash,
