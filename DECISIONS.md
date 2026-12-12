@@ -1136,8 +1136,9 @@ behind its seam until the owner decides otherwise.
   restores. The scrub of a large vault blocks the request that triggers
   it. Not done yet: the spec's 24-hour child restarts. Any child's exit
   restarts the whole set sealed (M1), so under quorum-only unseal a
-  daily restart means a daily two-person unseal; put to Dan (ask 11876)
-  before anything is turned on.
+  daily restart means a daily two-person unseal. Dan (ask 11876, C):
+  no daily restarts until M8; with `hsm-pin` unseal in place, restart
+  the whole set daily.
 
 - **N54. Backup bundles: one file, ciphertext and public data only (M6,
   2026-12-11).** A bundle (`backup/<counter>.ovb` in the data
