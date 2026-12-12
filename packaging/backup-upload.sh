@@ -5,8 +5,8 @@
 # processes have no network; this script reads the spool and sends each
 # bundle not sent before with an HTTP PUT to a write-only URL: an OCI
 # pre-authenticated request for the bucket, ending in "/o/". The bucket
-# has versioning and a retention lock, so nothing sent can be removed
-# early, even with this URL.
+# has a 90-day retention lock, so nothing sent can be removed or
+# overwritten early, even with this URL.
 #
 #   openvault-backup-upload [-d DATADIR] [-u URLFILE] [-p PREFIX]
 #

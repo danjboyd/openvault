@@ -1319,7 +1319,7 @@ behind its seam until the owner decides otherwise.
 - **N63. Off-host backups: a nightly upload by a root script, outside the
   vault's processes (M9, 2026-12-12; Dan's yes to ask 11901, item 2, and
   to ask 11922 for devops to build the bucket).** The target is an OCI
-  Object Storage bucket (private, versioning on, a 90-day retention rule
+  Object Storage bucket (private; a 90-day retention rule
   locked once the first upload drill passes) that devops builds. The
   vault gets a write-only pre-authenticated request URL (object writes,
   no read, no list) in `/etc/openvault/backup-url`, mode 0600. A restore
@@ -1332,12 +1332,15 @@ behind its seam until the owner decides otherwise.
   failure is retried on the next run. It passes the URL to curl on
   stdin, so `ps` doesn't show it, and refuses a URL file that others can
   read or that isn't https ending in `/o/`. A stolen URL can only add
-  objects, and retention keeps every version.
+  objects, and retention keeps each one for 90 days. Versioning is off:
+  OCI refuses a retention rule on a versioned bucket, and with names never
+  reused it would add nothing (devops, 2026-12-12).
   **What the bucket holds:** bundles, with values sealed under MK and MK
   and the signing keys sealed under RK, so they are useless without k
   shares. Secret names, versions and times are in clear, as in the
   vault's own log on disk; that is the spec's record format, and adding
   a layer of encryption here would be inventing crypto. Needs curl
   (`pkg_add curl` on OpenBSD). Drill: `tools/m9-upload` (a local
-  write-only PUT server in place of the bucket); the bucket drill waits
-  on devops.
+  write-only PUT server in place of the bucket), and one real upload to
+  the bucket from the OpenBSD build VM on 2026-12-12 (listing refused
+  with the URL).
