@@ -9,6 +9,9 @@ set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
 W=$(mktemp -d /tmp/ov-m8hsm.XXXXXX)
+# The children drop to this user (N64); it must reach the data dirs.
+VU=${OV_USER:-nobody}
+chmod 0711 "$W"
 PORT=17653
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 cd "$W"
@@ -31,7 +34,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_vault() {
-    $SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -N -D -H $W/hsm.sim ${EXTRA:-} >> $W/serve.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -N -D -H $W/hsm.sim ${EXTRA:-} >> $W/serve.log 2>&1 < /dev/null &"
     sleep 2
 }
 unseal_shares() {

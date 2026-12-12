@@ -267,6 +267,12 @@ fn starting(out: &mut Vec<Rule>) {
             SYS_prctl,
             SYS_prlimit64,
             SYS_setrlimit,
+            // Dropping to the unprivileged user (drop_privileges).
+            SYS_setgroups,
+            SYS_setresgid,
+            SYS_setresuid,
+            SYS_setuid,
+            SYS_setreuid,
             SYS_seccomp,
             SYS_landlock_create_ruleset,
             SYS_landlock_add_rule,

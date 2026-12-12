@@ -61,6 +61,22 @@ Linux)
 *) echo "install-vaultd: $os is not a server target" >&2; exit 1 ;;
 esac
 
+# The unprivileged user vaultd's children drop to (N64). Not under
+# DESTDIR: the package's install scripts make it there.
+if [ "$collector" = 0 ] && [ -z "$D" ]; then
+	case $os in
+	OpenBSD)
+		id _vaultd >/dev/null 2>&1 ||
+		    useradd -L daemon -c "OpenVault vaultd children" -d /var/empty \
+			-s /sbin/nologin _vaultd
+		;;
+	Linux)
+		id vaultd >/dev/null 2>&1 ||
+		    useradd --system --user-group --no-create-home --home-dir /nonexistent \
+			--shell /usr/sbin/nologin vaultd
+		;;
+	esac
+fi
 install -d -m 0755 "$D$sbin"
 for b in $bins; do
 	install -m 0555 "$bindir/$b" "$D$sbin/$b"

@@ -13,6 +13,9 @@ set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
 W=$(mktemp -d /tmp/ov-m9rc.XXXXXX)
+# The children drop to this user (N64); it must reach the data dirs.
+VU=${OV_USER:-nobody}
+chmod 0711 "$W"
 PORT=17663
 CPORT=$((PORT + 1))
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
@@ -42,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_vault() { # DATA
-    $SUDO sh -c "nohup $B/vaultd serve -d $W/$1 -l 127.0.0.1:$PORT -L 127.0.0.1:$CPORT $DEV >> $W/serve.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $B/vaultd serve -d $W/$1 -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT $DEV >> $W/serve.log 2>&1 < /dev/null &"
     sleep 2
 }
 start_collector() {

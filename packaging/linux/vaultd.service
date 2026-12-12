@@ -1,9 +1,10 @@
 # systemd unit for vaultd (Linux is the secondary server target; spec
 # decision 5). Installed by packaging/install-vaultd.sh.
 #
-# vaultd runs as root so every process can lock its memory; each child
-# confines itself (seccomp and Landlock, crates/sandbox) before reading
-# input. The unit adds what systemd can without breaking that: the
+# vaultd's parent runs as root; each child locks its memory, drops to the
+# vaultd user (made by install-vaultd.sh; N64) and confines itself
+# (seccomp and Landlock, crates/sandbox) before reading input. The
+# parent hands /var/openvault to that user at each start. The unit adds what systemd can without breaking that: the
 # children need fork/exec, so no MemoryDenyWriteExecute or SystemCallFilter
 # here (the children's own filters are stricter).
 

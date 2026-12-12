@@ -3,7 +3,7 @@
 //! ```text
 //! vaultd init  -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C NAMES] [-S NAMES]]
 //! vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C NAMES] [-S NAMES]]
-//! vaultd serve -d DIR -l ADDR:PORT [-L HOST:PORT | -N] [-R HOST:PORT | --standby] [-g] [-D]
+//! vaultd serve -d DIR -l ADDR:PORT [-L HOST:PORT | -N] [-R HOST:PORT | --standby] [-u USER] [-g] [-D]
 //! ```
 //!
 //! `init` runs the key ceremony, prints one share per line (hand each to its
@@ -25,7 +25,7 @@ use vaultd::service::{self, CA_CERT};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-R STANDBY:PORT | --standby] [-g] [-D]"
+        "usage: vaultd init -d DIR -k K -n N -s NAME[,NAME...] [-a ADMIN=SPKI.der ...] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd recover -d DIR -b BUNDLE -s NAME[,NAME...] [-A COLLECTOR_LOG] [-o OUTDIR [-C COLLECTOR[,NAME...]] [-S STANDBY[,NAME...]]]\n       vaultd serve -d DIR -l ADDR:PORT [-L COLLECTOR:PORT | -N] [-R STANDBY:PORT | --standby] [-u USER] [-g] [-D]"
     );
     ExitCode::from(2)
 }
@@ -61,6 +61,8 @@ struct Opts {
     restart_every: Option<u64>,
     bundle: Option<PathBuf>,
     audit_log: Option<PathBuf>,
+    user: Option<String>,
+    child_user: Option<(u32, u32)>,
 }
 
 impl Opts {
@@ -73,6 +75,7 @@ impl Opts {
             node: self.node.clone(),
             hsm_sim: self.hsm_sim.clone(),
             restart_every: self.restart_every,
+            user: self.child_user,
         }
     }
 }
@@ -117,6 +120,11 @@ fn parse(args: &[String]) -> Option<Opts> {
             "-T" => o.restart_every = Some(val.parse().ok()?),
             "-b" => o.bundle = Some(PathBuf::from(val)),
             "-A" => o.audit_log = Some(PathBuf::from(val)),
+            "-u" => o.user = Some(val.clone()),
+            "-U" => {
+                let (u, g) = val.split_once(':')?;
+                o.child_user = Some((u.parse().ok()?, g.parse().ok()?));
+            }
             "-l" => o.listen = Some(val.clone()),
             "-L" => o.collector = Some(val.clone()),
             "-C" => o
@@ -412,11 +420,43 @@ fn serve(o: &Opts) -> Result<(), String> {
     if !o.dev && (o.hsm_sim.is_some() || o.restart_every.is_some()) {
         return Err("-H and -T are for development only: they need -D".into());
     }
-    privsep::run_parent(dir, listen, &o.serve())
+    let mut so = o.serve();
+    so.user = serve_user(o)?;
+    privsep::run_parent(dir, listen, &so)
+}
+
+/// The children's unprivileged user (N64): `-u`, or `_vaultd` (OpenBSD)
+/// / `vaultd` (Linux), which install-vaultd.sh creates. `-u root` keeps
+/// them root, with a warning; so does `-D` when not run as root.
+fn serve_user(o: &Opts) -> Result<Option<(u32, u32)>, String> {
+    const DEFAULT: &str = if cfg!(target_os = "openbsd") {
+        "_vaultd"
+    } else {
+        "vaultd"
+    };
+    let name = o.user.as_deref().unwrap_or(DEFAULT);
+    let root = sandbox::effective_uid() == 0;
+    if name == "root" || (!root && o.dev) {
+        eprintln!(
+            "vaultd: WARNING: the children run as {} (not an unprivileged user)",
+            if root { "root" } else { "the invoking user" }
+        );
+        return Ok(None);
+    }
+    match sandbox::lookup_user(name) {
+        Ok((0, _)) => Err(format!("-u {name}: that is root; give -u root to mean it")),
+        Ok(ids) => Ok(Some(ids)),
+        Err(_) => Err(format!(
+            "no user {name}: create it (install-vaultd.sh does), or give -u USER, or -u root"
+        )),
+    }
 }
 
 /// Internal: run one child role (started by the parent, not by operators).
 fn role(name: &str, o: &Opts) -> Result<(), String> {
+    if let Some((uid, gid)) = o.child_user {
+        privsep::set_child_user(uid, gid);
+    }
     match (name, &o.dir) {
         ("store", Some(dir)) => privsep::run_store(dir, o.dev),
         ("keeper", _) => privsep::run_keeper(&o.serve()),

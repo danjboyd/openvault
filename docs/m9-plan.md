@@ -14,14 +14,9 @@ Status 2026-12-11. Done tonight:
 
 ## Left, and how
 
-1. **Per-process users.** Every vaultd child runs as root today, for
-   `mlockall`. Plan: each child locks its memory (`MCL_CURRENT |
-   MCL_FUTURE`, with `RLIMIT_MEMLOCK` raised first), then, before its
-   sandbox, drops to `_vaultd` (OpenBSD) / `vaultd` (Linux) with
-   setgroups, setgid, setuid, and checks it can't get root back. The
-   store and the logger keep the data directory, owned by that user.
-   `install-vaultd.sh` creates the user. A drill needs a host where it
-   may create that user (the OpenBSD VM).
+1. **Per-process users.** Done on Linux (N64): every child drops to
+   `_vaultd`/`vaultd` after locking its memory; drills check it. The
+   OpenBSD run waits on the next VM start.
 2. **Windows restricted token (N48).** Split the agent: a small TPM
    broker with the unrestricted service SID that only signs and
    decrypts with the agent's key, and the agent itself under a write-

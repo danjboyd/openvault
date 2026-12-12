@@ -1346,3 +1346,26 @@ behind its seam until the owner decides otherwise.
   the URL is AnyObjectWrite, so no reads or listing). The retention lock
   was set the same day and takes effect 2026-12-26 (OCI's 14-day delay);
   until then the rule is enforced but editable.
+
+- **N64. vaultd's children run as an unprivileged user (M9, 2026-12-12;
+  Dan: "do 1-3"; spec § vaultd server: "six unprivileged children").**
+  One user for every child, `_vaultd` on OpenBSD and `vaultd` on Linux
+  (`serve -u USER`), as smtpd and relayd do. Per-role users would add
+  little: each child is already pledged or under seccomp with no
+  ptrace, and non-dumpable. The parent stays root. It looks the user up
+  before it confines itself, hands the data directory tree to it (lchown,
+  no symlinks followed; `init` and `recover` make root's files), and
+  passes `-U UID:GID` to each child. A child locks its memory as root
+  (`mlockall(MCL_CURRENT | MCL_FUTURE)`), raises `RLIMIT_MEMLOCK` to
+  unlimited so locked memory can still grow once unprivileged, then
+  calls setgroups, setresgid and setresuid. It checks that the IDs took
+  and that `setuid(0)` and `seteuid(0)` fail, and clears the dumpable
+  flag again, since Linux resets it when the IDs change. Only then does
+  it read input or confine itself. The Linux parent's filter, which
+  children start under, allows those calls. The keeper reads a simulated
+  HSM file (`-H`, dev only) before dropping. A missing user stops `serve`;
+  `-u root` keeps the old behaviour, with a warning, and so does `-D` run
+  without root. install-vaultd.sh creates the user, and the port's PLIST
+  does too (uid 800, a placeholder). The drills run with `-u nobody`,
+  and m2-smoke checks that every child runs as that user. vault-collect
+  still runs as root: it is a separate host and a later step.

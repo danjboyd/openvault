@@ -30,6 +30,7 @@
 .Op Fl L Ar host : Ns Ar port | Fl N
 .Op Fl R Ar host : Ns Ar port | Fl -standby
 .Op Fl Dg
+.Op Fl u Ar user
 .Op Fl H Ar file
 .Op Fl T Ar seconds
 .Sh DESCRIPTION
@@ -248,6 +249,24 @@ or not, and serve nothing else but status, unseal and
 A promoted vault ignores this flag (it says so in its log).
 The standby checks every root against the root key, so it holds nothing
 the vault did not sign.
+.It Fl u Ar user
+The unprivileged user the children run as: each locks its memory as
+root, then drops to
+.Ar user
+for good before it reads input or confines itself.
+The default is
+.Ql _vaultd
+on OpenBSD and
+.Ql vaultd
+on Linux; the vault refuses to start if the user doesn't exist.
+The parent stays root, to start children that can lock their memory,
+and gives
+.Ar dir
+to
+.Ar user
+at each start.
+.Fl u Cm root
+keeps the children root, with a warning.
 .It Fl N
 Serve with no rollback witness.
 Without

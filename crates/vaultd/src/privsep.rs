@@ -89,6 +89,48 @@ pub fn now() -> u64 {
 /// # Errors
 /// The hardening failure, when `dev` is false.
 pub fn harden(role: &str, dev: bool) -> Res {
+    harden_memory(role, dev)?;
+    // A child then becomes the unprivileged user, before it reads input
+    // or confines itself (M9; DECISIONS N64). The parent stays root, to
+    // start children that can lock their memory.
+    if let Some(&(uid, gid)) = CHILD_USER.get() {
+        sandbox::drop_privileges(uid, gid)
+            .map_err(|e| format!("{e} (uid {uid}, gid {gid}) in the {role} process"))?;
+    }
+    Ok(())
+}
+
+/// The user a child process runs as, from `-U UID:GID` (set by
+/// [`set_child_user`] before the role starts).
+static CHILD_USER: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Make this process, a child, drop to `uid`:`gid` in [`harden`].
+pub fn set_child_user(uid: u32, gid: u32) {
+    let _ = CHILD_USER.set((uid, gid));
+}
+
+/// Hand the data directory tree to `uid`:`gid` (the parent, as root,
+/// before it confines itself): the store and logger write there as that
+/// user, and files `init` or `recover` made are root's. Symbolic links
+/// are not followed.
+///
+/// # Errors
+/// The first path that could not be changed.
+pub fn give_dir(dir: &Path, uid: u32, gid: u32) -> Res {
+    fn walk(p: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+        std::os::unix::fs::lchown(p, Some(uid), Some(gid))?;
+        let meta = std::fs::symlink_metadata(p)?;
+        if meta.is_dir() {
+            for e in std::fs::read_dir(p)? {
+                walk(&e?.path(), uid, gid)?;
+            }
+        }
+        Ok(())
+    }
+    walk(dir, uid, gid).map_err(|e| format!("{}: giving it to uid {uid}: {e}", dir.display()))
+}
+
+fn harden_memory(role: &str, dev: bool) -> Res {
     match sandbox::harden() {
         Ok(()) => {
             // mlockall(MCL_CURRENT | MCL_FUTURE) succeeded: locked buffers
@@ -518,6 +560,13 @@ impl ShipTarget {
 /// Startup, sandbox or channel failures.
 pub fn run_keeper(o: &ServeOpts) -> Res {
     let dev = o.dev;
+    // A simulated HSM (development only) is read first, while root: its
+    // file is outside the data directory the children's user owns.
+    let hsm = match &o.hsm_sim {
+        Some(p) if dev => Some(crate::hsm::Simulated::load(p)?),
+        Some(_) => return Err("keeper: -H (a simulated HSM) needs -D".into()),
+        None => None,
+    };
     harden("keeper", dev)?;
     let attest = sandbox::take_fd(3).map_err(|e| format!("keeper: attest channel: {e}"))?;
     let policy = sandbox::take_fd(4).map_err(|e| format!("keeper: policy channel: {e}"))?;
@@ -539,12 +588,6 @@ pub fn run_keeper(o: &ServeOpts) -> Res {
         Some(crate::replica::ReplicaClient::new(UnixStream::from(fd)))
     } else {
         None
-    };
-    // A simulated HSM (development only) is read before the sandbox.
-    let hsm = match &o.hsm_sim {
-        Some(p) if dev => Some(crate::hsm::Simulated::load(p)?),
-        Some(_) => return Err("keeper: -H (a simulated HSM) needs -D".into()),
-        None => None,
     };
     let restart_every = match o.restart_every {
         Some(t) if dev => t,
@@ -710,6 +753,9 @@ pub struct ServeOpts {
     /// `-T SECONDS` (with `-D` only): restart this long after unseal
     /// instead of daily (N60; drills).
     pub restart_every: Option<u64>,
+    /// The unprivileged user and group the children run as (`-u`; N64).
+    /// `None`: they stay root (`-u root`, or `-D` without root).
+    pub user: Option<(u32, u32)>,
 }
 
 /// A vault's part in replication.
@@ -775,10 +821,15 @@ fn start_set(
     let (keeper_p, policy_k) = UnixStream::pair().map_err(io)?;
     let (keeper_l, logger_k) = UnixStream::pair().map_err(io)?;
     let dev_flag: &[&str] = if dev { &["-D"] } else { &[] };
+    let user_flag: Vec<String> = o
+        .user
+        .map(|(u, g)| vec!["-U".to_owned(), format!("{u}:{g}")])
+        .unwrap_or_default();
     let with = |base: &[&str]| -> Vec<String> {
         base.iter()
             .chain(dev_flag)
             .map(|s| (*s).to_owned())
+            .chain(user_flag.iter().cloned())
             .collect()
     };
     let store_args = with(&["role", "store", "-d", dir]);
@@ -909,6 +960,9 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
     // Before any spawn: std's exec-error pipe must not take a number
     // pass_fds overwrites in the child.
     sandbox::reserve_fds().map_err(|e| format!("reserve descriptors: {e}"))?;
+    if let Some((uid, gid)) = o.user {
+        give_dir(dir, uid, gid)?;
+    }
     restrict("parent", dev, confine("parent", dir_s))?;
     eprintln!(
         "vaultd: listening on {listen}; starting {} (sealed)",

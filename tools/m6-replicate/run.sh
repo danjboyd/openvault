@@ -13,6 +13,9 @@ set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
 W=$(mktemp -d /tmp/ov-m6rep.XXXXXX)
+# The children drop to this user (N64); it must reach the data dirs.
+VU=${OV_USER:-nobody}
+chmod 0711 "$W"
 PORT=17653
 SPORT=$((PORT + 1))
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
@@ -38,11 +41,11 @@ cleanup() {
 trap cleanup EXIT
 
 start_primary() {
-    $SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -N -R 127.0.0.1:$SPORT $DEV >> $W/primary.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -N -R 127.0.0.1:$SPORT $DEV >> $W/primary.log 2>&1 < /dev/null &"
     sleep 2
 }
 start_standby() {
-    $SUDO sh -c "nohup $B/vaultd serve -d $W/sdata -l 127.0.0.1:$SPORT -N --standby $DEV >> $W/standby.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $B/vaultd serve -d $W/sdata -l 127.0.0.1:$SPORT -u $VU -N --standby $DEV >> $W/standby.log 2>&1 < /dev/null &"
     sleep 2
 }
 unseal() {
@@ -162,8 +165,8 @@ $SUDO mv data data.old
 $SUDO cp -a sdata data
 $SUDO rm -f data/node.crt data/node.key data/promoted
 $SUDO cp data.old/tls.crt data.old/tls.key data/
-$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -N --standby $DEV >> $W/reseed-standby.log 2>&1 < /dev/null &"
-$SUDO sh -c "nohup $B/vaultd serve -d $W/sdata -l 127.0.0.1:$SPORT -N -R 127.0.0.1:$PORT $DEV >> $W/reseed-primary.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -N --standby $DEV >> $W/reseed-standby.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $B/vaultd serve -d $W/sdata -l 127.0.0.1:$SPORT -u $VU -N -R 127.0.0.1:$PORT $DEV >> $W/reseed-primary.log 2>&1 < /dev/null &"
 sleep 2
 export OPENVAULT_ADDR=127.0.0.1:$SPORT OPENVAULT_NAME=127.0.0.1
 unseal

@@ -12,6 +12,9 @@ set -eu
 B=${1:?target/release dir}
 R=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d /tmp/ov-m2.XXXXXX)
+# The children drop to this user (N64); it must reach the data dirs.
+VU=${OV_USER:-nobody}
+chmod 0711 "$W"
 PORT=17543
 cd "$W"
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
@@ -44,10 +47,19 @@ CPORT=$((PORT + 1))
 mkdir "$W/coll"
 cp "$W/out/ca.crt" "$W/out/collect.crt" "$W/out/collect.key" "$W/coll/"
 $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT $DEV > $W/collect.log 2>&1 < /dev/null &"
-$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -L 127.0.0.1:$CPORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
 grep '^share' init.out | sed -n 2p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
+
+echo "--- the children run as $VU, not root (N64)"
+if [ -z "$WRAP" ]; then
+    PP=$(pgrep -f "vaultd serve -d $W/data" | head -n 1)
+    [ -n "$PP" ] || { echo "FAIL: no vaultd parent"; exit 1; }
+    users=$(ps -o user= -p "$(pgrep -P "$PP" | tr '\n' ',' | sed 's/,$//')" | sort -u)
+    echo "children: $users"
+    [ "$users" = "$VU" ] || { echo "FAIL: children run as: $users"; exit 1; }
+fi
 
 echo "--- policy, secret, enrollment"
 # Native libraries Rust's std needs (from rustc --print native-static-libs).

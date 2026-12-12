@@ -12,6 +12,9 @@ set -eu
 B=$(cd "${1:?target/release dir}" && pwd)
 R=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d /tmp/ov-m3.XXXXXX)
+# The children drop to this user (N64); it must reach the data dirs.
+VU=${OV_USER:-nobody}
+chmod 0711 "$W"
 PORT=17643
 TPORT=${TPM_PORT:-23511}
 cd "$W"
@@ -64,7 +67,7 @@ $SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
-$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -N > $W/serve.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -N > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 for n in 1 2; do grep '^share' init.out | sed -n ${n}p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal; done
 cc -O2 -I"$R/../../crates/client-ffi/include" -o fetch "$R/../m2-smoke/fetch.c" "$B/libvaultclient.a" \

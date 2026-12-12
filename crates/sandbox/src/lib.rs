@@ -45,6 +45,11 @@ pub enum Error {
     /// An extra descriptor is not open, was already taken, or is out of
     /// range (see [`pass_fds`]).
     NoFd,
+    /// No such user account ([`lookup_user`]).
+    NoUser,
+    /// Changing to an unprivileged user failed, or root could be regained
+    /// afterwards ([`drop_privileges`]).
+    Credentials,
 }
 
 impl fmt::Display for Error {
@@ -59,6 +64,8 @@ impl fmt::Display for Error {
             Self::Unsupported => "not supported on this system",
             Self::PeerCred => "cannot identify the socket peer",
             Self::NoFd => "extra descriptor not open, already taken, or out of range",
+            Self::NoUser => "no such user",
+            Self::Credentials => "cannot drop to the unprivileged user",
         })
     }
 }
@@ -124,6 +131,89 @@ pub fn lock_all_memory() -> Result<(), Error> {
         return Err(Error::MemLock);
     }
     Ok(())
+}
+
+/// This process's effective user ID.
+#[cfg(unix)]
+#[must_use]
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// The user and primary group IDs of account `name`. Call before any
+/// sandbox: it reads the password database.
+///
+/// # Errors
+/// [`Error::NoUser`], [`Error::BadArgument`].
+#[cfg(unix)]
+pub fn lookup_user(name: &str) -> Result<(u32, u32), Error> {
+    let c = std::ffi::CString::new(name).map_err(|_| Error::BadArgument)?;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero passwd is a valid value for the kernel/libc to
+    // overwrite (pointers null, integers zero).
+    let mut pw: libc::passwd = unsafe { core::mem::zeroed() };
+    let mut out: *mut libc::passwd = core::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call; `buf` outlives it and
+    // its length is passed; `out` is set to `&pw` or null.
+    let rc = unsafe {
+        libc::getpwnam_r(
+            c.as_ptr(),
+            &raw mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut out,
+        )
+    };
+    if rc != 0 || out.is_null() {
+        return Err(Error::NoUser);
+    }
+    Ok((pw.pw_uid, pw.pw_gid))
+}
+
+/// Become `uid`/`gid` for good: raise `RLIMIT_MEMLOCK` to unlimited (so
+/// memory locked with `MCL_FUTURE` can still grow once unprivileged),
+/// set the group list to `gid` alone, then the real, effective and saved
+/// group and user IDs; check they took and that root can't be regained;
+/// and disable core dumps again (Linux resets the dumpable flag when the
+/// IDs change). Call as root, after [`harden`] and before any sandbox.
+///
+/// # Errors
+/// [`Error::Credentials`], or [`disable_core_dumps`]'s.
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
+pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), Error> {
+    if uid == 0 {
+        return Err(Error::Credentials);
+    }
+    let inf = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let groups = [gid as libc::gid_t];
+    // SAFETY: plain system calls with valid arguments; `inf` and `groups`
+    // outlive them.
+    let ok = unsafe {
+        libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const inf) == 0
+            && libc::setgroups(1, groups.as_ptr()) == 0
+            && libc::setresgid(gid, gid, gid) == 0
+            && libc::setresuid(uid, uid, uid) == 0
+    };
+    if !ok {
+        return Err(Error::Credentials);
+    }
+    // SAFETY: getters with no arguments; setuid(0) must fail here.
+    let held = unsafe {
+        libc::getuid() == uid
+            && libc::geteuid() == uid
+            && libc::getgid() == gid
+            && libc::getegid() == gid
+            && libc::setuid(0) != 0
+            && libc::seteuid(0) != 0
+    };
+    if !held {
+        return Err(Error::Credentials);
+    }
+    disable_core_dumps()
 }
 
 /// [`disable_core_dumps`] then [`lock_all_memory`].
