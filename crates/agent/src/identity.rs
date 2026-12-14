@@ -8,6 +8,10 @@
 //!   stored (`tpm.blobs`, `tcti`).
 //! * **Software** (interim, DECISIONS N11): both keys in root-only 0600
 //!   files. Capped at tier T3, which is what it is.
+//! * **Secure Enclave** (macOS, `vault-agent -e HELPER enroll`, M7): the
+//!   identity key and a key-agreement key in the Secure Enclave, reached
+//!   through `vault-se-helper` (`se.rs`); the X-Wing seed is HPKE-sealed
+//!   to the latter. Proof of possession only, so T3 without MDM.
 //!
 //! The rest of the agent sees only [`Identity`] and [`IdentKey`].
 
@@ -89,6 +93,8 @@ pub enum IdentKey {
     Software(IdentityKey),
     /// Key inside the TPM.
     Tpm(Arc<TpmKey>),
+    /// Key inside the Secure Enclave (macOS).
+    Se(Arc<crate::se::SeKey>),
 }
 
 impl IdentKey {
@@ -98,13 +104,14 @@ impl IdentKey {
         match self {
             Self::Software(k) => k.public_key(),
             Self::Tpm(k) => k.point.to_vec(),
+            Self::Se(k) => k.point.to_vec(),
         }
     }
 
     /// Whether the key is bound to hardware.
     #[must_use]
     pub fn is_hardware(&self) -> bool {
-        matches!(self, Self::Tpm(_))
+        matches!(self, Self::Tpm(_) | Self::Se(_))
     }
 
     /// Sign `msg` for `label` (`crypto::ident` framing, DER signature).
@@ -118,6 +125,13 @@ impl IdentKey {
                 let d =
                     crypto::ident::signing_digest(label, msg).map_err(|_| AgentError::Crypto)?;
                 k.sign_digest(&d, |sig| {
+                    crypto::ident::verify(&k.point, label, msg, sig).is_ok()
+                })
+            }
+            Self::Se(k) => {
+                let input =
+                    crypto::ident::signing_input(label, msg).map_err(|_| AgentError::Crypto)?;
+                k.sign_msg(&input, |sig| {
                     crypto::ident::verify(&k.point, label, msg, sig).is_ok()
                 })
             }
@@ -140,6 +154,7 @@ impl IdentKey {
                     .map_err(|e| AgentError::Tls(e.to_string()))
             }
             Self::Tpm(k) => Ok(Arc::new(TpmTls(k.clone()))),
+            Self::Se(k) => Ok(Arc::new(SeTls(k.clone()))),
         }
     }
 }
@@ -169,6 +184,39 @@ impl rustls::sign::Signer for TpmTls {
         let digest = crypto::hash::sha256(message);
         let k = &self.0;
         k.sign_digest(&digest, |sig| {
+            crypto::ident::verify_der_raw(&k.point, message, sig).is_ok()
+        })
+        .map_err(|e| rustls::Error::General(e.to_string()))
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+    }
+}
+
+/// rustls signing through the Secure Enclave helper (ECDSA P-256 SHA-256).
+#[derive(Debug)]
+struct SeTls(Arc<crate::se::SeKey>);
+
+impl rustls::sign::SigningKey for SeTls {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        offered
+            .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+            .then(|| Box::new(SeTls(self.0.clone())) as Box<dyn rustls::sign::Signer>)
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::ECDSA
+    }
+}
+
+impl rustls::sign::Signer for SeTls {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        let k = &self.0;
+        k.sign_msg(message, |sig| {
             crypto::ident::verify_der_raw(&k.point, message, sig).is_ok()
         })
         .map_err(|e| rustls::Error::General(e.to_string()))
@@ -321,6 +369,57 @@ impl Identity {
         })
     }
 
+    /// Fresh keys in the Secure Enclave for enrollment `id`: `helper`
+    /// creates them and writes its files to `dir` (created 0700), then a
+    /// helper session serves them. Refuses a `dir` that holds an
+    /// enrollment.
+    ///
+    /// # Errors
+    /// [`AgentError::State`] if the helper fails; [`AgentError::Crypto`].
+    pub fn generate_se(id: [u8; 16], helper: &Path, dir: &Path) -> Result<Self, AgentError> {
+        if dir.join(ID_FILE).exists() {
+            return Err(AgentError::State(format!(
+                "{} already holds an enrollment",
+                dir.display()
+            )));
+        }
+        private_dir(dir)?;
+        let kem = AgentKemSecret::generate().map_err(|_| AgentError::Crypto)?;
+        let point = crate::se::create(helper, dir, kem.expose_seed())?;
+        Self::open_se(id, helper, dir, Some(&point), Some(&kem))
+    }
+
+    /// A helper session for `dir`, checked against what enrollment saw.
+    fn open_se(
+        id: [u8; 16],
+        helper: &Path,
+        dir: &Path,
+        want_point: Option<&[u8; 65]>,
+        kem: Option<&AgentKemSecret>,
+    ) -> Result<Self, AgentError> {
+        let mut conn = crate::se::Conn::spawn(helper, dir)?;
+        let point = conn.point()?;
+        if want_point.is_some_and(|p| p != &point) {
+            return Err(AgentError::State("se helper: point changed".into()));
+        }
+        let seed = conn.seed()?;
+        let opened = AgentKemSecret::from_seed(&seed).map_err(|_| AgentError::Crypto)?;
+        if let Some(k) = kem
+            && k.public_key().ok() != opened.public_key().ok()
+        {
+            return Err(AgentError::State("se helper: seed changed".into()));
+        }
+        Ok(Self {
+            id,
+            ident: IdentKey::Se(Arc::new(crate::se::SeKey::new(
+                conn,
+                point,
+                helper.to_path_buf(),
+            ))),
+            kem: opened,
+        })
+    }
+
     /// Save to `dir` (created 0700 if missing). Refuses to overwrite an
     /// existing identity.
     ///
@@ -344,6 +443,14 @@ impl Identity {
                 write_private(dir, TPM_FILE, &enc)?;
                 write_private(dir, TCTI_FILE, k.tcti.as_bytes())?;
             }
+            IdentKey::Se(k) => {
+                // The helper wrote its own files at create.
+                let path = k
+                    .helper
+                    .to_str()
+                    .ok_or_else(|| AgentError::State("se helper path is not UTF-8".into()))?;
+                write_private(dir, crate::se::HELPER_FILE, path.as_bytes())?;
+            }
         }
         // Written last: its presence marks a complete identity.
         write_private(dir, ID_FILE, vaultd::pki::hex16(&self.id).as_bytes())
@@ -365,6 +472,11 @@ impl Identity {
             .ok()
             .and_then(|s| vaultd::pki::parse_hex16(s.trim()))
             .ok_or_else(|| AgentError::State("bad enrollment file".into()))?;
+        if dir.join(crate::se::HELPER_FILE).exists() {
+            let helper = String::from_utf8(read(crate::se::HELPER_FILE)?.to_vec())
+                .map_err(|_| AgentError::State("bad se-helper file".into()))?;
+            return Self::open_se(id, Path::new(helper.trim()), dir, None, None);
+        }
         if dir.join(TPM_FILE).exists() {
             let (mut tpm, blobs, tcti) = open_tpm_parts(dir)?;
             let seed = tpm.unseal_seed().map_err(tpm_err)?;

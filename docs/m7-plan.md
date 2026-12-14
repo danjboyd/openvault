@@ -74,6 +74,16 @@ second Mac. That's noted as untested.
   openssl against the point), a second SEED, an unknown op, an
   oversize frame and an empty SIGN_MSG all refused (exit 3).
 
+- Step 2, the agent side (`crates/agent/src/se.rs`): `vault-agent -e
+  HELPER enroll` makes the keys through the helper; the state directory
+  then names the helper (`se-helper`), and `Identity::load` starts a
+  helper session, checks the point and opens the seed. Identity and TLS
+  signatures go through `SIGN_MSG` (op 7) and are verified against the
+  point before use. `vault-fake-se-helper` (a test binary, no package
+  installs it) speaks the same protocol over a software key, so the
+  acceptance test runs the whole flow on Linux: enroll, approve, reload
+  as a restart would, fetch, rotate, revoke.
+
 ## Steps
 
 1. Swift helper and the `SIGN_MSG`/`SEED` ops; Rust `SeOps` beside

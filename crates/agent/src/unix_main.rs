@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] [-t tcti] enroll ID < CODE | run [-D]"
+        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] [-t tcti | -e se-helper] enroll ID < CODE | run [-D]"
     );
     ExitCode::from(2)
 }

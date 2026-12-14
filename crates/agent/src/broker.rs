@@ -113,7 +113,12 @@ fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "broker: malformed frame")
 }
 
-fn write_frame(w: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
+/// Write one frame: `tag u8 ‖ len u32 ‖ body` (also the Secure Enclave
+/// helper's format, `se.rs`).
+///
+/// # Errors
+/// I/O errors; a body over 64 KiB.
+pub fn write_frame(w: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
     let len = u32::try_from(body.len()).map_err(|_| bad())?;
     if len > MAX_FRAME {
         return Err(bad());
@@ -126,8 +131,12 @@ fn write_frame(w: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-/// `None` at a clean end of stream (before a frame starts).
-fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, Zeroizing<Vec<u8>>)>> {
+/// Read one frame; `None` at a clean end of stream (before a frame
+/// starts).
+///
+/// # Errors
+/// I/O errors; a truncated frame; a length over 64 KiB.
+pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, Zeroizing<Vec<u8>>)>> {
     let mut tag = [0u8; 1];
     loop {
         match r.read(&mut tag) {

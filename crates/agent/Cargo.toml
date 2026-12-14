@@ -15,6 +15,12 @@ workspace = true
 name = "vault-agent"
 path = "src/main.rs"
 
+# Test tool: the macOS Secure Enclave helper's protocol over a software
+# key, for the Linux acceptance test. No package installs it.
+[[bin]]
+name = "vault-fake-se-helper"
+path = "src/bin/fake_se_helper.rs"
+
 [dependencies]
 openvault-crypto = { path = "../crypto" }
 openvault-memlock = { path = "../memlock" }

@@ -15,6 +15,7 @@ pub mod link;
 /// The local transport: a Unix socket, or the named pipe on Windows.
 #[cfg(any(unix, windows))]
 pub mod local;
+pub mod se;
 
 use cache::{Cache, Caller, Lookup};
 use crypto::e2e;

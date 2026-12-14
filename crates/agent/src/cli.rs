@@ -16,6 +16,8 @@ pub(crate) struct Opts {
     pub(crate) sock: PathBuf,
     /// TPM to enroll with (`device:/dev/tpmrm0`); none means software keys.
     pub(crate) tcti: Option<String>,
+    /// `-e`: enroll with keys in the Secure Enclave through this helper (macOS).
+    pub(crate) se_helper: Option<PathBuf>,
     /// Windows: the local group allowed on the pipe.
     pub(crate) group: String,
 }
@@ -37,6 +39,7 @@ impl Opts {
             dir: PathBuf::from(dir),
             sock: PathBuf::from(sock),
             tcti: None,
+            se_helper: None,
             group: group.to_owned(),
         };
         let mut rest = args;
@@ -48,6 +51,7 @@ impl Opts {
                 "-d" => o.dir = PathBuf::from(val),
                 "-s" => o.sock = PathBuf::from(val),
                 "-t" => o.tcti = Some(val.clone()),
+                "-e" => o.se_helper = Some(PathBuf::from(val)),
                 "-g" => val.clone_into(&mut o.group),
                 _ => break,
             }
@@ -89,9 +93,11 @@ pub(crate) fn enroll(o: &Opts, id: &str) -> Result<(), String> {
         .read_to_string(&mut line)
         .map_err(|e| e.to_string())?;
     let code = unhex(&line).ok_or("bad code")?;
-    let ident = match &o.tcti {
-        Some(t) => Identity::generate_tpm(id, t),
-        None => Identity::generate(id),
+    let ident = match (&o.tcti, &o.se_helper) {
+        (Some(_), Some(_)) => return Err("-t and -e: choose the TPM or the Secure Enclave".into()),
+        (Some(t), None) => Identity::generate_tpm(id, t),
+        (None, Some(h)) => Identity::generate_se(id, h, &o.dir),
+        (None, None) => Identity::generate(id),
     }
     .map_err(|e| e.to_string())?;
     // Save first: if the vault accepts the keys, they must not be lost.

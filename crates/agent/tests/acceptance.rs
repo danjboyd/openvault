@@ -24,6 +24,7 @@ use proto::vault::{
     ErrorCode, Tier, VaultMsg,
 };
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vaultd::admin::State;
@@ -69,16 +70,28 @@ fn put(
 }
 
 #[test]
+fn m2_acceptance() {
+    scenario(None);
+}
+
+/// The same scenario with the identity in a "Secure Enclave": the macOS
+/// path (M7) through `vault-fake-se-helper`, the helper's stand-in.
+#[test]
+fn m7_acceptance_secure_enclave_helper() {
+    scenario(Some(Path::new(env!("CARGO_BIN_EXE_vault-fake-se-helper"))));
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::many_single_char_names,
+    clippy::arithmetic_side_effects,
     reason = "one end-to-end scenario"
 )]
-fn m2_acceptance() {
+fn scenario(se_helper: Option<&Path>) {
     let t = now();
     let r: [u8; 8] = crypto::rng::array();
     let tag = u64::from_be_bytes(r);
-    let dir = std::env::temp_dir().join(format!("ov-m2-{tag}"));
+    let dir = std::env::temp_dir().join(format!("ov-m2-{tag}-{}", se_helper.is_some()));
     let (_shares, mut vault) =
         vaultd::service::initialise(&dir, 2, 3, t, &["vault.test".to_string()]).unwrap();
     let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
@@ -221,8 +234,12 @@ fn m2_acceptance() {
         name: "vault.test".into(),
         ca_der: ca_der.clone(),
     };
-    let ident = Identity::generate(code.enrollment_id).unwrap();
     let state_dir = dir.join("agent-state");
+    let ident = match se_helper {
+        Some(h) => Identity::generate_se(code.enrollment_id, h, &state_dir).unwrap(),
+        None => Identity::generate(code.enrollment_id).unwrap(),
+    };
+    assert_eq!(ident.ident.is_hardware(), se_helper.is_some());
     ident.save(&state_dir).unwrap();
     assert_eq!(
         link::enroll(&server, &ident, code.code.expose()),
@@ -274,7 +291,10 @@ fn m2_acceptance() {
     ));
 
     // The agent, reloaded from its state directory as a restart would.
-    let agent = Agent::new(server, Identity::load(&state_dir).unwrap()).unwrap();
+    let reloaded = Identity::load(&state_dir).unwrap();
+    assert_eq!(reloaded.ident.public_key(), ident.ident.public_key());
+    drop(ident);
+    let agent = Agent::new(server, reloaded).unwrap();
     let sup = agent.clone();
     std::thread::spawn(move || sup.supervise());
     wait_for("agent connection", || agent.is_connected());

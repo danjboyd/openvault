@@ -161,6 +161,22 @@ impl IdentityKey {
         verify(&self.public_key(), label, msg, &sig).map_err(|_| Error::IntegrityFault)?;
         Ok(sig)
     }
+
+    /// ECDSA P-256 SHA-256 over `msg` itself, DER, verified before it is
+    /// returned: what a Secure Enclave key or rustls produces, and what
+    /// [`verify_der_raw`] checks. For stand-ins of hardware keys in tests.
+    ///
+    /// # Errors
+    /// [`Error::Library`]; [`Error::IntegrityFault`].
+    pub fn sign_der_raw(&self, msg: &[u8]) -> Result<Vec<u8>> {
+        let sig = self
+            .pair
+            .sign(&SystemRandom::new(), msg)
+            .map_err(|_| Error::Library)?;
+        let sig = sig.as_ref().to_vec();
+        verify_der_raw(&self.public_key(), msg, &sig).map_err(|_| Error::IntegrityFault)?;
+        Ok(sig)
+    }
 }
 
 #[cfg(test)]
