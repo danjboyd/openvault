@@ -1491,3 +1491,22 @@ behind its seam until the owner decides otherwise.
   Agency, OSTIF, Alpha-Omega, NLnet, a scoped boutique review, an
   independent cryptographer) are in the ask. Production with real
   secrets still waits on it.
+- **N71. vaultd's parent stops its children on SIGTERM, SIGINT and
+  SIGHUP; the children's parent watch can't die quietly (M9,
+  2026-12-14; found in the first install on real hosts, test secrets
+  only).** (1) The parent had no handler for SIGTERM, so `rcctl stop`
+  killed it at once and returned; the children exited up to a second
+  later (parent watch, or their channel closing), and an `rcctl
+  restart` in that window failed with "Address already in use". The
+  parent now notes the signal (an atomic flag set by a `sigaction`
+  handler, installed before the pledge), stops and waits for every
+  child, then exits 0. A drill step in m2-smoke checks that no child
+  outlives the parent and that a restart binds at once; it fails
+  without the fix. (2) The parent watch reported with `eprintln!`,
+  which panics when stderr is gone (the children of a vaultd started
+  from an ssh session that then closed); the panic ended the watch
+  thread and the orphans ran on, holding the port, until killed by
+  hand. It now writes with the error ignored, then aborts. Also
+  corrected: standby.md said a promoted vault refuses writes until it
+  has a standby; it takes them on its own, as the m6-replicate drill
+  expects.

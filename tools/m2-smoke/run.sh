@@ -198,6 +198,20 @@ $BOB "$B/vaultctl" approve -y "$(awk '$1=="op"{print $2}' rm.out)"
 if $CAROL "$B/vaultctl" status; then echo "FAIL: removed admin still served"; exit 1; fi
 if "$B/vaultctl" admin remove bob; then echo "FAIL: removal below two admins accepted"; exit 1; fi
 [ -z "$("$B/vaultctl" ops)" ] || { echo "FAIL: operations left pending"; exit 1; }
+if [ -z "$WRAP" ]; then
+    echo "--- SIGTERM (rcctl stop): the children are gone when the parent is, and a restart binds at once"
+    PP=$(pgrep -f "vaultd serve -d $W/data" | head -n 1)
+    KIDS=$(pgrep -P "$PP" | tr '\n' ' ')
+    $SUDO kill -TERM "$PP"
+    n=0; while kill -0 "$PP" 2>/dev/null || $SUDO kill -0 "$PP" 2>/dev/null; do sleep 0.1; n=$((n + 1)); [ $n -lt 100 ] || { echo "FAIL: parent still running"; exit 1; }; done
+    for k in $KIDS; do
+        if $SUDO kill -0 "$k" 2>/dev/null; then echo "FAIL: child $k outlived the parent"; exit 1; fi
+    done
+    $SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT -g $DEV >> $W/serve.log 2>&1 < /dev/null &"
+    sleep 2
+    "$B/vaultctl" status | grep -q "^sealed" || { echo "FAIL: no restart after SIGTERM"; exit 1; }
+    echo "children stopped with the parent; restarted sealed"
+fi
 echo "--- logs"; cat agent.log; cat serve.log; cat collect.log
 echo "--- pledge/unveil violations in the kernel log (expect none):"
 $SUDO grep -iE "vault-agent.*(pledge|unveil)" /var/log/messages 2>/dev/null | tail -3 || true

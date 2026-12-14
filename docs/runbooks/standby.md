@@ -23,6 +23,10 @@ Drill: `tools/m6-replicate` (all three parts).
 If the standby is down, writes are refused (and undone) and reads go
 on; it catches up on the first write after it is back.
 
+Restart with `rcctl restart vaultd` (or stop, then start): `rcctl stop`
+returns once the parent has stopped its children, so the port is free
+for the start (N71).
+
 ## Taking over (the primary is dead or its disk failed)
 
 Only once you are sure the primary is down: two primaries would each
@@ -36,8 +40,10 @@ vaultctl promote                 # bob
 ```
 
 Every write the old primary confirmed is on the new one. Point clients
-at vault2 (DNS). It now runs without a standby: writes are refused
-until it has one, so re-seed next.
+at vault2 (DNS). It now runs without a standby: it takes writes on its
+own, with no second copy until you re-seed, so re-seed next. (Its
+`vaultd serve` flags still say `--standby`, which a promoted vault
+ignores; give it `-R` when you re-seed.)
 
 If the old primary comes back, it can no longer write (its standby
 won't confirm), and a promoted vault ignores `--standby`.

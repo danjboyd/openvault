@@ -50,6 +50,8 @@ pub enum Error {
     /// Changing to an unprivileged user failed, or root could be regained
     /// afterwards ([`drop_privileges`]).
     Credentials,
+    /// `sigaction` failed ([`catch_termination`]).
+    Signal,
 }
 
 impl fmt::Display for Error {
@@ -66,11 +68,54 @@ impl fmt::Display for Error {
             Self::NoFd => "extra descriptor not open, already taken, or out of range",
             Self::NoUser => "no such user",
             Self::Credentials => "cannot drop to the unprivileged user",
+            Self::Signal => "cannot install a signal handler",
         })
     }
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(unix)]
+static TERMINATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn note_termination(_sig: libc::c_int) {
+    // Async-signal-safe: one atomic store.
+    TERMINATED.store(true, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Note `SIGTERM`, `SIGINT` and `SIGHUP` instead of dying of them, so a
+/// supervising process can stop its children before it exits;
+/// [`terminated`] says whether one has arrived. Call it before
+/// [`pledge`]/seccomp. Handlers reset to the default at `exec`, so
+/// children are unaffected.
+///
+/// # Errors
+/// [`Error::Signal`].
+#[cfg(unix)]
+pub fn catch_termination() -> Result<(), Error> {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: an all-zero sigaction is a valid starting value; the
+        // handler only does an atomic store; `sa` outlives the call.
+        let ok = unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = note_termination as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&raw mut sa.sa_mask);
+            libc::sigaction(sig, &raw const sa, core::ptr::null_mut()) == 0
+        };
+        if !ok {
+            return Err(Error::Signal);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a signal [`catch_termination`] watches for has arrived.
+#[cfg(unix)]
+#[must_use]
+pub fn terminated() -> bool {
+    TERMINATED.load(core::sync::atomic::Ordering::SeqCst)
+}
 
 /// Disable core dumps. Safe to call repeatedly.
 ///

@@ -39,6 +39,7 @@ use crate::service::{CA_CERT, ROOT_PUB, SealedVault, TLS_CERT, TLS_KEY};
 use crate::store::Store;
 use crate::tls;
 use crypto::sign::DualPublicKey;
+use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -229,7 +230,10 @@ fn die_with_parent(role: &'static str) -> Res {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 if std::os::unix::process::parent_id() != parent {
-                    eprintln!("vaultd[{role}]: parent exited; stopping");
+                    // Not eprintln!: it panics when stderr is gone (a
+                    // closed terminal or pipe), which would end this
+                    // thread and leave the orphan running.
+                    let _ = writeln!(std::io::stderr(), "vaultd[{role}]: parent exited; stopping");
                     std::process::abort();
                 }
             }
@@ -1081,6 +1085,11 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
     if let Some((uid, gid)) = o.user {
         give_dir(dir, uid, gid)?;
     }
+    // Before the pledge: on SIGTERM (rcctl stop), SIGINT or SIGHUP, stop
+    // the children and wait for them, so the port and the lock are free
+    // when the parent is gone (a restart right after must not find them
+    // held).
+    sandbox::catch_termination().map_err(|e| format!("signals: {e}"))?;
     restrict("parent", dev, confine("parent", dir_s))?;
     eprintln!(
         "vaultd: listening on {listen}; starting {} (sealed)",
@@ -1089,6 +1098,14 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
     loop {
         let mut kids = start_set(&exe, dir_s, &listener, &devnull, o)?;
         loop {
+            if sandbox::terminated() {
+                stop_set(&mut kids);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "vaultd: stopped by signal; children stopped"
+                );
+                return Ok(());
+            }
             if kids
                 .iter_mut()
                 .any(|c| c.try_wait().map_or(true, |s| s.is_some()))
@@ -1113,6 +1130,9 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
             gone.join(", ")
         );
         stop_set(&mut kids);
+        if sandbox::terminated() {
+            return Ok(());
+        }
         std::thread::sleep(RESTART_DELAY);
     }
 }
