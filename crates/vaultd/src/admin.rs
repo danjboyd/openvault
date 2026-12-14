@@ -143,7 +143,7 @@ impl<S: Storage> State<S> {
                 // The ledger follows the store; if it can't, the standby
                 // restarts (sealed) rather than serve a stale view.
                 if applied == Applied::Failed
-                    || (applied == Applied::Root && v.refresh_ledger().is_err())
+                    || (applied == Applied::Root && v.follow_ledger().is_err())
                 {
                     v.halt();
                 }

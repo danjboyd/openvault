@@ -582,3 +582,34 @@ fn a_catch_up_cut_short_by_the_primary_does_not_wedge_the_standby() {
     let (reply, _) = apply(&mut sb2, &append(0, &r, false));
     ok_state(&reply);
 }
+
+#[test]
+fn an_unsealed_standbys_ledger_advances_by_the_new_records_only() {
+    use crate::ledger::Ledger;
+    let (_p, _s, k, mut pri, mut sb) = pair("advance");
+    write(&mut pri, &mut sb, &k, &rec("a", 1, b"one"));
+    write(&mut pri, &mut sb, &k, &rec("b", 1, b"two"));
+    let mut l = Ledger::rebuild(&mut sb, k.public()).unwrap();
+    for r in [rec("a", 2, b"three"), rec("c", 1, b"four")] {
+        write(&mut pri, &mut sb, &k, &r);
+        l.advance(&mut sb, k.public()).unwrap();
+        let full = Ledger::rebuild(&mut sb, k.public()).unwrap();
+        assert_eq!(l.tree(), full.tree());
+        assert_eq!(l.next_counter().unwrap(), full.next_counter().unwrap());
+    }
+    let name = |n: &str| crate::store::tests::name(n);
+    assert_eq!(l.latest(&name("a")), Some(2));
+    assert_eq!(l.latest(&name("c")), Some(1));
+
+    // A ledger whose history the store doesn't extend (here: another
+    // vault's) falls back to a full rebuild, not a wrong view.
+    let (_p2, _s2, k2, mut other, mut osb) = pair("advance-other");
+    write(&mut other, &mut osb, &k2, &rec("z", 1, b"elsewhere"));
+    let mut stale = Ledger::rebuild(&mut osb, k2.public()).unwrap();
+    stale.advance(&mut sb, k.public()).unwrap();
+    assert_eq!(
+        stale.tree(),
+        Ledger::rebuild(&mut sb, k.public()).unwrap().tree()
+    );
+    assert_eq!(stale.latest(&name("z")), None);
+}

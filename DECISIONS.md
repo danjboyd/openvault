@@ -1466,3 +1466,19 @@ behind its seam until the owner decides otherwise.
   (`privsep::resolve_user`). The drills pass `-u nobody`, and m2-smoke
   checks the collector's user. install-vaultd.sh now creates the user for
   `-c` too.
+- **N69. A standby's ledger advances by the new records; each
+  replication call has an overall deadline (M9, 2026-12-14; the last two
+  M6 review leftovers).** An unsealed standby rebuilt its whole ledger
+  from the store on every replicated root (O(n) reads and hashes per
+  write). `Ledger::advance` now applies only the records past the ones it
+  holds and checks the result against the signed root; if the store's
+  tree doesn't extend the ledger's (a shorter tree, a version error, or a
+  merkle mismatch) it falls back to the full rebuild, which checks
+  everything (test: `an_unsealed_standbys_ledger_advances_by_the_new_records_only`,
+  including the fallback). The primary's replica process bounded each
+  socket read by 15 s, but not a whole call: a standby sending a byte at a
+  time could hold the keeper, and every request behind it, indefinitely.
+  Each call (send and reply) now must finish within 20 s; every socket
+  operation gets what's left of that. Not tested with a slow-drip
+  standby (it needs a TLS peer with a node certificate); m6-replicate
+  passes.

@@ -498,11 +498,17 @@ pub fn run_replica(dir: &Path, dev: bool, standby: &str) -> Res {
                     }
                 }
             }
-            let Some(s) = conn.as_mut() else { continue };
+            let Some(c) = conn.as_mut() else { continue };
+            let mut s = Deadline {
+                conn: c,
+                until: Instant::now()
+                    .checked_add(REPLICA_CALL_WAIT)
+                    .unwrap_or_else(Instant::now),
+            };
             let r = s
                 .write_all(frame)
                 .and_then(|()| s.flush())
-                .and_then(|()| tls::read_frame(s));
+                .and_then(|()| tls::read_frame(&mut s));
             match r {
                 Ok(Some(reply)) => {
                     down_until = None;
@@ -540,6 +546,50 @@ const REPLICA_IO_WAIT: Duration = Duration::from_secs(15);
 const REPLICA_BACKOFF: Duration = Duration::from_secs(2);
 
 type TlsConn = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// The whole of one replication call (send, then the reply) must finish
+/// within this, not just each read: a standby dripping a byte at a time
+/// would otherwise hold the keeper, and every request behind it, far
+/// longer than [`REPLICA_IO_WAIT`] (M6 review).
+const REPLICA_CALL_WAIT: Duration = Duration::from_secs(20);
+
+/// A connection whose reads and writes all end by `until`: each socket
+/// operation gets what is left (at most [`REPLICA_IO_WAIT`]), and none
+/// starts after it.
+struct Deadline<'a> {
+    conn: &'a mut TlsConn,
+    until: Instant,
+}
+
+impl Deadline<'_> {
+    fn left(&mut self) -> std::io::Result<()> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let wait = Some(left.min(REPLICA_IO_WAIT));
+        self.conn.sock.set_read_timeout(wait)?;
+        self.conn.sock.set_write_timeout(wait)
+    }
+}
+
+impl std::io::Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.left()?;
+        self.conn.read(buf)
+    }
+}
+
+impl std::io::Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.left()?;
+        self.conn.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.left()?;
+        self.conn.flush()
+    }
+}
 
 impl ShipTarget {
     /// [`ShipTarget::connect`] waiting at most `wait` (a thread connects,

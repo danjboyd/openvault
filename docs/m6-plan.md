@@ -252,11 +252,9 @@ Status (2026-12-10, overnight):
   `audit verify`s, and shows the old primary can't write.
 - Independent review (2026-12-10): fixed per N52. A vote for promote
   (or any signed request) replayed after a keeper restart, and the
-  CatchupBegin root checked only after discarding: fixed per N67. Left
-  for M9: an unsealed standby
-  rebuilds its ledger on each replicated root (O(n) per write); an
-  overall deadline per replication call (each read is bounded, not the
-  whole call).
+  CatchupBegin root checked only after discarding: fixed per N67. The
+  unsealed standby's O(n) ledger rebuild per replicated root, and the
+  missing overall deadline per replication call: fixed per N69.
 - Left for later: the standby's own audit log records replicated
   records, not the primary's roots (each vault's log is its own);
   `status` doesn't show the standby's lag yet; `-R` takes one standby.

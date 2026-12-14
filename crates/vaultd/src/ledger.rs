@@ -169,6 +169,47 @@ impl Ledger {
         Ok((l, root))
     }
 
+    /// Bring the ledger up to the store's current signed root by applying
+    /// only the records past what it already holds: an unsealed standby
+    /// does this on each replicated root, instead of [`Ledger::rebuild`]
+    /// (O(n) per write; M6 review). If the store's tree doesn't extend
+    /// ours (a shorter tree, or a merkle root that doesn't match after the
+    /// new records), it falls back to a full rebuild, which checks
+    /// everything.
+    ///
+    /// # Errors
+    /// As [`Ledger::rebuild`].
+    pub fn advance<S: Storage + ?Sized>(
+        &mut self,
+        store: &mut S,
+        root_pk: &DualPublicKey,
+    ) -> Result<(), StoreError> {
+        let root: SignedRoot = store.root()?.ok_or(StoreError::Corrupt)?;
+        root.verify(root_pk).map_err(|_| StoreError::Corrupt)?;
+        // Applied in place: on any mismatch the full rebuild below
+        // replaces the whole ledger, and on its error the caller halts.
+        let (ours, _) = self.tree();
+        let mut extended = root.body.tree_size >= ours;
+        if extended {
+            for i in ours..root.body.tree_size {
+                let rec = store.record(i)?;
+                let Ok(next) = self.next(&rec) else {
+                    extended = false;
+                    break;
+                };
+                self.apply_tree(next);
+            }
+        }
+        let (size, merkle) = self.tree();
+        if extended && size == root.body.tree_size && crypto::ct_eq(&merkle, &root.body.merkle_root)
+        {
+            self.tree.update(|t| t.counter = root.body.counter);
+            return Ok(());
+        }
+        *self = Self::rebuild(store, root_pk)?;
+        Ok(())
+    }
+
     /// The counter the next root must carry.
     ///
     /// # Errors

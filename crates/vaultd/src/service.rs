@@ -1394,6 +1394,17 @@ impl<S: Storage> Vault<S> {
         Ok(())
     }
 
+    /// An unsealed standby's ledger follows a replicated root: only the
+    /// new records ([`Ledger::advance`]).
+    ///
+    /// # Errors
+    /// As [`Vault::refresh_ledger`].
+    pub fn follow_ledger(&mut self) -> Result<()> {
+        let pk = self.keeper.root_public().clone();
+        self.ledger.advance(&mut self.store, &pk)?;
+        Ok(())
+    }
+
     fn ca(&mut self) -> Result<Ca> {
         self.live()?;
         let ca_cert = self
