@@ -40,10 +40,10 @@ hardware key, and the agent proper runs unprivileged.
     (`crypto::ident`) and from rustls' `sign(message)`. That's a new op,
     `SIGN_MSG`, so the TPM broker's digest op stays as it is.
   - `SEED`: the KEM seed is sealed with **HPKE (RFC 9180)** to the SE
-    key-agreement key (P-256, HKDF-SHA256, AES-128-GCM, base mode), using
+    key-agreement key (P-256, HKDF-SHA256, AES-256-GCM, base mode: CryptoKit's `P256_SHA256_AES_GCM_256`), using
     CryptoKit's `HPKE`, available from macOS 14. That's a standard
-    construction, not a new one. To check first: CryptoKit accepts an SE
-    key as an HPKE recipient.
+    construction, not a new one. Checked on the test Mac: CryptoKit
+    accepts an SE key as an HPKE recipient.
 - **Enrollment (as root, once):** `vault-agent enroll` asks the helper to
   create both SE keys, seals the seed, and sends the identity point and
   the KEM public key to the vault. An admin approves the host at T3.
@@ -64,6 +64,15 @@ trusts the admin who approves the host. On the Mac itself the tests show:
 
 Showing the blob fails on another Mac's Secure Enclave would take a
 second Mac. That's noted as untested.
+
+## Status
+
+- Step 1, the helper (`helpers/macos-se/main.swift`): built and tested
+  as root on the test Mac. Create, a second create refused (files
+  0600), POINT, SEED through HPKE (it matches the seed given at create,
+  also after a reload), SIGN_MSG (the DER signature verifies with
+  openssl against the point), a second SEED, an unknown op, an
+  oversize frame and an empty SIGN_MSG all refused (exit 3).
 
 ## Steps
 
