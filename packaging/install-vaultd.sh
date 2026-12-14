@@ -61,9 +61,9 @@ Linux)
 *) echo "install-vaultd: $os is not a server target" >&2; exit 1 ;;
 esac
 
-# The unprivileged user vaultd's children drop to (N64). Not under
-# DESTDIR: the package's install scripts make it there.
-if [ "$collector" = 0 ] && [ -z "$D" ]; then
+# The unprivileged user vaultd's children (N64) and vault-collect (N68)
+# drop to. Not under DESTDIR: the package's install scripts make it there.
+if [ -z "$D" ]; then
 	case $os in
 	OpenBSD)
 		id _vaultd >/dev/null 2>&1 ||

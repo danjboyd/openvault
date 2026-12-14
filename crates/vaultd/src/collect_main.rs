@@ -1,14 +1,16 @@
 //! `vault-collect`: the off-box audit collector (docs/m6-plan.md piece 1;
 //! DECISIONS N45, N46). Runs on the log host.
 //!
-//! `vault-collect -d DIR -l ADDR:PORT [-D]`. `DIR` holds `ca.crt`,
+//! `vault-collect -d DIR -l ADDR:PORT [-u USER] [-D]`. `DIR` holds `ca.crt`,
 //! `collect.crt` and `collect.key` (from `vaultd init -o … -C NAME`); the
 //! copy of the audit log goes in `DIR/audit/log`, the vault's own format,
 //! so `vaultctl audit check` reads it. Only the vault's logger (its client
 //! certificate, `urn:openvault:logger`) may connect.
 //!
-//! Hardened like vaultd's children: no core dumps, memory locked, and
-//! confined to `DIR/audit` and the network (`pledge("stdio rpath wpath
+//! Hardened like vaultd's children: no core dumps, memory locked, then
+//! (as root) it reads its key, binds, hands `DIR` to the unprivileged
+//! user (`-u`, default `_vaultd`/`vaultd`; N68) and becomes it, before
+//! any connection; then it is confined to `DIR/audit` and the network (`pledge("stdio rpath wpath
 //! cpath inet")`, or seccomp and Landlock on Linux).
 
 use std::net::{TcpListener, TcpStream};
@@ -38,7 +40,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const THREAD_STACK: usize = 256 * 1024;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: vault-collect -d DIR -l ADDR:PORT [-D]");
+    eprintln!("usage: vault-collect -d DIR -l ADDR:PORT [-u USER] [-D]");
     ExitCode::from(2)
 }
 
@@ -108,14 +110,21 @@ fn serve(
     collect::serve(coll, &mut chan).map_err(|e| format!("{peer}: {e}"))
 }
 
-fn run(dir: &std::path::Path, listen: &str, dev: bool) -> Result<(), String> {
+fn run(dir: &std::path::Path, listen: &str, user: Option<&str>, dev: bool) -> Result<(), String> {
     privsep::harden("collect", dev)?;
+    let ids = privsep::resolve_user("vault-collect", "it will", user, dev)?;
     let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{f}: {e}"));
     let key = zeroize::Zeroizing::new(read(COLLECT_KEY)?);
     let cfg = tls::collector_server_config(&read(CA_CERT)?, &read(COLLECT_CERT)?, &key)
         .map_err(|e| e.to_string())?;
     drop(key);
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
+    // N68: from here on, not root. The copy lives under DIR, so DIR goes
+    // to the user (as vaultd's parent does with its data directory).
+    if let Some((uid, gid)) = ids {
+        privsep::give_dir(dir, uid, gid)?;
+        sandbox::drop_privileges(uid, gid).map_err(|e| format!("{e} (uid {uid}, gid {gid})"))?;
+    }
     let coll = Collector::open(dir).map_err(|e| format!("audit log: {e}"))?;
     let adir = dir.join(vaultd::audit::file::AUDIT_DIR);
     let path = adir.to_str().ok_or("directory path is not UTF-8")?;
@@ -151,20 +160,21 @@ fn run(dir: &std::path::Path, listen: &str, dev: bool) -> Result<(), String> {
 
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut dir, mut listen, mut dev) = (None, None, false);
+    let (mut dir, mut listen, mut user, mut dev) = (None, None, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-D" => dev = true,
             "-d" => dir = it.next().map(PathBuf::from),
             "-l" => listen = it.next().cloned(),
+            "-u" => user = it.next().cloned(),
             _ => return usage(),
         }
     }
     let (Some(dir), Some(listen)) = (dir, listen) else {
         return usage();
     };
-    match run(&dir, &listen, dev) {
+    match run(&dir, &listen, user.as_deref(), dev) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("vault-collect: {e}");

@@ -46,7 +46,7 @@ WRAP=${SMOKE_WRAP:-}
 CPORT=$((PORT + 1))
 mkdir "$W/coll"
 cp "$W/out/ca.crt" "$W/out/collect.crt" "$W/out/collect.key" "$W/coll/"
-$SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT $DEV > $W/collect.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU $DEV > $W/collect.log 2>&1 < /dev/null &"
 $SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
@@ -59,6 +59,11 @@ if [ -z "$WRAP" ]; then
     users=$(ps -o user= -p "$(pgrep -P "$PP" | tr '\n' ',' | sed 's/,$//')" | sort -u)
     echo "children: $users"
     [ "$users" = "$VU" ] || { echo "FAIL: children run as: $users"; exit 1; }
+    CP=$(pgrep -f "vault-collect -d $W/coll" | head -n 1)
+    [ -n "$CP" ] || { echo "FAIL: no vault-collect"; exit 1; }
+    cu=$(ps -o user= -p "$CP")
+    echo "vault-collect: $cu (N68)"
+    [ "$cu" = "$VU" ] || { echo "FAIL: vault-collect runs as: $cu"; exit 1; }
 fi
 
 echo "--- policy, secret, enrollment"

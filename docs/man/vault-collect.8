@@ -9,6 +9,7 @@
 .Nm vault-collect
 .Fl d Ar dir
 .Fl l Ar address : Ns Ar port
+.Op Fl u Ar user
 .Op Fl D
 .Sh DESCRIPTION
 .Nm
@@ -42,8 +43,12 @@ and
 from
 .Xr vaultd 8
 .Cm init Fl o Ar outdir Fl C Ar name .
+Started as root,
 .Nm
-then confines itself to
+locks its memory, reads its key, binds, gives
+.Ar dir
+to the unprivileged user and becomes it, before any connection.
+It then confines itself to
 .Ar dir Ns /audit
 and the network
 .Po
@@ -55,6 +60,17 @@ on
 seccomp and Landlock on Linux
 .Pc .
 .Bl -tag -width Ds
+.It Fl u Ar user
+The user to run as: by default
+.Ql _vaultd
+.Pq Ox
+or
+.Ql vaultd
+(Linux), the same user as
+.Xr vaultd 8 Ns 's
+children.
+.Ql root
+keeps it root, with a warning.
 .It Fl D
 Development: run without memory locking or a sandbox where they are not
 available, with a warning.

@@ -49,7 +49,7 @@ start_vault() {
     sleep 2
 }
 start_collector() {
-    $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT $DEV >> $W/collect.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU $DEV >> $W/collect.log 2>&1 < /dev/null &"
     sleep 1
 }
 share() { grep '^share' init.out | sed -n "${1}p" | sed 's/^share [0-9]*: //'; }

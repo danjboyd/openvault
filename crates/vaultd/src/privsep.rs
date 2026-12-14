@@ -109,6 +109,42 @@ pub fn set_child_user(uid: u32, gid: u32) {
     let _ = CHILD_USER.set((uid, gid));
 }
 
+/// The unprivileged user `who` (vaultd's children, or vault-collect)
+/// runs as (N64, N68): `name`, or `_vaultd` (OpenBSD) / `vaultd` (Linux),
+/// which install-vaultd.sh and the packages create. `root` keeps `who`
+/// root, with a warning; so does `dev` when not run as root.
+///
+/// # Errors
+/// No such user, or `name` is root under another name.
+pub fn resolve_user(
+    prog: &str,
+    who: &str,
+    name: Option<&str>,
+    dev: bool,
+) -> Result<Option<(u32, u32)>, String> {
+    const DEFAULT: &str = if cfg!(target_os = "openbsd") {
+        "_vaultd"
+    } else {
+        "vaultd"
+    };
+    let name = name.unwrap_or(DEFAULT);
+    let root = sandbox::effective_uid() == 0;
+    if name == "root" || (!root && dev) {
+        eprintln!(
+            "{prog}: WARNING: {who} run as {} (not an unprivileged user)",
+            if root { "root" } else { "the invoking user" }
+        );
+        return Ok(None);
+    }
+    match sandbox::lookup_user(name) {
+        Ok((0, _)) => Err(format!("-u {name}: that is root; give -u root to mean it")),
+        Ok(ids) => Ok(Some(ids)),
+        Err(_) => Err(format!(
+            "no user {name}: create it (install-vaultd.sh does), or give -u USER, or -u root"
+        )),
+    }
+}
+
 /// The lock `serve`'s parent holds on its data directory for as long as
 /// it runs; the offline ceremonies (`recover`, `rotate-master`) take it
 /// too, so they never run beside a live vault.

@@ -473,31 +473,10 @@ fn serve(o: &Opts) -> Result<(), String> {
     privsep::run_parent(dir, listen, &so)
 }
 
-/// The children's unprivileged user (N64): `-u`, or `_vaultd` (OpenBSD)
-/// / `vaultd` (Linux), which install-vaultd.sh creates. `-u root` keeps
-/// them root, with a warning; so does `-D` when not run as root.
+/// The children's unprivileged user (N64): `-u`, or the default
+/// ([`privsep::resolve_user`]).
 fn serve_user(o: &Opts) -> Result<Option<(u32, u32)>, String> {
-    const DEFAULT: &str = if cfg!(target_os = "openbsd") {
-        "_vaultd"
-    } else {
-        "vaultd"
-    };
-    let name = o.user.as_deref().unwrap_or(DEFAULT);
-    let root = sandbox::effective_uid() == 0;
-    if name == "root" || (!root && o.dev) {
-        eprintln!(
-            "vaultd: WARNING: the children run as {} (not an unprivileged user)",
-            if root { "root" } else { "the invoking user" }
-        );
-        return Ok(None);
-    }
-    match sandbox::lookup_user(name) {
-        Ok((0, _)) => Err(format!("-u {name}: that is root; give -u root to mean it")),
-        Ok(ids) => Ok(Some(ids)),
-        Err(_) => Err(format!(
-            "no user {name}: create it (install-vaultd.sh does), or give -u USER, or -u root"
-        )),
-    }
+    privsep::resolve_user("vaultd", "the children", o.user.as_deref(), o.dev)
 }
 
 /// Internal: run one child role (started by the parent, not by operators).

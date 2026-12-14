@@ -1455,3 +1455,14 @@ behind its seam until the owner decides otherwise.
   `a_signed_request_from_before_a_restart_is_refused_after_it` and the
   forged begin in `a_standby_far_behind_catches_up_as_a_stream`; each
   fails without its fix.
+- **N68. vault-collect runs as the unprivileged vaultd user (M9,
+  2026-12-14; found when the packaged collector ran under rcctl).** It
+  ran as root for its whole life, unlike vaultd's children (N64). Now,
+  started as root, it locks its memory, reads `collect.key`, binds, gives
+  its directory to `_vaultd` (OpenBSD) / `vaultd` (Linux), and drops to
+  it before accepting any connection; then pledge/unveil or
+  seccomp/Landlock as before. `-u USER` picks another user and `-u root`
+  keeps root with a warning, through the same lookup vaultd uses
+  (`privsep::resolve_user`). The drills pass `-u nobody`, and m2-smoke
+  checks the collector's user. install-vaultd.sh now creates the user for
+  `-c` too.
