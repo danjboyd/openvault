@@ -18,11 +18,13 @@
   regenerate `crates.inc` and `distinfo` (not kept here: they belong to
   a tag). Needs the signed `cargo-generate-vendor` package installed.
   On 2026-12-14 the test release package `openvault-0.0.1.tgz` (SHA256
-  `6a12d0ff6032d2fdf141cef9f74683f6f35b9f93910f63abe7d12eb36226e227`)
-  was built the same way from commit 1977116, with `.include "crates.inc"`
+  `8fd84429602625beec7fd3def6522173dca7ad72871fa171d6097c230e624904`)
+  was built the same way from commit a03e9be (an earlier build from
+  1977116 is superseded), with `.include "crates.inc"`
   added and `_vaultd:906` in the PLIST. `pkg_add` then `rcctl` ran
   `vault_collect` and `vaultd -L` together: the vault unsealed with the
-  collector as its witness and `vaultctl audit verify` said ok.
+  collector as its witness and `vaultctl audit verify` said ok; the
+  collector ran as `_vaultd` (N68).
   `pkg_delete` leaves the `_vaultd` user and group; remove them with
   `userdel` and `groupdel`.
 - vaultd's parent runs as root; each child locks its memory, then drops
