@@ -1482,3 +1482,12 @@ behind its seam until the owner decides otherwise.
   operation gets what's left of that. Not tested with a slow-drip
   standby (it needs a TLS peer with a node certificate); m6-replicate
   passes.
+- **N70. The external security review is deferred until real secrets
+  are planned (Dan, ask #11957, option D, 2026-12-14).** The spec wants
+  one external review before production. Dan chose to defer it: the
+  vault holds test secrets only until a review is done, and no funding
+  application or quote request goes out until then. The bundle in
+  `docs/review/` stays ready; the options researched (Sovereign Tech
+  Agency, OSTIF, Alpha-Omega, NLnet, a scoped boutique review, an
+  independent cryptographer) are in the ask. Production with real
+  secrets still waits on it.

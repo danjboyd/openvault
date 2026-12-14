@@ -1,5 +1,8 @@
 # For the external security review
 
+Status: deferred by Dan until real secrets are planned (DECISIONS.md
+N70). Until then the vault holds test secrets only.
+
 This is the reviewer's starting point. `tools/review-bundle.sh` packs the
 source at one commit with this guide and the reports listed below.
 
