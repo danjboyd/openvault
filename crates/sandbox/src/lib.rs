@@ -420,11 +420,100 @@ pub fn peer_cred(fd: &impl std::os::fd::AsRawFd) -> Result<PeerCred, Error> {
     })
 }
 
+/// macOS: `LOCAL_PEERCRED` (the peer's effective user) and
+/// `LOCAL_PEERPID`, both taken at connect time.
+///
+/// # Errors
+/// [`Error::PeerCred`].
+#[cfg(target_os = "macos")]
+pub fn peer_cred(fd: &impl std::os::fd::AsRawFd) -> Result<PeerCred, Error> {
+    let (uid, _) = xucred(fd)?;
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(core::mem::size_of::<libc::pid_t>())
+        .map_err(|_| Error::PeerCred)?;
+    // SAFETY: `pid` and `len` describe a writable buffer of the option's
+    // size; the descriptor is borrowed for the call only.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(Error::PeerCred);
+    }
+    Ok(PeerCred {
+        uid,
+        pid: u32::try_from(pid).map_err(|_| Error::PeerCred)?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn xucred(fd: &impl std::os::fd::AsRawFd) -> Result<(u32, Vec<u32>), Error> {
+    // SAFETY: all-zero is a valid value of this plain C struct.
+    let mut c: libc::xucred = unsafe { core::mem::zeroed() };
+    let mut len = libc::socklen_t::try_from(core::mem::size_of::<libc::xucred>())
+        .map_err(|_| Error::PeerCred)?;
+    // SAFETY: as above.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERCRED,
+            (&raw mut c).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 || c.cr_version != libc::XUCRED_VERSION {
+        return Err(Error::PeerCred);
+    }
+    let n = usize::try_from(c.cr_ngroups).map_err(|_| Error::PeerCred)?;
+    let groups = c.cr_groups.get(..n).ok_or(Error::PeerCred)?.to_vec();
+    Ok((c.cr_uid, groups))
+}
+
+/// macOS: the peer's groups as the kernel holds them (`LOCAL_PEERCRED`,
+/// at most 16: the effective group and the first supplementary ones).
+///
+/// # Errors
+/// [`Error::PeerCred`].
+#[cfg(target_os = "macos")]
+pub fn peer_groups(fd: &impl std::os::fd::AsRawFd) -> Result<Vec<u32>, Error> {
+    xucred(fd).map(|(_, g)| g)
+}
+
+/// The executable of process `pid` (`proc_pidpath`), empty if the kernel
+/// won't say.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn pid_path(pid: u32) -> String {
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return String::new();
+    };
+    let mut buf = vec![0u8; 4096];
+    let Ok(size) = u32::try_from(buf.len()) else {
+        return String::new();
+    };
+    // SAFETY: `buf` is writable for `size` bytes for the call.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), size) };
+    let Ok(n) = usize::try_from(n) else {
+        return String::new();
+    };
+    buf.truncate(n);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
 /// See the Linux and OpenBSD version.
 ///
 /// # Errors
 /// Always [`Error::Unsupported`].
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "openbsd"))))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))
+))]
 pub fn peer_cred(_fd: &impl std::os::fd::AsRawFd) -> Result<PeerCred, Error> {
     Err(Error::Unsupported)
 }
@@ -459,6 +548,33 @@ pub fn user_name(uid: u32) -> Result<String, Error> {
     name.to_str()
         .map(str::to_owned)
         .map_err(|_| Error::PeerCred)
+}
+
+/// The group ID for a group name (`getgrnam_r`).
+///
+/// # Errors
+/// [`Error::PeerCred`] if there is no such group.
+#[cfg(unix)]
+pub fn group_id(name: &str) -> Result<u32, Error> {
+    let cname = std::ffi::CString::new(name).map_err(|_| Error::PeerCred)?;
+    let mut buf = vec![0u8; 16384];
+    // SAFETY: all-zero is a valid value of this plain C struct.
+    let mut gr: libc::group = unsafe { core::mem::zeroed() };
+    let mut out: *mut libc::group = core::ptr::null_mut();
+    // SAFETY: `cname`, `gr`, `buf` and `out` are valid for the call.
+    let rc = unsafe {
+        libc::getgrnam_r(
+            cname.as_ptr(),
+            &raw mut gr,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &raw mut out,
+        )
+    };
+    if rc != 0 || out.is_null() {
+        return Err(Error::PeerCred);
+    }
+    Ok(gr.gr_gid)
 }
 
 /// Most extra descriptors [`pass_fds`] passes.

@@ -18,7 +18,7 @@ pub(crate) struct Opts {
     pub(crate) tcti: Option<String>,
     /// `-e`: enroll with keys in the Secure Enclave through this helper (macOS).
     pub(crate) se_helper: Option<PathBuf>,
-    /// Windows: the local group allowed on the pipe.
+    /// Windows and macOS: the local group allowed on the pipe or socket.
     pub(crate) group: String,
 }
 
