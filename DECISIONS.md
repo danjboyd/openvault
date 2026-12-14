@@ -1531,3 +1531,10 @@ behind its seam until the owner decides otherwise.
   per-buffer `mlock` for every key and secret buffer, instead of
   refusing to run; other heap memory can reach swap, which macOS always
   encrypts.
+- **N73. Normal secrets may go in before the external review, on two
+  conditions (Dan, ask #12067, 2026-12-14).** This narrows N70. Only
+  secrets that could be replaced within a day go into the vault, and
+  another copy of each is kept elsewhere until the review is done.
+  Top-tier secrets still wait for the review. Nothing is installed on
+  the vault hosts and no real secret is loaded until Dan approves the
+  reinstall of the N71 package as a separate ask.
