@@ -1510,3 +1510,19 @@ behind its seam until the owner decides otherwise.
   corrected: standby.md said a promoted vault refuses writes until it
   has a standby; it takes them on its own, as the m6-replicate drill
   expects.
+- **N72. Locked memory on macOS (M7).** macOS has neither wipe-on-fork
+  nor a per-range core-dump exclusion, so `memlock` failed closed there.
+  It now marks each locked range `minherit(VM_INHERIT_NONE)`: a forked
+  child has no mapping at that address, so a read faults and kills it
+  instead of returning zeros (a test checks the child dies by a
+  signal). This meets spec rule 1, that a child never sees a secret, by
+  a different route. Core-dump exclusion on macOS is process-wide only:
+  `sandbox::harden` sets `RLIMIT_CORE` to 0, which the agent does before
+  it loads any key. A process that uses the client library without
+  hardening can be core-dumped with secrets in it if the user turns
+  cores on (macOS writes none by default). Also for M7: macOS gets its
+  own `drop_privileges` (`setgid`/`setuid` run as root set all three
+  IDs; macOS has no `setres*id`) with the same checks afterwards, and
+  the caller check reads `LOCAL_PEERCRED`/`LOCAL_PEERPID` and then
+  admits only root, the agent's own user and members of `vault-clients`
+  by the peer's own kernel credentials, on top of the socket's mode.

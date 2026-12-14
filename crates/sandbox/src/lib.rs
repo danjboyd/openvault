@@ -261,6 +261,50 @@ pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), Error> {
     disable_core_dumps()
 }
 
+/// macOS: as the Linux and OpenBSD version, with `setgid`/`setuid`
+/// (which, run as root, set the real, effective and saved IDs; macOS has
+/// no `setres*id`), and the same checks that they took and that root
+/// can't be regained.
+///
+/// # Errors
+/// [`Error::Credentials`], or [`disable_core_dumps`]'s.
+#[cfg(target_os = "macos")]
+pub fn drop_privileges(uid: u32, gid: u32) -> Result<(), Error> {
+    if uid == 0 {
+        return Err(Error::Credentials);
+    }
+    let inf = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let groups = [gid as libc::gid_t];
+    // SAFETY: plain system calls with valid arguments; `inf` and `groups`
+    // outlive them.
+    let ok = unsafe {
+        libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const inf) == 0
+            && libc::setgroups(1, groups.as_ptr()) == 0
+            && libc::setgid(gid) == 0
+            && libc::setuid(uid) == 0
+    };
+    if !ok {
+        return Err(Error::Credentials);
+    }
+    // SAFETY: getters with no arguments; regaining root must fail here.
+    let held = unsafe {
+        libc::getuid() == uid
+            && libc::geteuid() == uid
+            && libc::getgid() == gid
+            && libc::getegid() == gid
+            && libc::setuid(0) != 0
+            && libc::seteuid(0) != 0
+            && libc::setgid(0) != 0
+    };
+    if !held {
+        return Err(Error::Credentials);
+    }
+    disable_core_dumps()
+}
+
 /// [`disable_core_dumps`] then [`lock_all_memory`].
 ///
 /// # Errors

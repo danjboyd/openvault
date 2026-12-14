@@ -7,11 +7,13 @@
 //!   data shares its pages;
 //! - is locked into RAM (`mlock`), so it is never written to swap;
 //! - is excluded from core dumps (`MADV_DONTDUMP` on Linux, `MAP_CONCEAL` on
-//!   OpenBSD; on Windows from Windows Error Reporting dumps, which is all
+//!   OpenBSD; on macOS, which has no per-range exclusion, only by the
+//!   process-wide `RLIMIT_CORE` 0 that the agent sets (DECISIONS N72); on Windows from Windows Error Reporting dumps, which is all
 //!   Windows offers: a debugger or `MiniDumpWriteDump` by an administrator
 //!   still reads it);
 //! - reads as zeros in a forked child (`MADV_WIPEONFORK` on Linux,
-//!   `minherit(MAP_INHERIT_ZERO)` on OpenBSD; Windows has no fork);
+//!   `minherit(MAP_INHERIT_ZERO)` on OpenBSD, `minherit(VM_INHERIT_NONE)`
+//!   on macOS, where the child gets no mapping at all; Windows has no fork);
 //! - is wiped with a non-elidable zeroize before it is unlocked and unmapped.
 //!
 //! Fail closed: if any of those steps fails, construction returns an error
@@ -251,11 +253,37 @@ mod sys {
             Ok(())
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "openbsd")))]
+        #[cfg(target_os = "macos")]
+        fn advise(&self) -> Result<(), Error> {
+            // macOS has neither wipe-on-fork nor a per-range core-dump
+            // exclusion (DECISIONS N72). VM_INHERIT_NONE leaves a forked
+            // child no mapping here at all: reading it faults instead of
+            // reading zeros, so the secret still never reaches the child.
+            // Core dumps are off for the whole process instead
+            // (`sandbox::harden`, RLIMIT_CORE 0).
+            // SAFETY: the range is exactly our own mapping.
+            let rc = unsafe {
+                libc::minherit(
+                    self.ptr.as_ptr().cast(),
+                    self.map_len,
+                    libc::VM_INHERIT_NONE,
+                )
+            };
+            if rc != 0 {
+                return Err(Error::Advise);
+            }
+            Ok(())
+        }
+
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "openbsd",
+            target_os = "macos"
+        )))]
         #[allow(clippy::unused_self)]
         fn advise(&self) -> Result<(), Error> {
-            // macOS and other Unixes: no core-dump exclusion implemented yet.
-            // Fail closed until it is (M7 adds macOS).
+            // Other Unixes: no core-dump exclusion implemented. Fail closed.
             Err(Error::Unsupported)
         }
 
@@ -601,6 +629,35 @@ mod tests {
         assert_eq!(rc, pid);
         assert!(libc::WIFEXITED(status), "child status {status}");
         assert_eq!(libc::WEXITSTATUS(status), 0, "child saw the secret");
+        assert_eq!(b.as_slice(), &[0xa5; 64], "parent keeps its copy");
+    }
+
+    /// Rule 1 on macOS: a forked child has no mapping where the parent's
+    /// secret is, so reading it kills the child with a fault; it never
+    /// sees the bytes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn forked_child_cannot_read_the_secret() {
+        let b = LockedBuf::from_slice(&[0xa5; 64]).unwrap();
+        let p = b.as_slice().as_ptr();
+        // SAFETY: the child only reads memory and calls _exit.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: deliberately touching the range; a fault ends the child.
+            let v = unsafe { core::ptr::read_volatile(p) };
+            // SAFETY: _exit is async-signal-safe.
+            unsafe { libc::_exit(if v == 0xa5 { 2 } else { 3 }) };
+        }
+        let mut status = 0;
+        // SAFETY: waiting for our own child.
+        let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(rc, pid);
+        assert!(
+            libc::WIFSIGNALED(status),
+            "child was not stopped by a fault: status {status}"
+        );
         assert_eq!(b.as_slice(), &[0xa5; 64], "parent keeps its copy");
     }
 }

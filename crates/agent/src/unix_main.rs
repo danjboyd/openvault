@@ -43,7 +43,7 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let gid = sandbox::group_id(&o.group).map_err(|_| format!("no group {}", o.group))?;
-        crate::caller::set_clients_group(gid).map_err(|e| e.to_string())?;
+        openvault_agent::caller::set_clients_group(gid).map_err(|e| e.to_string())?;
     }
     let listener = local::bind(&o.sock).map_err(|e| e.to_string())?;
     restrict(hardened, dev)?;
