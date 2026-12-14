@@ -1526,3 +1526,8 @@ behind its seam until the owner decides otherwise.
   the caller check reads `LOCAL_PEERCRED`/`LOCAL_PEERPID` and then
   admits only root, the agent's own user and members of `vault-clients`
   by the peer's own kernel credentials, on top of the socket's mode.
+  macOS has no `mlockall` either, even for root (found on the test
+  Mac). There the agent turns core dumps off and relies on `memlock`'s
+  per-buffer `mlock` for every key and secret buffer, instead of
+  refusing to run; other heap memory can reach swap, which macOS always
+  encrypts.

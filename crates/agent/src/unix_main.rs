@@ -27,9 +27,17 @@ fn usage() -> ExitCode {
 }
 
 fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
-    let hardened = match sandbox::harden() {
-        Ok(()) => {
-            memlock::process_memory_locked();
+    // macOS has no mlockall (DECISIONS N72): core dumps off, and every
+    // key and secret buffer stays locked one by one (`memlock`).
+    #[cfg(target_os = "macos")]
+    let res = sandbox::disable_core_dumps().map(|()| false);
+    #[cfg(not(target_os = "macos"))]
+    let res = sandbox::harden().map(|()| true);
+    let hardened = match res {
+        Ok(all_locked) => {
+            if all_locked {
+                memlock::process_memory_locked();
+            }
             true
         }
         Err(e) if dev => {
