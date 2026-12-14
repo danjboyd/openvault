@@ -13,7 +13,10 @@
 //                                POINT (1, empty) → 65-byte point
 //                                SEED (2, empty, once) → the seed
 //                                SIGN_MSG (7, 1..64 KiB) → DER ECDSA-P256-SHA256
-//                                over the message
+//                                over the message, which must be one of the two
+//                                things the agent signs (signable()); anything
+//                                else is refused, so the pipe is no general
+//                                signing oracle
 //                                Anything else ends the session (exit 3).
 //
 // Runs as root under launchd: a user with no console session can't create
@@ -128,6 +131,28 @@ func reply(_ status: UInt8, _ body: Data) {
     FileHandle.standardOutput.write(out)
 }
 
+// What the agent signs, and nothing else: its own messages
+// (`crypto::ident::signing_input`: "openvault/ident/v1" ‖ u16 label length ‖
+// label ‖ message, label non-empty), and the TLS 1.3 client CertificateVerify
+// content (RFC 8446 §4.4.3: 64 × 0x20 ‖ context string ‖ 0 ‖ the transcript
+// hash, 32 or 48 bytes; the vault speaks TLS 1.3 only).
+let identDomain = Data("openvault/ident/v1".utf8)
+let tlsPrefix = Data(repeating: 0x20, count: 64) + Data("TLS 1.3, client CertificateVerify".utf8) + Data([0])
+
+func signable(_ m: Data) -> Bool {
+    if m.starts(with: identDomain) {
+        let rest = m.dropFirst(identDomain.count)
+        guard rest.count >= 2 else { return false }
+        let n = Int(rest[rest.startIndex]) << 8 | Int(rest[rest.startIndex + 1])
+        return n > 0 && rest.count >= 2 + n
+    }
+    if m.starts(with: tlsPrefix) {
+        let h = m.count - tlsPrefix.count
+        return h == 32 || h == 48
+    }
+    return false
+}
+
 func serve(_ dir: String) {
     let k = load(dir)
     var seedGiven = false
@@ -155,6 +180,8 @@ func serve(_ dir: String) {
             } catch {
                 reply(statusFailed, Data())
             }
+        case opSignMsg where !body.isEmpty && !signable(body):
+            reply(statusFailed, Data())
         case opSignMsg where !body.isEmpty:
             do {
                 reply(statusOK, try k.ident.signature(for: body).derRepresentation)

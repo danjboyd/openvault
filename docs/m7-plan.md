@@ -103,6 +103,36 @@ second Mac. That's noted as untested.
   revoke` the fetch was refused ("host revoked"). Then every job, file,
   directory and the group were removed.
 
+Helper boundary review (2026-12-14): what a compromised agent process
+or a local user can get from the root helper.
+
+- **Fixed: a general signing oracle.** `SIGN_MSG` signed any bytes, so
+  whoever holds the helper's pipe could sign data for other protocols
+  with the host's key. The helper now signs only the two things the
+  agent signs: `openvault/ident/v1` framed messages, and the TLS 1.3
+  client CertificateVerify content with a 32- or 48-byte transcript
+  hash; anything else is refused and the session goes on. The stand-in
+  enforces the same rule (`se::signable`), so the acceptance test shows
+  the agent never needs more; checked on the test Mac with the real
+  helper.
+- **Fixed: a relative helper path** (`-e vault-se-helper`) would be
+  looked up in `PATH` by a root agent; only absolute paths are taken.
+- **Fixed: the point at reload was taken on trust.** It is saved at
+  enrollment (`se-point`) and every later session must give the same
+  one; the vault's TLS check would also have caught it, later.
+- **Inherent, not fixable at T3:** any root process on the Mac can load
+  the key blobs and use the keys through the Secure Enclave (the keys
+  never leave it, but use isn't limited to our helper; no user presence
+  is possible headless). The seed goes to whoever runs `serve` as root,
+  once per session. A compromised agent can sign handshakes and
+  attestations as the host while it is compromised, and no longer once
+  the host is revoked; it can't take the key away. This is the same
+  boundary as the TPM broker on Windows and Linux.
+- Checked and fine: frames are bounded (64 KiB), the length is read as
+  four bytes, unknown ops end the session, key files are created
+  `O_EXCL` 0600 in a root-only directory, and no error message carries
+  key material.
+
 Still open:
 
 - **After a reboot with nobody logged in:** untested (no restart on the

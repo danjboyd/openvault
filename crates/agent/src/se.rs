@@ -30,6 +30,45 @@ use zeroize::Zeroizing;
 pub const OP_SIGN_MSG: u8 = 7;
 /// The state file naming the helper (its presence marks an SE identity).
 pub const HELPER_FILE: &str = "se-helper";
+/// The state file holding the identity point seen at enrollment; every
+/// later helper session must give the same one.
+pub const POINT_FILE: &str = "se-point";
+
+/// Whether `msg` is something the agent signs: its own framed messages
+/// (`crypto::ident::signing_input`) or a TLS 1.3 client `CertificateVerify`
+/// content (RFC 8446 §4.4.3, SHA-256 or SHA-384 transcript hash). The
+/// helper refuses anything else, so its pipe is no general signing
+/// oracle; this is the same rule, for the stand-in and for tests.
+#[must_use]
+pub fn signable(msg: &[u8]) -> bool {
+    const IDENT: &[u8] = b"openvault/ident/v1";
+    const TLS_CTX: &[u8] = b"TLS 1.3, client CertificateVerify\0";
+    if let Some(rest) = msg.strip_prefix(IDENT) {
+        return rest.split_first_chunk::<2>().is_some_and(|(n, tail)| {
+            let n = usize::from(u16::from_be_bytes(*n));
+            n > 0 && tail.len() >= n
+        });
+    }
+    match msg.split_first_chunk::<64>() {
+        Some((pad, rest)) if pad.iter().all(|&b| b == 0x20) => rest
+            .strip_prefix(TLS_CTX)
+            .is_some_and(|h| h.len() == 32 || h.len() == 48),
+        _ => false,
+    }
+}
+
+/// Only an absolute path: a bare name would be looked up in `PATH`, and
+/// the agent runs as root.
+fn absolute(helper: &Path) -> Result<(), AgentError> {
+    if helper.is_absolute() {
+        Ok(())
+    } else {
+        Err(AgentError::State(format!(
+            "se helper {}: not an absolute path",
+            helper.display()
+        )))
+    }
+}
 
 const OK: u8 = 0;
 
@@ -66,6 +105,7 @@ impl Conn {
     /// # Errors
     /// [`AgentError::State`] if it can't be started.
     pub fn spawn(helper: &Path, dir: &Path) -> Result<Self, AgentError> {
+        absolute(helper)?;
         let mut child = Command::new(helper)
             .arg("serve")
             .arg(dir)
@@ -147,6 +187,7 @@ impl Conn {
 /// # Errors
 /// [`AgentError::State`] if the helper fails (it says why on stderr).
 pub fn create(helper: &Path, dir: &Path, seed: &[u8]) -> Result<[u8; 65], AgentError> {
+    absolute(helper)?;
     let mut child = Command::new(helper)
         .arg("create")
         .arg(dir)

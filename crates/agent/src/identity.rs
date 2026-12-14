@@ -449,6 +449,7 @@ impl Identity {
                     .helper
                     .to_str()
                     .ok_or_else(|| AgentError::State("se helper path is not UTF-8".into()))?;
+                write_private(dir, crate::se::POINT_FILE, &k.point)?;
                 write_private(dir, crate::se::HELPER_FILE, path.as_bytes())?;
             }
         }
@@ -475,7 +476,11 @@ impl Identity {
         if dir.join(crate::se::HELPER_FILE).exists() {
             let helper = String::from_utf8(read(crate::se::HELPER_FILE)?.to_vec())
                 .map_err(|_| AgentError::State("bad se-helper file".into()))?;
-            return Self::open_se(id, Path::new(helper.trim()), dir, None, None);
+            let point: [u8; 65] = read(crate::se::POINT_FILE)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| AgentError::State("bad se-point file".into()))?;
+            return Self::open_se(id, Path::new(helper.trim()), dir, Some(&point), None);
         }
         if dir.join(TPM_FILE).exists() {
             let (mut tpm, blobs, tcti) = open_tpm_parts(dir)?;

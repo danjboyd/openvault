@@ -21,6 +21,10 @@ fn fake(mut s: UnixStream, key: &IdentityKey, seed: &[u8]) {
                 given = true;
                 seed.to_vec()
             }
+            OP_SIGN_MSG if !body.is_empty() && !signable(&body) => {
+                write_frame(&mut w, 3, &[]).unwrap();
+                continue;
+            }
             OP_SIGN_MSG if !body.is_empty() => key.sign_der_raw(&body).unwrap(),
             _ => return,
         };
@@ -44,8 +48,8 @@ fn point_seed_and_signatures_through_the_helper() {
     assert_eq!(point, want);
     assert_eq!(c.seed().unwrap().as_slice(), &[7u8; 32]);
     let k = SeKey::new(c, point, PathBuf::from("/fake"));
-    // A TLS-style signature over the message itself.
-    let msg = b"handshake transcript";
+    // A TLS 1.3 CertificateVerify content, signed as it is.
+    let msg = &tls_content(32);
     let sig = k
         .sign_msg(msg, |s| {
             crypto::ident::verify_der_raw(&point, msg, s).is_ok()
@@ -63,6 +67,44 @@ fn point_seed_and_signatures_through_the_helper() {
     assert!(crypto::ident::verify(&point, "attest", b"nonce", &sig).is_ok());
 }
 
+fn tls_content(hash_len: usize) -> Vec<u8> {
+    let mut m = vec![0x20u8; 64];
+    m.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+    m.extend_from_slice(&vec![0xab; hash_len]);
+    m
+}
+
+#[test]
+fn only_what_the_agent_signs_is_signable() {
+    assert!(signable(
+        &crypto::ident::signing_input("attest", b"x").unwrap()
+    ));
+    assert!(signable(&crypto::ident::signing_input("a", b"").unwrap()));
+    assert!(signable(&tls_content(32)));
+    assert!(signable(&tls_content(48)));
+    assert!(!signable(&tls_content(20)), "no such TLS 1.3 hash");
+    assert!(!signable(b"any message at all"));
+    assert!(!signable(b"openvault/ident/v1"), "no label length");
+    assert!(!signable(b"openvault/ident/v1\x00\x00msg"), "empty label");
+    assert!(
+        !signable(b"openvault/ident/v1\x00\x09short"),
+        "label longer than input"
+    );
+    let mut server = tls_content(32);
+    server[64..97].copy_from_slice(b"TLS 1.3, server CertificateVerify");
+    assert!(!signable(&server), "the server's context is not ours");
+}
+
+#[test]
+fn the_helper_refuses_other_messages_and_the_session_goes_on() {
+    let mut c = session(IdentityKey::generate().unwrap(), vec![0u8; 32]);
+    assert!(matches!(
+        c.sign_msg(b"attacker-chosen bytes"),
+        Err(AgentError::Crypto)
+    ));
+    assert!(c.sign_msg(&tls_content(32)).is_ok());
+}
+
 #[test]
 fn the_seed_is_given_once_and_the_session_then_ends() {
     let mut c = session(IdentityKey::generate().unwrap(), vec![1u8; 32]);
@@ -77,7 +119,7 @@ fn a_helper_answering_for_another_key_is_caught() {
     // The helper signs with a different key than the one enrolled.
     let c = session(IdentityKey::generate().unwrap(), vec![0u8; 32]);
     let k = SeKey::new(c, point, PathBuf::from("/fake"));
-    let msg = b"m";
+    let msg = &tls_content(48);
     let r = k.sign_msg(msg, |s| {
         crypto::ident::verify_der_raw(&point, msg, s).is_ok()
     });
@@ -90,6 +132,14 @@ fn empty_messages_are_not_sent() {
     assert!(matches!(c.sign_msg(b""), Err(AgentError::Crypto)));
     // The session is still usable.
     c.point().unwrap();
+}
+
+#[test]
+fn a_relative_helper_path_is_refused() {
+    let r = Conn::spawn(Path::new("vault-se-helper"), Path::new("/tmp"));
+    assert!(matches!(r, Err(AgentError::State(m)) if m.contains("absolute")));
+    let r = create(Path::new("bin/vault-se-helper"), Path::new("/tmp"), b"s");
+    assert!(matches!(r, Err(AgentError::State(m)) if m.contains("absolute")));
 }
 
 #[test]

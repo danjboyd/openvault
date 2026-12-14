@@ -81,6 +81,27 @@ fn m7_acceptance_secure_enclave_helper() {
     scenario(Some(Path::new(env!("CARGO_BIN_EXE_vault-fake-se-helper"))));
 }
 
+/// The point seen at enrollment is pinned: a helper (or key blob)
+/// answering for another key is refused at load, before any TLS.
+#[test]
+fn m7_secure_enclave_point_is_pinned() {
+    let helper = Path::new(env!("CARGO_BIN_EXE_vault-fake-se-helper"));
+    let r: [u8; 8] = crypto::rng::array();
+    let dir = std::env::temp_dir().join(format!("ov-m7-pin-{}", u64::from_be_bytes(r)));
+    let ident = Identity::generate_se([9; 16], helper, &dir).unwrap();
+    ident.save(&dir).unwrap();
+    drop(ident);
+    assert!(Identity::load(&dir).is_ok(), "reload with the same key");
+    let mut other = std::fs::read(dir.join("se-point")).unwrap();
+    other[64] ^= 1;
+    std::fs::write(dir.join("se-point"), &other).unwrap();
+    assert!(
+        matches!(Identity::load(&dir), Err(AgentError::State(m)) if m.contains("point changed")),
+        "a different point must be refused"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::many_single_char_names,

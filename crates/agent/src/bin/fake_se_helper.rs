@@ -63,6 +63,12 @@ fn serve(dir: &Path) -> ExitCode {
                 given = true;
                 seed.clone()
             }
+            OP_SIGN_MSG if !body.is_empty() && !openvault_agent::se::signable(&body) => {
+                if write_frame(&mut w, 3, &[]).is_err() {
+                    return fail("write", 2);
+                }
+                continue;
+            }
             OP_SIGN_MSG if !body.is_empty() => match k.sign_der_raw(&body) {
                 Ok(s) => s,
                 Err(_) => return fail("sign", 3),
