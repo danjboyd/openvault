@@ -1,0 +1,80 @@
+# macOS packaging plan (M7 follow-up; plan only)
+
+Nothing here is bought or signed up for. It says what a Mac install
+needs, what works without an Apple Developer account, and what one
+would add.
+
+## What gets installed
+
+| Path | What | Owner, mode |
+|------|------|-------------|
+| `/usr/local/libexec/openvault/vault-agent` | the agent | root:wheel 0755 |
+| `/usr/local/libexec/openvault/vault-se-helper` | Secure Enclave helper (Swift) | root:wheel 0755 |
+| `/usr/local/lib/libvaultclient.{dylib,a}`, `/usr/local/include/vaultclient.h` | client library | root:wheel 0644 |
+| `/Library/LaunchDaemons/org.openvault.vault-agent.plist` | the launchd job | root:wheel 0644 |
+| `/var/db/openvault-agent/` | state: enrollment, key blobs, `se-point` | root:wheel 0700 |
+| `/var/run/vault-agent/` | the socket's directory (recreated at boot by the job) | root:vault-clients 0750 |
+| group `vault-clients` | apps that may fetch | `dseditgroup -o create` |
+
+The job runs `vault-agent ... -e /usr/local/libexec/openvault/vault-se-helper
+-g vault-clients run`, with `KeepAlive` on and `RunAtLoad`. Enrollment
+is a one-time `vault-agent ... enroll ID` as root (the code on stdin),
+as in `tools/m7-mac`. A second, Mac-specific step: `/var/run` is
+emptied at boot, so the job (or a small wrapper) must recreate
+`/var/run/vault-agent` with that group and mode before the agent binds.
+
+Builds: `aarch64-apple-darwin` only. Every Mac with a Secure Enclave
+that this fleet has is Apple silicon; an Intel Mac with a T2 chip
+would need an `x86_64` build and a universal (`lipo`) binary, which
+can wait until one turns up.
+
+## Signing: three levels
+
+1. **Ad-hoc signed, installed by script (works today, costs nothing).**
+   `codesign -s - -o runtime` on both binaries; an install script run
+   as root over ssh copies them, writes the plist, creates the group
+   and the directories, and loads the job. This is exactly what ran on
+   the test Mac. Gatekeeper only checks files carrying the quarantine
+   attribute, which browsers and Mail add; files copied by `scp`,
+   `curl` or a script don't get it, so nothing is blocked. The Secure
+   Enclave needs no entitlement here: the keys live as
+   `dataRepresentation` blobs in our own files, not in the keychain, so
+   no keychain access group (and so no provisioning profile) is
+   involved. Enough for our own Macs, installed by an admin.
+2. **A `.pkg` built with `pkgbuild`/`productbuild` (Command Line Tools,
+   free), unsigned.** Same files plus pre/postinstall scripts (group,
+   directories, `launchctl bootstrap`). Handy for repeat installs, but
+   an unsigned package that is downloaded gets quarantined, and macOS
+   then refuses to open it with a double-click (it can still be
+   installed with `sudo installer -pkg FILE -target /`). Only useful if
+   it is copied, not downloaded.
+3. **Developer ID signed and notarized (needs the Apple Developer
+   Program, about $99 a year, in Dan's name or the company's).**
+   A "Developer ID Application" certificate signs the binaries with
+   the hardened runtime and a secure timestamp; a "Developer ID
+   Installer" certificate signs the `.pkg`; `xcrun notarytool submit
+   --wait` sends it to Apple, and `xcrun stapler staple` attaches the
+   ticket. Then a downloaded package installs with a double-click,
+   on any Mac, with no warnings. Needed only if Macs outside our admin
+   reach install it themselves, or if an MDM later pushes it (most MDMs
+   want a signed package).
+
+## Recommendation
+
+Level 1 now: an install script (`packaging/macos/install.sh`), the
+plist, and the uninstall steps, all as the drill already did them, with
+a signify-signed tarball like the other platforms once Dan's release
+key exists. Revisit level 3 only when one of these happens: an MDM
+(which would also lift Macs from T3 to T1), Macs installed by people
+other than an admin, or a request to distribute outside the company.
+It needs Dan's decision and a yearly fee, so it would come to him as
+an ask then, not before.
+
+## Before packaging, from the M7 report
+
+- The privilege split: a root parent that keeps the helper, and the
+  agent proper as an unprivileged `_vaultagent` child, as on Windows.
+  The package creates that user when the split exists.
+- Recreating `/var/run/vault-agent` at boot (above).
+- After a reboot with nobody logged in: untested; the package's notes
+  must say so until a restartable Mac confirms it.
