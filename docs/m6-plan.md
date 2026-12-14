@@ -250,9 +250,10 @@ Status (2026-12-10, overnight):
 - (e) done: the drill kills the primary in the middle of writes (70 of
   70 confirmed writes on the standby), promotes with two admins, writes,
   `audit verify`s, and shows the old primary can't write.
-- Independent review (2026-12-10): fixed per N52. Left for M9: a vote
-  for promote replayed after a keeper restart (needs a captured signed
-  request, and a second admin's vote still); an unsealed standby
+- Independent review (2026-12-10): fixed per N52. A vote for promote
+  (or any signed request) replayed after a keeper restart, and the
+  CatchupBegin root checked only after discarding: fixed per N67. Left
+  for M9: an unsealed standby
   rebuilds its ledger on each replicated root (O(n) per write); an
   overall deadline per replication call (each read is bounded, not the
   whole call).

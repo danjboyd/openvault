@@ -749,7 +749,7 @@ impl<S: Storage> State<S> {
                     *self = Self::Halted;
                     return err(rid, ErrorCode::DENIED);
                 }
-                v.schedule_restart(now);
+                v.mark_unsealed(now);
                 *self = Self::Unsealed(v, agents);
                 self.status(rid)
             }
@@ -1395,6 +1395,71 @@ mod tests {
             VaultMsg::AdminOk(_)
         ));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_signed_request_from_before_a_restart_is_refused_after_it() {
+        // N67: the replay list is in memory, so a request captured before
+        // a restart must not be accepted after the next unseal.
+        let dir = tmp();
+        let (shares, mut v) =
+            service::initialise(&dir, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+        let (key, spki) = crate::pki::generate_admin_key().unwrap();
+        let cert = v.issue_admin("alice", &spki, 1).unwrap();
+        drop(v);
+        let kp = crate::adminseal::KeeperPub::load(&dir).unwrap();
+        let name = SecretName::new("a/b").unwrap();
+        let put_at = |at: u64| {
+            let m = crate::adminseal::put_message(
+                &kp,
+                crypto::rng::array(),
+                name.clone(),
+                b"v",
+                at,
+                false,
+            )
+            .unwrap();
+            crate::adminseal::signed_with(&key, &cert, m).unwrap()
+        };
+        let unsealed_at = |now: u64| {
+            let mut st = State::Sealed(SealedVault::open(&dir).unwrap(), Agents::new());
+            for s in &shares[..2] {
+                let State::Sealed(sv, _) = &st else {
+                    panic!("not sealed")
+                };
+                let m = VaultMsg::AdminUnseal(
+                    crate::adminseal::unseal_message(
+                        &kp,
+                        crypto::rng::array(),
+                        &sv.unseal_nonce(),
+                        s.as_slice(),
+                    )
+                    .unwrap(),
+                );
+                st.handle("alice", m, now);
+            }
+            assert!(st.is_unsealed());
+            st
+        };
+        let mut st = unsealed_at(1000);
+        let captured = put_at(1000);
+        assert!(matches!(
+            st.handle("alice", captured.clone(), 1000),
+            VaultMsg::AdminOk(_)
+        ));
+        drop(st);
+        // Restarted and unsealed 100 s later: well inside the clock skew
+        // allowed, but the request predates this unseal.
+        let mut st = unsealed_at(1100);
+        assert!(matches!(
+            st.handle("alice", captured, 1100),
+            VaultMsg::Error(_)
+        ));
+        // A request made now is fine.
+        assert!(matches!(
+            st.handle("alice", put_at(1100), 1100),
+            VaultMsg::AdminOk(_)
+        ));
     }
 
     #[test]

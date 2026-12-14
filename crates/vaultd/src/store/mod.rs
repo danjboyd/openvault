@@ -406,22 +406,23 @@ impl Store {
     /// between), never go back. A marker holding `root` is written first,
     /// so a crash before the finish is discarded at the next open.
     ///
+    /// A pending record or an earlier catch-up is discarded first, but only
+    /// once `root` is known to be signed by the primary's key: a bad root
+    /// changes nothing.
+    ///
     /// # Errors
-    /// [`StoreError::Conflict`] if a write or catch-up is pending, or the
-    /// root is behind ours; [`StoreError::Corrupt`] for a bad signature;
-    /// [`StoreError::Io`].
+    /// [`StoreError::Conflict`] if the root is behind ours;
+    /// [`StoreError::Corrupt`] for a bad signature; [`StoreError::Io`].
     pub fn catch_up_begin(&mut self, root: &SignedRoot) -> Result<(), StoreError> {
         if self.failed {
             return Err(StoreError::Io);
         }
-        if self.has_pending() || self.catchup.is_some() {
-            return Err(StoreError::Conflict);
-        }
+        root.verify(&self.root_pk)
+            .map_err(|_| StoreError::Corrupt)?;
+        self.discard_pending()?;
         if root.body.counter < self.next_counter() || root.body.tree_size < self.tree_size() {
             return Err(StoreError::Conflict);
         }
-        root.verify(&self.root_pk)
-            .map_err(|_| StoreError::Corrupt)?;
         fsutil::replace(&self.dir, CATCHUP_FILE, &root.encode())?;
         self.catchup = Some(CatchUp {
             root: root.clone(),

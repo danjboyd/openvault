@@ -1438,3 +1438,20 @@ behind its seam until the owner decides otherwise.
   the child with it; a fetch worked after the restart. The broker
   protocol has unit tests on Linux (round trips, the PCR set, one seed,
   malformed frames).
+- **N67. Signed admin requests issued before the current unseal are
+  refused; a catch-up's root is checked before anything is discarded
+  (M9, 2026-12-14; the two M6 review leftovers).** The keeper remembers
+  signed request IDs for the freshness window (±5 min) to refuse replays,
+  but only in memory: a request captured just before a restart could be
+  accepted once more after the next unseal. That covered every signed
+  one-admin request (put, rotate, revoke, enroll), not only a promote
+  vote. Now the vault notes when it was unsealed and refuses a request
+  whose `issued_at` is earlier. An admin whose clock lags the vault's
+  sees "stale" for at most the skew right after an unseal, and retries.
+  Separately, a standby's `CatchupBegin` used to discard its pending
+  record before the store checked the root's signature; the store now
+  verifies first, then discards, so a forged root (only a node
+  certificate can send one) changes nothing. Tests:
+  `a_signed_request_from_before_a_restart_is_refused_after_it` and the
+  forged begin in `a_standby_far_behind_catches_up_as_a_stream`; each
+  fails without its fix.

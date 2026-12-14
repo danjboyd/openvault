@@ -80,7 +80,8 @@ fn apply_inner<S: Storage + ?Sized>(store: &mut S, req: &VaultMsg) -> Result<App
             match m.phase {
                 ReplPhase::Commit => store.commit_root(&root)?,
                 ReplPhase::CatchupBegin => {
-                    store.discard_pending()?;
+                    // The store checks the root's signature before it
+                    // discards anything pending.
                     store.catch_up_begin(&root)?;
                     return Ok(Applied::Nothing);
                 }

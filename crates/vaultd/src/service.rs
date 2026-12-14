@@ -717,6 +717,9 @@ pub struct Vault<S: Storage = Store> {
     admin_get: bool,
     /// Signed admin requests seen in the freshness window (replay check).
     recent: Vec<([u8; 16], u64)>,
+    /// When this vault was unsealed: signed requests issued earlier are
+    /// refused, since `recent` doesn't outlive a restart.
+    unsealed_at: u64,
     /// Roots signed since the audit log last took them.
     new_roots: Vec<SignedRoot>,
     /// A standby: applies replication, serves no secrets (M6 piece 3).
@@ -768,6 +771,7 @@ impl<S: Storage> Vault<S> {
             halted: false,
             admin_get: false,
             recent: Vec::new(),
+            unsealed_at: 0,
             new_roots: Vec::new(),
             standby: false,
             link: None,
@@ -781,11 +785,18 @@ impl<S: Storage> Vault<S> {
         }
     }
 
-    /// Just unsealed at `now`: schedule the daily restart (N60). Only a
-    /// vault with an HSM restarts daily, since one PIN unseals it again;
-    /// a quorum-only vault or a standby does not (spec decision 3:
-    /// quorum is for recovery, MK rotation and the standby).
-    pub fn schedule_restart(&mut self, now: u64) {
+    /// Just unsealed at `now`. Signed admin requests issued before this
+    /// are refused from now on: the replay list is in memory only, so a
+    /// request captured before a restart would otherwise be accepted once
+    /// more (N67). An admin whose clock runs behind the vault's gets
+    /// "stale" until it catches up, at most the allowed skew, and retries.
+    ///
+    /// Also schedules the daily restart (N60). Only a vault with an HSM
+    /// restarts daily, since one PIN unseals it again; a quorum-only vault
+    /// or a standby does not (spec decision 3: quorum is for recovery, MK
+    /// rotation and the standby).
+    pub fn mark_unsealed(&mut self, now: u64) {
+        self.unsealed_at = now;
         self.restart_at = (self.keeper.record_format() == crypto::record::FORMAT_HSM
             && !self.standby)
             .then(|| now.saturating_add(self.restart_every));
@@ -1121,7 +1132,10 @@ impl<S: Storage> Vault<S> {
         let msg = adminseal::request_message(req)?;
         let who = self.verify_admin_id(&auth, adminseal::REQUEST_LABEL, &msg, now)?;
         let skew = crate::agents::POLICY_CLOCK_SKEW;
-        if issued_at > now.saturating_add(skew) || issued_at < now.saturating_sub(skew) {
+        if issued_at > now.saturating_add(skew)
+            || issued_at < now.saturating_sub(skew)
+            || issued_at < self.unsealed_at
+        {
             return Err(ServiceError::Policy);
         }
         // Replays inside the freshness window: remember request IDs for it.

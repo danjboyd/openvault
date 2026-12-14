@@ -184,6 +184,18 @@ fn a_standby_far_behind_catches_up_as_a_stream() {
     let (hello, _) = apply(&mut sb, &VaultMsg::ReplHello(ReplHello { request_id: RID }));
     let from = ok_state(&hello).tree_size;
     assert_eq!(from, 2, "the stray pending record shows");
+    // A root the primary's key didn't sign changes nothing: the pending
+    // record is discarded only for a real catch-up.
+    let other = DualSigningKey::generate().unwrap();
+    let forged = sign(&pri, &other);
+    let (reply, _) = apply(&mut sb, &root(ReplPhase::CatchupBegin, &forged));
+    assert!(matches!(reply, VaultMsg::Error(_)));
+    let (hello, _) = apply(&mut sb, &VaultMsg::ReplHello(ReplHello { request_id: RID }));
+    assert_eq!(
+        ok_state(&hello).tree_size,
+        2,
+        "still pending after a forged begin"
+    );
     let (reply, _) = apply(&mut sb, &root(ReplPhase::CatchupBegin, &target));
     ok_state(&reply);
     for i in 1..pri.tree_size() {
