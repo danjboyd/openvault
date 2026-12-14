@@ -334,10 +334,15 @@ M5 passes when W3 (enrollment with the TPM through TBS) and W5 and W6
   revoke failed the next fetch. Found and fixed: the service command
   line's argument order, the stop handler, backslashes in policy
   accounts. The restricted service SID type blocks the TPM: Dan chose
-  `unrestricted` now and a TPM-broker split in M9 (N48). Open: the
-  outside-the-group check
-  wasn't run (a process started with other credentials from an ssh
-  session dies at start; needs an interactive or batch logon).
+  `unrestricted` now and a TPM-broker split in M9 (N48, done as N66).
+  The outside-the-group check passed on 2026-12-14 (under the N66
+  broker): a throwaway local user, run as a scheduled task with a
+  temporary batch-logon right, got `Access is denied` (os error 5)
+  opening the pipe; added to `vault-clients`, the same user reached the
+  agent (`refused (vault unavailable)`, no vault running). The user, the
+  right and the tasks were removed afterwards. (A process started with
+  other credentials straight from an ssh session dies at start with
+  0xC0000142, so the check needs a batch or interactive logon.)
 - W5: pass (Python, 12 ok, 4 skipped: no fork, no /proc scan).
 - W6: pass (Perl, 53 ok, fork blocks skipped).
 
