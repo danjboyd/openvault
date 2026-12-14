@@ -84,6 +84,41 @@ second Mac. That's noted as untested.
   acceptance test runs the whole flow on Linux: enroll, approve, reload
   as a restart would, fetch, rotate, revoke.
 
+- Caller identity on macOS: `LOCAL_PEERCRED` and `LOCAL_PEERPID`, the
+  executable from `proc_pidpath`, and the `vault-clients` check from the
+  peer's own kernel groups (`caller::admit`, on top of the socket's
+  mode). macOS gaps fixed on the way (DECISIONS N72): no wipe-on-fork
+  (`VM_INHERIT_NONE` instead), no per-range dump exclusion, no
+  `setres*id`, no `mlockall`.
+- On the test Mac (2026-12-14, `tools/m7-mac`): the agent, crypto,
+  memlock and sandbox tests pass, including both acceptance scenarios.
+  Then the real thing under launchd, with made-up secrets: the agent
+  (root) enrolled through the Secure Enclave helper; approved; started
+  as `org.openvault.vault-agent` with the helper as its child. A user
+  outside `vault-clients` was refused at the socket (permission
+  denied); once added to the group, it fetched the secret, also from
+  the cache; a copy of the client under another path was refused by the
+  policy's app rule; after `launchctl kickstart -k` the agent reopened
+  its keys through a new helper and served again; after `vaultctl
+  revoke` the fetch was refused ("host revoked"). Then every job, file,
+  directory and the group were removed.
+
+Still open:
+
+- **After a reboot with nobody logged in:** untested (no restart on the
+  shared Mac). The keys use `AfterFirstUnlockThisDeviceOnly`; if macOS
+  wants a first unlock after boot, the agent can't serve until someone
+  logs in once. To check on a Mac that may be restarted.
+- **Privilege split (step 3):** the agent runs as root here, with the
+  helper as its child. The plan's root parent with an unprivileged
+  `_vaultagent` child is not built yet; the in-process group check
+  can't be reached while the socket's mode already refuses outsiders.
+- **Packaging:** a launchd plist and install script, signing and
+  notarization (stretch plan).
+- The vault labels any possession-only key "software key, T3" in
+  `vaultctl pending`: right for the tier, misleading for a Secure
+  Enclave key.
+
 ## Steps
 
 1. Swift helper and the `SIGN_MSG`/`SEED` ops; Rust `SeOps` beside

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.openvault.vault-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/openvault/vault-agent</string>
+    <string>-H</string><string>127.0.0.1:17543</string>
+    <string>-N</string><string>localhost</string>
+    <string>-c</string><string>/var/db/openvault-agent/ca.crt</string>
+    <string>-d</string><string>/var/db/openvault-agent/state</string>
+    <string>-s</string><string>/var/run/vault-agent/agent.sock</string>
+    <string>-g</string><string>vault-clients</string>
+    <string>run</string>
+  </array>
+
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/tmp/ov-agent.log</string>
+  <key>StandardErrorPath</key><string>/tmp/ov-agent.log</string>
+</dict>
+</plist>
