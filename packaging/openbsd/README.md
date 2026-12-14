@@ -25,6 +25,14 @@
   `vault_collect` and `vaultd -L` together: the vault unsealed with the
   collector as its witness and `vaultctl audit verify` said ok; the
   collector ran as `_vaultd` (N68).
+  Later that day `openvault-0.0.1p0.tgz` (REVISION 0; SHA256
+  `2a7711ca9d5eb114e04fee92b73036957014289ae6e483891205b64c4052de91`)
+  was built from commit f745ce5, with N71: under `rcctl`, 10 of 10
+  `rcctl restart vaultd` succeeded and no `rcctl stop` left a child
+  running, with the collector up or down. `rcctl set NAME flags` is
+  refused for a service that isn't enabled: `rcctl enable` first, or the
+  daemon runs with the rc script's default flags (no `-L`, so no
+  witness, and unseal is refused).
   `pkg_delete` leaves the `_vaultd` user and group; remove them with
   `userdel` and `groupdel`.
 - vaultd's parent runs as root; each child locks its memory, then drops
