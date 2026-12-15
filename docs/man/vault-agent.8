@@ -98,6 +98,14 @@ default
 .Xr vaultctl 8 ,
 .Xr vaultd 8
 .Sh CAVEATS
-Until the M3 milestone the host's keys are software keys in
-.Ar statedir
-rather than TPM keys, so hosts enroll at tier T3 only.
+Without
+.Fl t
+(or, on macOS, the Secure Enclave helper) the host's keys are software
+keys in
+.Ar statedir ,
+and the host enrolls at tier T3 only.
+A Secure Enclave key carries no attestation the vault can check, so it
+too enrolls at T3, and
+.Xr vaultctl 8
+.Cm pending
+can't tell it from a software key.

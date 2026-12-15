@@ -313,7 +313,12 @@ impl Enrollment {
 
     fn summary(&self, trusted: bool) -> String {
         match &self.tpm {
-            None => "possession of a P-256 identity key (software key, T3)".to_owned(),
+            // No hardware evidence: a software key and a macOS Secure Enclave
+            // key look the same to the vault (no Apple attestation), so the
+            // label claims neither (docs/m7-plan.md).
+            None => "possession of a P-256 identity key, no hardware attestation \
+                     (software or Secure Enclave key; the vault can't tell), T3"
+                .to_owned(),
             Some(t) => {
                 let mut s = format!(
                     "TPM: AK and identity key credential-activated; EK {}; PCRs 0,2,4,7,8,9 = {}",

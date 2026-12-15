@@ -145,9 +145,10 @@ Still open:
   can't be reached while the socket's mode already refuses outsiders.
 - **Packaging:** a launchd plist and install script, signing and
   notarization (stretch plan).
-- The vault labels any possession-only key "software key, T3" in
-  `vaultctl pending`: right for the tier, misleading for a Secure
-  Enclave key.
+- ~~The vault labels any possession-only key "software key, T3" in
+  `vaultctl pending`~~: done. It now says "no hardware attestation
+  (software or Secure Enclave key; the vault can't tell), T3". Naming
+  the Secure Enclave would take the host's own word for it.
 
 ## Steps
 

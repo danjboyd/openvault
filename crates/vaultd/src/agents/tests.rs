@@ -126,10 +126,15 @@ fn enroll(a: &mut Agents, v: &mut Vault, h: &Host, hostname: &str) -> [u8; 16] {
         Attest::NeedsApproval
     );
     let pend = a.pending(v, NOW).unwrap();
-    assert!(
-        pend.iter()
-            .any(|p| p.enrollment_id == id && p.hostname == hostname)
-    );
+    let p = pend
+        .iter()
+        .find(|p| p.enrollment_id == id && p.hostname == hostname)
+        .unwrap();
+    // Possession only: T3, and the label claims no hardware it can't
+    // check (a Secure Enclave key looks the same; docs/m7-plan.md).
+    assert_eq!(p.evidence_tier, Some(Tier::T3));
+    assert!(p.summary.contains("no hardware attestation"), "{}", p.summary);
+    assert!(p.summary.ends_with(", T3"), "{}", p.summary);
     Admin::new(v).approve(v, &id, &fp(h)).unwrap();
     id
 }
