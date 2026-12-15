@@ -3,7 +3,10 @@
 //!
 //! Sources, all under `tests/vectors/`:
 //! - Project Wycheproof (C2SP/wycheproof, Apache-2.0, see `WYCHEPROOF_LICENSE`):
-//!   XChaCha20-Poly1305, HKDF-SHA-512, Ed25519, ML-DSA-65 verify and keygen.
+//!   XChaCha20-Poly1305, HKDF-SHA-512, Ed25519, ML-DSA-65 verify and keygen,
+//!   ECDSA P-256 SHA-256 verify (host identity and TLS signatures), and
+//!   AES-256-CCM with a 13-byte nonce and 16-byte tag (the HSM wrap; a
+//!   subset of `aes_ccm_test.json` with only those parameters).
 //! - SHA-512/256: FIPS 180-4 examples ("abc", empty string).
 //!
 //! X-Wing vectors (draft-connolly-cfrg-xwing-kem) are checked in
@@ -279,4 +282,68 @@ fn sha512_256_fips180_4() {
         crypto::hash::sha512_256(&[b"a", b"", b"bc"]),
         crypto::hash::sha512_256(&[b"abc"])
     );
+}
+
+#[test]
+fn ecdsa_p256_sha256_wycheproof() {
+    let v = load("ecdsa_secp256r1_sha256_test.json");
+    let mut c = Count::new("ecdsa-p256-sha256");
+    for g in groups(&v) {
+        let pk = hex(field(&g["publicKey"], "uncompressed"));
+        for t in tests(g) {
+            let Some(valid) = expect(t) else {
+                c.skipped += 1;
+                continue;
+            };
+            let ok =
+                crypto::ident::verify_der_raw(&pk, &hex(field(t, "msg")), &hex(field(t, "sig")))
+                    .is_ok();
+            assert_eq!(ok, valid, "tc {} ({})", t["tcId"], field(t, "comment"));
+            c.checked += 1;
+        }
+    }
+    c.done(400);
+}
+
+#[test]
+fn aes_256_ccm_hsm_wrap_wycheproof() {
+    use crypto::hsmwrap::{NONCE_LEN, unwrap, wrap_with};
+    let v = load("aes_256_ccm_n13_t16_test.json");
+    let mut c = Count::new("aes-256-ccm (wrap)");
+    for g in groups(&v) {
+        for t in tests(g) {
+            // The wrap format has no associated data and never wraps
+            // nothing; vectors outside that are skipped.
+            let (aad, msg) = (hex(field(t, "aad")), hex(field(t, "msg")));
+            let Some(valid) = expect(t).filter(|_| aad.is_empty() && !msg.is_empty()) else {
+                c.skipped += 1;
+                continue;
+            };
+            let key = hex(field(t, "key"));
+            let nonce: [u8; NONCE_LEN] = hex(field(t, "iv")).try_into().unwrap();
+            let mut wrapped = nonce.to_vec();
+            wrapped.extend(hex(field(t, "ct")));
+            wrapped.extend(hex(field(t, "tag")));
+            let opened = unwrap(&key, &wrapped);
+            assert_eq!(opened.is_ok(), valid, "tc {}", t["tcId"]);
+            if valid {
+                assert_eq!(
+                    opened.unwrap().as_slice(),
+                    msg.as_slice(),
+                    "tc {}",
+                    t["tcId"]
+                );
+                assert_eq!(
+                    wrap_with(&key, &nonce, &msg).unwrap(),
+                    wrapped,
+                    "tc {}",
+                    t["tcId"]
+                );
+            }
+            c.checked += 1;
+        }
+    }
+    // Only two Wycheproof vectors have these parameters, no associated
+    // data and a non-empty message; `hsmwrap`'s own tests add OpenSSL's.
+    c.done(2);
 }

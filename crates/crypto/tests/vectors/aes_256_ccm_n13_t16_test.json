@@ -1,0 +1,145 @@
+{
+ "algorithm": "AES-CCM",
+ "schema": "aead_test_schema_v1.json",
+ "numberOfTests": 6,
+ "header": [
+  "Subset of Wycheproof aes_ccm_test.json: AES-256, 13-byte nonce, 16-byte tag (the YubiHSM wrap parameters).",
+  "Test vectors of type AeadTest test authenticated encryption with additional data.",
+  "The test vectors are intended for testing both encryption and decryption.",
+  "Test vectors with \"result\" : \"valid\" are valid encryptions.",
+  "Test vectors with \"result\" : \"invalid\" are using invalid parameters",
+  "or contain an invalid ciphertext or tag."
+ ],
+ "notes": {
+  "CVE-2017-18330": {
+   "bugType": "KNOWN_BUG",
+   "description": "CCM allows nonces longer then the block size of the cipher. Some implementations had memory overflows when the nonce was longer than 60 bytes. This test vector checks for such overflows.",
+   "cves": [
+    "CVE-2017-18330"
+   ]
+  },
+  "InsecureTagSize": {
+   "bugType": "AUTH_BYPASS",
+   "description": "Tag size 2 is invalid.",
+   "effect": "Ciphertexts can be forged if tag size 2 is allowed.",
+   "links": [
+    "https://eprint.iacr.org/2003/070.pdf Section 3.3"
+   ]
+  },
+  "InvalidNonceSize": {
+   "bugType": "MISSING_STEP",
+   "description": "CCM is only defined for nonces of size 7 .. 13. No other nonce sizes should be used. The encoding of the octet B0 is undefined in these cases."
+  },
+  "InvalidTagSize": {
+   "bugType": "MISSING_STEP",
+   "description": "CCM is only defined for tags of size 4, 6, 8, 10, 12, 14, 16. No other tags sizes should be used. The encoding of the octet B0 is undefined in these cases."
+  },
+  "ModifiedTag": {
+   "bugType": "AUTH_BYPASS",
+   "description": "The test vector contains a ciphertext with a modified tag. The test vector was obtained by manipulating a valid ciphertext. The purpose of the test is to check whether the verification fully checks the tag.",
+   "effect": "Failing to fully verify a tag reduces the security level of an encryption."
+  },
+  "Pseudorandom": {
+   "bugType": "FUNCTIONALITY",
+   "description": "The test vector contains pseudorandomly generated inputs. The goal of the test vector is to check the correctness of the implementation for various sizes of the input parameters. Some libraries do not support all the parameter sizes. For example, CCM allows nonce sizes in the range 7 .. 13, but implementations may reject some of the smaller sizes."
+  }
+ },
+ "testGroups": [
+  {
+   "ivSize": 104,
+   "keySize": 256,
+   "tagSize": 128,
+   "type": "AeadTest",
+   "source": {
+    "name": "google-wycheproof",
+    "version": "0.9rc5"
+   },
+   "tests": [
+    {
+     "tcId": 337,
+     "comment": "",
+     "flags": [
+      "Pseudorandom"
+     ],
+     "key": "a4994b65143536707b151ee6e79e69ab9c6d73000819fd2991dd28abede6b3e8",
+     "iv": "ac64444972d778d52f5531ae88",
+     "aad": "",
+     "msg": "",
+     "ct": "",
+     "tag": "8f3530c8adf86ebc6c4497cede15ccd9",
+     "result": "valid"
+    },
+    {
+     "tcId": 338,
+     "comment": "",
+     "flags": [
+      "Pseudorandom"
+     ],
+     "key": "f99f2720f03ec3a9d0dad37e3a915bea3a11cba4bb0f60cd8f542b330163bcd0",
+     "iv": "7e0f99a048b6e2879720fe4318",
+     "aad": "94ba977e74455ed8",
+     "msg": "",
+     "ct": "",
+     "tag": "cdc3bef39ea53af680199e362609dc29",
+     "result": "valid"
+    },
+    {
+     "tcId": 339,
+     "comment": "",
+     "flags": [
+      "Pseudorandom"
+     ],
+     "key": "505b26d166a6ebd3db69cf12bee25b73651d0d332d0fb248b50ce9a1fb3a13f1",
+     "iv": "fb04f7bb3cd382cbc0893719aa",
+     "aad": "",
+     "msg": "ae8bb1cbc92c73e73e59a0d7a9d7f528",
+     "ct": "4335b708f27d1c1b4d6e985f18aba7c5",
+     "tag": "069ee6f5279dab73593e11440d239eb8",
+     "result": "valid"
+    },
+    {
+     "tcId": 340,
+     "comment": "",
+     "flags": [
+      "Pseudorandom"
+     ],
+     "key": "a6938b2e56d5dc55665956840ac690c8ac9ff421cc062fc34209f7715f2d526e",
+     "iv": "ad37de72d3521546d5ff51462b",
+     "aad": "0a3809bc563c6675",
+     "msg": "9d286bcc115f10b2caa8c5d8daa91ec7",
+     "ct": "4ed4dbc8aa8cf6375021d15e43c1f6c3",
+     "tag": "bfba9c41ec63aa296b1446b888b6251c",
+     "result": "valid"
+    },
+    {
+     "tcId": 341,
+     "comment": "",
+     "flags": [
+      "Pseudorandom"
+     ],
+     "key": "45e59f4429087360b1b240fb9b591d861ad493688b0a5e8f85ffea2acff8393a",
+     "iv": "20e893f4562bc1c56c32c00cc3",
+     "aad": "",
+     "msg": "3fbc338ad7bbd6778cabe134a02c68e53c",
+     "ct": "67637f9c9f7da41d4b3637e3a054362b30",
+     "tag": "b346d700cfec0f2d8e176d3eb9c5bec9",
+     "result": "valid"
+    },
+    {
+     "tcId": 342,
+     "comment": "",
+     "flags": [
+      "Pseudorandom"
+     ],
+     "key": "004c6ca04078bdfd557f915025a8ec93b5368b86caf3d657432a5e1d1cef9917",
+     "iv": "999d95edb925e7744e32874009",
+     "aad": "082c1433bb64e110",
+     "msg": "0552fcb52c498d91b89897ae6f640e1f5a",
+     "ct": "5b4708b72b68466639e4b5f3d3da1d1e84",
+     "tag": "f7f0c0e0c01bf772cbd90cb98093dfb8",
+     "result": "valid"
+    }
+   ]
+  }
+ ]
+}

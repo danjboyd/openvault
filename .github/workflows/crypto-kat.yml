@@ -1,0 +1,21 @@
+name: crypto known-answer tests
+# Every primitive OpenVault uses, checked against published vectors
+# (crates/crypto/tests/kat.rs and the crate's unit tests). A mismatch fails
+# the run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  crypto:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: format
+        run: cargo fmt --check -p openvault-crypto
+      - name: crypto tests and known-answer vectors
+        run: cargo test --locked -p openvault-crypto
