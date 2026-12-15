@@ -117,3 +117,10 @@ path = "fuzz_targets/backup_bundle.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "share"
+path = "fuzz_targets/share.rs"
+test = false
+doc = false
+bench = false
