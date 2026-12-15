@@ -105,7 +105,8 @@ if (vault_fetch("db/prod/password", &s, err, sizeof err) == 0) {
 }
 ```
 
-The socket defaults to `/run/vault-agent/agent.sock`; set
+The socket defaults to `/run/vault-agent/agent.sock` on Linux and
+`/var/run/vault-agent/agent.sock` elsewhere; set
 `OPENVAULT_AGENT_SOCKET` to override. A cache hit takes well under 1 ms
 (measured p50 81 µs on the OpenBSD build VM).
 

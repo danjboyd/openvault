@@ -43,8 +43,12 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Where the agent listens on Linux (spec § Local protocol).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub const DEFAULT_SOCKET: &str = "/run/vault-agent/agent.sock";
+/// Where the agent listens on macOS (spec § Local protocol) and on the
+/// BSDs, which have no `/run` (the OpenBSD rc script uses this path).
+#[cfg(all(unix, not(target_os = "linux")))]
+pub const DEFAULT_SOCKET: &str = "/var/run/vault-agent/agent.sock";
 /// The agent's named pipe.
 #[cfg(windows)]
 pub const DEFAULT_SOCKET: &str = r"\\.\pipe\vault-agent";

@@ -6,7 +6,8 @@
 //! vault-agent [conn] run [-D]           # serve the local socket
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -d STATEDIR -s SOCKET
-//!       (defaults: -d /var/db/vault-agent, -s /run/vault-agent/agent.sock)
+//!       (defaults: -d /var/db/vault-agent, -s /run/vault-agent/agent.sock on
+//!       Linux, /var/run/vault-agent/agent.sock elsewhere)
 //! ```
 //!
 //! `run` hardens the process first (no core dumps, all memory locked); `-D`
@@ -101,12 +102,14 @@ fn restrict(hardened: bool, dev: bool) -> Result<(), String> {
 
 pub(crate) fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (o, rest) = Opts::parse(
-        &args,
-        "/var/db/vault-agent",
-        "/run/vault-agent/agent.sock",
-        "",
-    );
+    // The spec's paths: /run on Linux, /var/run on macOS; the BSDs have
+    // no /run. Must match openvault_client::DEFAULT_SOCKET.
+    let sock = if cfg!(target_os = "linux") {
+        "/run/vault-agent/agent.sock"
+    } else {
+        "/var/run/vault-agent/agent.sock"
+    };
+    let (o, rest) = Opts::parse(&args, "/var/db/vault-agent", sock, "");
     let res = match rest.as_slice() {
         [cmd, id] if cmd == "enroll" => enroll(&o, id),
         [cmd] if cmd == "run" => run_agent(&o, false),

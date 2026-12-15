@@ -37,7 +37,8 @@ unavailable, 7 internal) and -1 for anything else (the agent can't be
 reached, a bad name, a malformed reply); `message` is the text, and the
 object stringifies to it.
 
-The socket is `$OPENVAULT_AGENT_SOCKET`, else `/run/vault-agent/agent.sock`.
+The socket is `$OPENVAULT_AGENT_SOCKET`, else `/run/vault-agent/agent.sock`
+(Linux) or `/var/run/vault-agent/agent.sock` (macOS, OpenBSD).
 
 ## Building
 

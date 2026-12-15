@@ -27,6 +27,9 @@ The bytes are read from the agent's socket straight into memory that is
 locked, excluded from core dumps and wiped when released.
 The socket is
 .Pa /run/vault-agent/agent.sock
+on Linux and
+.Pa /var/run/vault-agent/agent.sock
+elsewhere (macOS, OpenBSD),
 unless
 .Ev OPENVAULT_AGENT_SOCKET
 names another.

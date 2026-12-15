@@ -85,13 +85,18 @@ The connection options may instead come from
 and
 .Ev OPENVAULT_CA .
 .Sh FILES
-.Bl -tag -width "/run/vault-agent/agent.sock" -compact
+.Bl -tag -width "/var/run/vault-agent/agent.sock" -compact
 .It Pa /var/db/vault-agent
 default
 .Ar statedir
 .It Pa /run/vault-agent/agent.sock
 default
 .Ar socket
+on Linux
+.It Pa /var/run/vault-agent/agent.sock
+default
+.Ar socket
+elsewhere (macOS, OpenBSD)
 .El
 .Sh SEE ALSO
 .Xr vaultclient 3 ,

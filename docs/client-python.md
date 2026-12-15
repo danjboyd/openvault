@@ -42,7 +42,8 @@ Every failure raises; there is never an empty secret.
 | `ProtocolError` | vault-agent sent something malformed. |
 | `VaultError` | The base class; also a closed secret, or one from another process. |
 
-The socket is `$OPENVAULT_AGENT_SOCKET`, else `/run/vault-agent/agent.sock`.
+The socket is `$OPENVAULT_AGENT_SOCKET`, else `/run/vault-agent/agent.sock`
+(Linux) or `/var/run/vault-agent/agent.sock` (macOS, OpenBSD).
 
 ## The escape hatch
 
