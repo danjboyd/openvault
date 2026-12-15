@@ -77,6 +77,6 @@ an ask then, not before.
   The package creates that user when the split exists.
 - Recreating `/var/run/vault-agent` at boot (above): the agent now
   makes it itself before binding (root:vault-clients 0750), so the job
-  needs no wrapper; still to be run on the test Mac.
+  needs no wrapper; checked on the test Mac 2026-12-15 (docs/m7-plan.md).
 - After a reboot with nobody logged in: untested; the package's notes
   must say so until a restartable Mac confirms it.

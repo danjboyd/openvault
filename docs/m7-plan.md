@@ -146,7 +146,14 @@ Still open:
 - **Packaging:** a launchd plist and install script, signing and
   notarization (stretch plan; docs/macos-packaging-plan.md). The agent
   now recreates `/var/run/vault-agent` itself at startup (macOS empties
-  `/var/run` at boot); unit-tested on Linux, not yet run on the Mac.
+  `/var/run` at boot). Run on the test Mac 2026-12-15 under launchd:
+  started with the directory absent, and again after `bootout`, removing
+  it and `bootstrap` (a boot without the reboot): made root:vault-clients
+  0750 both times. The same run found the client library looking in
+  `/run` on macOS; the default is now `/var/run/vault-agent/agent.sock`
+  for the agent and clients there (f1b6b87), and a fetch with no
+  `-s` and no `OPENVAULT_AGENT_SOCKET` worked; another executable was
+  refused by the app rule.
 - ~~The vault labels any possession-only key "software key, T3" in
   `vaultctl pending`~~: done. It now says "no hardware attestation
   (software or Secure Enclave key; the vault can't tell), T3". Naming
