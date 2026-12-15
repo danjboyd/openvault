@@ -16,5 +16,7 @@ hosts), and release signing (signify(1), with a key the owner holds).
 sends new backup bundles to the backup bucket's write-only URL (N63;
 docs/runbooks/restore.md). Linux: `linux/openvault-backup-upload.timer`
 (installed, not enabled). OpenBSD: a root crontab line, which the
-install script prints, and `pkg_add curl`. Drill: `sh tools/m9-upload/run.sh`.
+install script prints, and `pkg_add curl`. The OpenBSD port installs it
+too and depends on curl (added after 0.0.1p0, whose package lacked both;
+not yet built). Drill: `sh tools/m9-upload/run.sh`.
 

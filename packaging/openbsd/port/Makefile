@@ -28,6 +28,8 @@ WANTLIB +=	${MODCARGO_WANTLIB} c c++abi pthread
 MODULES =	devel/cargo
 BUILD_DEPENDS =	devel/cmake/core devel/ninja lang/go
 # aws-lc-sys builds with cmake, ninja and go (spec decision 2).
+RUN_DEPENDS =	net/curl
+# openvault-backup-upload sends bundles with curl (N63).
 
 CONFIGURE_STYLE =	cargo
 SEPARATE_BUILD =	Yes
@@ -39,6 +41,8 @@ do-install:
 	${INSTALL_PROGRAM} ${MODCARGO_TARGET_DIR}/release/vaultd \
 	    ${MODCARGO_TARGET_DIR}/release/vault-collect ${PREFIX}/sbin
 	${INSTALL_PROGRAM} ${MODCARGO_TARGET_DIR}/release/vaultctl ${PREFIX}/bin
+	${INSTALL_SCRIPT} ${WRKSRC}/packaging/backup-upload.sh \
+	    ${PREFIX}/sbin/openvault-backup-upload
 .for m in vaultd.8 vault-collect.8 vaultctl.8 policy.conf.5
 	${INSTALL_MAN} ${WRKSRC}/docs/man/${m} ${PREFIX}/man/man${m:E}
 .endfor
