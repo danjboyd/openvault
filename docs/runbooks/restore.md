@@ -1,6 +1,9 @@
 # Backups and rolling back
 
-Drill: `tools/m6-rollback`, `tools/m6-replicate`, `tools/m9-recover`.
+Drill: `tools/m6-rollback`, `tools/m6-replicate`, `tools/m9-recover`;
+`tools/restore-drill` runs the whole path at the go-live settings (3 of
+5 shares, two admins): bundle, upload, host lost, recover from the
+bucket's copy, unseal, every secret read back and compared.
 
 ## Backups
 
