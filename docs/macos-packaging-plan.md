@@ -20,8 +20,8 @@ The job runs `vault-agent ... -e /usr/local/libexec/openvault/vault-se-helper
 -g vault-clients run`, with `KeepAlive` on and `RunAtLoad`. Enrollment
 is a one-time `vault-agent ... enroll ID` as root (the code on stdin),
 as in `tools/m7-mac`. A second, Mac-specific step: `/var/run` is
-emptied at boot, so the job (or a small wrapper) must recreate
-`/var/run/vault-agent` with that group and mode before the agent binds.
+emptied at boot; the agent recreates `/var/run/vault-agent` with that
+group and mode before it binds, so the job needs no wrapper.
 
 Builds: `aarch64-apple-darwin` only. Every Mac with a Secure Enclave
 that this fleet has is Apple silicon; an Intel Mac with a T2 chip
@@ -75,6 +75,8 @@ an ask then, not before.
 - The privilege split: a root parent that keeps the helper, and the
   agent proper as an unprivileged `_vaultagent` child, as on Windows.
   The package creates that user when the split exists.
-- Recreating `/var/run/vault-agent` at boot (above).
+- Recreating `/var/run/vault-agent` at boot (above): the agent now
+  makes it itself before binding (root:vault-clients 0750), so the job
+  needs no wrapper; still to be run on the test Mac.
 - After a reboot with nobody logged in: untested; the package's notes
   must say so until a restartable Mac confirms it.

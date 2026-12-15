@@ -144,7 +144,9 @@ Still open:
   `_vaultagent` child is not built yet; the in-process group check
   can't be reached while the socket's mode already refuses outsiders.
 - **Packaging:** a launchd plist and install script, signing and
-  notarization (stretch plan).
+  notarization (stretch plan; docs/macos-packaging-plan.md). The agent
+  now recreates `/var/run/vault-agent` itself at startup (macOS empties
+  `/var/run` at boot); unit-tested on Linux, not yet run on the Mac.
 - ~~The vault labels any possession-only key "software key, T3" in
   `vaultctl pending`~~: done. It now says "no hardware attestation
   (software or Secure Enclave key; the vault can't tell), T3". Naming
