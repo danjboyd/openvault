@@ -51,7 +51,10 @@ service with the Service Control Manager:
   also deletes the agent's keys from the Platform Crypto Provider and
   then its state directory (if the keys can't be opened, the directory
   stays, so the purge can be run again). Revoke the host on the vault
-  too: `vaultctl revoke ID`.
+  too: `vaultctl revoke ID`. Checked on the Windows test host
+  (2026-12-15, 175be45): with the service running, it stopped and removed
+  it, deleted the enrollment's three keys from the Platform Crypto
+  Provider and the state directory; run again, it found nothing to do.
 - **Command line:** `"EXE" -H … -N … -c … -d … -s … -g … service`:
   options first, as the agent parses them.
 - **Clients' group:** the administrator creates the local group the pipe
