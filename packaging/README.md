@@ -5,7 +5,7 @@
 | `install-vaultd.sh` | Server install for OpenBSD and Linux (spec § Install artifacts) | Linux, into a scratch root (`DESTDIR`) |
 | `openbsd/` | rc.d scripts; the port skeleton | port built and installed on OpenBSD 8.0; `vaultd` started and stopped under rcctl from the package; `vault_collect` and `vault_agent` rc scripts not yet run |
 | `linux/vaultd.service`, `linux/vault-agent.service` | systemd units | `systemd-analyze verify` |
-| `debian/build-deb.sh` | `openvault-agent` and `openvault-vaultctl` .debs from release binaries | built, inspected and unpacked into a scratch root; `Depends` from the binaries' NEEDED libraries (it had missed tpm2-tss); `libvaultclient.so.0` has a SONAME. Not yet installed on a fresh machine (postinst unrun) |
+| `debian/build-deb.sh` | `openvault-agent` and `openvault-vaultctl` .debs from release binaries | built, inspected and unpacked into a scratch root; `Depends` from the binaries' NEEDED libraries (it had missed tpm2-tss); `libc6` from the newest `GLIBC_` symbol version used, not the build host's glibc (so `vaultctl` installs on Ubuntu 24.04, glibc 2.39; Debian 12 is refused); `libvaultclient.so.0` has a SONAME. `openvault-vaultctl` installed, run (`keygen`) and purged with dpkg in a scratch root. `openvault-agent`'s tpm2-tss versions still need Debian 13. Not yet installed on a fresh machine (agent postinst unrun) |
 
 Not built yet: the .rpm, the Windows MSI and the macOS .pkg (M5 and M7
 hosts), and release signing (signify(1), with a key the owner holds).

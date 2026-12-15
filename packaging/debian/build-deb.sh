@@ -66,8 +66,21 @@ control() { # package destroot depends description...
 shlibdeps() { # binaries...
 	for lib in $(for b in "$@"; do readelf -d "$b"; done |
 	    sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u); do
-		dep $lib
+		case $lib in
+		libc.so.6) libc6 "$@" ;;
+		*) dep $lib ;;
+		esac
 	done | sort -u | paste -sd, - | sed 's/,/, /g'
+}
+# libc6 from the newest GLIBC_ symbol version the binaries really use
+# (dpkg-shlibdeps reads libc6's symbols file for this), not the version
+# we build on: the shlibs file names the build host's glibc, which would
+# refuse older systems that run the binaries fine.
+libc6() { # binaries...
+	v=$(for b in "$@"; do readelf -W --version-info "$b"; done |
+	    sed -n 's/.*Name: GLIBC_\([0-9.]*\).*/\1/p' | sort -uV | tail -1)
+	[ -n "$v" ] || { echo "build-deb: no GLIBC_ versions found" >&2; exit 1; }
+	echo "libc6 (>= $v)"
 }
 dep() { # libNAME.so.N: "package (>= version)" from the shlibs files
 	name=${1%%.so.*} soversion=${1##*.so.}
