@@ -25,8 +25,8 @@ Drill: `tools/m2-smoke`, `tools/m6-replicate` (with a standby).
      anywhere: the terminal is the only copy.
 
 3. Hand out from `/root/ceremony`: `ca.crt`, `keeper.pub` and `audit.pub` to
-   every admin; `alice.crt` and the rest to their admins; `collect.*` to the
-   collector host; `standby.*` and `standby-node.*` to the standby (see
+   every admin; `alice.crt` and the rest to their admins; `ca.crt`, `collect.crt`
+   and `collect.key` to the collector host (it won't start without `ca.crt`); `standby.*` and `standby-node.*` to the standby (see
    standby.md). Then delete the directory.
 
 4. Before the shareholders leave, start the vault and unseal it with k
