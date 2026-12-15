@@ -52,6 +52,7 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
     {
         let gid = sandbox::group_id(&o.group).map_err(|_| format!("no group {}", o.group))?;
         openvault_agent::caller::set_clients_group(gid).map_err(|e| e.to_string())?;
+        local::socket_dir(&o.sock, gid).map_err(|e| e.to_string())?;
     }
     let listener = local::bind(&o.sock).map_err(|e| e.to_string())?;
     restrict(hardened, dev)?;

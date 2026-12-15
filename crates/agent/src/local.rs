@@ -50,6 +50,42 @@ pub fn bind(path: &Path) -> Result<UnixListener, AgentError> {
     Ok(l)
 }
 
+/// Make the socket's directory if it is missing: owned by root and
+/// `gid`, mode 0750, so only the clients group can reach the socket.
+/// macOS empties `/var/run` at boot, and launchd (unlike systemd's
+/// `RuntimeDirectory=`) doesn't recreate it, so the agent does
+/// (docs/macos-packaging-plan.md). A directory that exists is left as
+/// it is; a file in its place is refused.
+///
+/// # Errors
+/// [`AgentError::State`].
+#[cfg(unix)]
+pub fn socket_dir(sock: &Path, gid: u32) -> Result<(), AgentError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let Some(dir) = sock.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(AgentError::State(format!(
+                "{} exists and is not a directory",
+                dir.display()
+            )));
+        }
+        Err(_) => {}
+    }
+    let err = |e: std::io::Error| AgentError::State(format!("{}: {e}", dir.display()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(err)?;
+    std::os::unix::fs::chown(dir, None, Some(gid)).map_err(err)?;
+    // After the chown: until then only the owner can enter.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750)).map_err(err)?;
+    Ok(())
+}
+
 /// Accept local connections until the listener fails.
 #[cfg(unix)]
 pub fn serve(listener: &UnixListener, agent: &Arc<Agent>) {
@@ -171,4 +207,43 @@ pub fn handle_conn<S: Read + Write>(
         reply(s, &msg)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::socket_dir;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn socket_dir_is_made_0750_for_the_group_and_existing_ones_are_kept() {
+        let base = std::env::temp_dir().join(format!("ov-sockdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let gid = std::fs::metadata(&base).unwrap().gid();
+        let dir = base.join("vault-agent");
+        let sock = dir.join("agent.sock");
+
+        socket_dir(&sock, gid).unwrap();
+        let m = std::fs::metadata(&dir).unwrap();
+        assert!(m.is_dir());
+        assert_eq!(m.permissions().mode() & 0o7777, 0o750);
+        assert_eq!(m.gid(), gid);
+
+        // Already there (a restart): left alone.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        socket_dir(&sock, gid).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+
+        // A file where the directory should be: refused.
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+        assert!(socket_dir(&sock, gid).is_err());
+
+        // A bare socket name has no directory to make.
+        socket_dir(std::path::Path::new("agent.sock"), gid).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }
