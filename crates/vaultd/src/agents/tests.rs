@@ -133,7 +133,11 @@ fn enroll(a: &mut Agents, v: &mut Vault, h: &Host, hostname: &str) -> [u8; 16] {
     // Possession only: T3, and the label claims no hardware it can't
     // check (a Secure Enclave key looks the same; docs/m7-plan.md).
     assert_eq!(p.evidence_tier, Some(Tier::T3));
-    assert!(p.summary.contains("no hardware attestation"), "{}", p.summary);
+    assert!(
+        p.summary.contains("no hardware attestation"),
+        "{}",
+        p.summary
+    );
     assert!(p.summary.ends_with(", T3"), "{}", p.summary);
     Admin::new(v).approve(v, &id, &fp(h)).unwrap();
     id
