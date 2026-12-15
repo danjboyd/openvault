@@ -46,7 +46,12 @@ service with the Service Control Manager:
   service runs in session 0 with no desktop.
 - **Start:** automatic, with recovery restarting it after a crash (the
   cache is lost then, as on Linux).
-- `vault-agent uninstall` stops and removes it; it doesn't delete keys.
+- `vault-agent uninstall` stops it (waiting up to 30 s) and removes it;
+  it doesn't delete keys. `vault-agent [-d STATEDIR] uninstall --purge`
+  also deletes the agent's keys from the Platform Crypto Provider and
+  then its state directory (if the keys can't be opened, the directory
+  stays, so the purge can be run again). Revoke the host on the vault
+  too: `vaultctl revoke ID`.
 - **Command line:** `"EXE" -H … -N … -c … -d … -s … -g … service`:
   options first, as the agent parses them.
 - **Clients' group:** the administrator creates the local group the pipe

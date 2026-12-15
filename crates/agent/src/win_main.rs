@@ -4,6 +4,8 @@
 //! vault-agent [conn] enroll ID          # code on stdin, as on Unix; -t pcp for the TPM
 //! vault-agent [conn] install            # register the service with these options
 //! vault-agent uninstall                 # stop and remove it (keys stay)
+//! vault-agent [-d STATEDIR] uninstall --purge
+//!                                       # also delete its TPM keys and state
 //! vault-agent [conn] run [-D]           # serve in the console (testing)
 //! vault-agent [conn] service            # what the Service Control Manager runs
 //!
@@ -31,7 +33,7 @@ use std::sync::{Arc, OnceLock};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s pipe] [-g group] [-t pcp] enroll ID < CODE | install | uninstall | run [-D] | service"
+        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s pipe] [-g group] [-t pcp] enroll ID < CODE | install | uninstall [--purge] | run [-D] | service"
     );
     ExitCode::from(2)
 }
@@ -204,6 +206,36 @@ fn install(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+/// `uninstall --purge`: remove the service if it is there, then delete the
+/// agent's keys from the Platform Crypto Provider and its state directory.
+/// If the keys can't be opened, the directory stays, so the purge can be
+/// run again (deleting it would leave the keys in the TPM, unnamed).
+fn purge(o: &Opts) -> Result<(), String> {
+    /// `ERROR_SERVICE_DOES_NOT_EXIST`.
+    const NOT_INSTALLED: i32 = 1060;
+    match service::uninstall() {
+        Ok(()) => println!("removed the service {}", service::SERVICE_NAME),
+        Err(e) if e.raw_os_error() == Some(NOT_INSTALLED) => {}
+        Err(e) => return Err(format!("uninstall: {e}")),
+    }
+    if !o.dir.exists() {
+        println!("no state in {}: nothing else to delete", o.dir.display());
+        return Ok(());
+    }
+    if o.dir.join("tpm.blobs").exists() {
+        let mut pcp = broker::open_keys(&o.dir)
+            .map_err(|e| format!("keys not deleted ({e}); {} kept", o.dir.display()))?;
+        pcp.delete_keys();
+        println!("deleted the agent's keys from the Platform Crypto Provider");
+    }
+    std::fs::remove_dir_all(&o.dir).map_err(|e| format!("{}: {e}", o.dir.display()))?;
+    println!(
+        "deleted {}; revoke this host on the vault too (vaultctl revoke ID)",
+        o.dir.display()
+    );
+    Ok(())
+}
+
 pub(crate) fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = std::env::var("ProgramData").map_or_else(
@@ -227,6 +259,7 @@ pub(crate) fn main() -> ExitCode {
         [cmd, id] if cmd == "enroll" => enroll(&o, id),
         [cmd] if cmd == "install" => install(&o),
         [cmd] if cmd == "uninstall" => service::uninstall().map_err(|e| e.to_string()),
+        [cmd, p] if cmd == "uninstall" && p == "--purge" => purge(&o),
         [cmd] if cmd == "run" => run_console(&o, false),
         [cmd, d] if cmd == "run" && d == "-D" => run_console(&o, true),
         [cmd] if cmd == "service" => run_service(o),

@@ -20,13 +20,13 @@ use windows_sys::Win32::System::EventLog::{
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-    SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+    SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
     SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW,
     SERVICE_RUNNING, SERVICE_SID_INFO, SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
@@ -210,10 +210,11 @@ pub fn log_error(msg: &str) {
     }
 }
 
-/// Stop (if running) and remove the service. Keys and state stay.
+/// Stop (if running), wait up to 30 s for it to stop, and remove the
+/// service. Keys and state stay.
 ///
 /// # Errors
-/// I/O errors (not an administrator; not installed).
+/// I/O errors (not an administrator; not installed: `ERROR_SERVICE_DOES_NOT_EXIST`).
 pub fn uninstall() -> io::Result<()> {
     let mgr = scm(SC_MANAGER_CONNECT)?;
     let name = wide(SERVICE_NAME);
@@ -232,6 +233,17 @@ pub fn uninstall() -> io::Result<()> {
     let mut st = SERVICE_STATUS::default();
     // SAFETY: an open service handle; failure (not running) is fine.
     unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &raw mut st) };
+    // Wait for the stop, so the caller can then delete what the service
+    // held open (the keys, `uninstall --purge`).
+    for _ in 0..60 {
+        // SAFETY: an open service handle and a valid out pointer.
+        if unsafe { QueryServiceStatus(svc.0, &raw mut st) } == 0
+            || st.dwCurrentState == SERVICE_STOPPED
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     // SAFETY: as above.
     if unsafe { DeleteService(svc.0) } == 0 {
         Err(last())
