@@ -88,6 +88,13 @@ stop_vault
 echo "== the host is lost: its data directory is gone"
 $SUDO cp coll/audit/log coll.log; $SUDO chown "$(id -u)" coll.log
 $SUDO rm -rf "$W/data"
+# The collector's copy is checked offline before it is trusted (only
+# keeper.pub and audit.pub, beside the CA certificate).
+"$B/vaultctl" audit check coll.log | tee check.out
+grep -q '^ok' check.out || fail "the collector's copy of the log doesn't check"
+cp coll.log coll.bad
+printf 'X' | dd of=coll.bad bs=1 seek=200 conv=notrunc 2>/dev/null
+if "$B/vaultctl" audit check coll.bad > /dev/null 2>&1; then fail "a changed log passed the offline check"; fi
 
 echo "== recover from the bucket's copy, with shares 2, 4 and 5"
 # The newest bundle: the highest counter (object names end -COUNTER.ovb).
