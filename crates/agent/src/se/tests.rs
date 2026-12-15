@@ -153,3 +153,33 @@ fn a_missing_helper_is_a_state_error() {
     );
     assert!(matches!(r, Err(AgentError::State(_))));
 }
+
+#[test]
+fn an_exited_helper_is_seen_as_ended() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ov-se-ended-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("helper");
+    // Stands in for a helper that serves a moment, then dies.
+    std::fs::write(&helper, "#!/bin/sh\nsleep 1\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c = Conn::spawn(&helper, &dir).unwrap();
+    assert!(!c.ended());
+    let k = SeKey::new(c, [4u8; 65], helper.clone());
+    let start = std::time::Instant::now();
+    while !k.helper_ended() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "helper not seen as ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(k);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_session_over_streams_never_ends_by_itself() {
+    let mut c = session(IdentityKey::generate().unwrap(), vec![1u8; 32]);
+    assert!(!c.ended());
+}

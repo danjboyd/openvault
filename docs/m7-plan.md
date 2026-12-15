@@ -25,11 +25,13 @@ M7 is done when a Mac enrolls and its key is shown to be non-exportable.
 Same shape as the Windows split (N66): a small privileged part holds the
 hardware key, and the agent proper runs unprivileged.
 
-- **`vault-agent` (launchd daemon, root):** it starts, spawns
-  `vault-se-helper` as root over a pipe pair, then runs the agent proper
-  as a child that drops to `_vaultagent`. The child talks to the helper
-  through the broker protocol (`broker.rs`); the root parent keeps only
-  the pipes and supervises.
+- **`vault-agent` (launchd daemon, started as root):** it starts
+  `vault-se-helper` as a root child over a pipe pair, binds the socket,
+  then drops to `_vaultagent` for good (`-u`). It talks to the helper
+  through the broker protocol (`broker.rs`). Built as an in-process
+  drop rather than the root parent first planned (DECISIONS N74): after
+  setup the agent reads and writes no file, so a root parent would have
+  nothing to do but hold the pipes.
 - **`vault-se-helper` (Swift, CryptoKit, root):** answers `POINT`, `SEED`
   and `SIGN` for the keys whose blobs are in `/var/db/openvault-agent`.
   It refuses anything else. `QUOTE` and the `ACTIVATE` ops are TPM-only;
@@ -139,9 +141,12 @@ Still open:
   shared Mac). The keys use `AfterFirstUnlockThisDeviceOnly`; if macOS
   wants a first unlock after boot, the agent can't serve until someone
   logs in once. To check on a Mac that may be restarted.
-- **Privilege split (step 3):** the agent runs as root here, with the
-  helper as its child. The plan's root parent with an unprivileged
-  `_vaultagent` child is not built yet; the in-process group check
+- **Privilege split (step 3), built 2026-12-15 (N74):** `run` opens the
+  helper session and binds the socket as root, then drops to
+  `_vaultagent` (`-u`); the helper stays a root child. If the helper
+  exits, the agent stops (it can't start another without root) and
+  launchd's `KeepAlive` restarts the job. Unit tests on Linux; the
+  check on the test Mac is below. The in-process group check still
   can't be reached while the socket's mode already refuses outsiders.
 - **Packaging:** a launchd plist and install script, signing and
   notarization (stretch plan; docs/macos-packaging-plan.md). The agent
@@ -166,8 +171,8 @@ Still open:
    helper"), so the logic is tested on Linux CI.
 2. Caller identity on macOS (`getpeereid`, `LOCAL_PEERPID`); socket
    path and group.
-3. A launchd plist and install script; root parent, helper, and the
-   unprivileged child (`_vaultagent`).
+3. A launchd plist and install script; the agent drops to
+   `_vaultagent` once the helper and socket are open (N74).
 4. On the test Mac: enroll against a throwaway dev vault over an ssh
    tunnel; fetch; restart the daemon (the key reloads); the
    non-exportable checks above; then clean up fully.

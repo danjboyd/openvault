@@ -1538,3 +1538,15 @@ behind its seam until the owner decides otherwise.
   Top-tier secrets still wait for the review. Nothing is installed on
   the vault hosts and no real secret is loaded until Dan approves the
   reinstall of the N71 package as a separate ask.
+- **N74. The macOS agent drops root in-process (M7 step 3).** The plan
+  was a root parent holding the Secure Enclave helper's pipes, with the
+  agent proper as an unprivileged `_vaultagent` child, as on Windows
+  (N66). Built instead: `vault-agent run` starts the helper as a root
+  child, loads its identity, binds the socket (root:vault-clients),
+  then calls `drop_privileges` to `_vaultagent` for good. After setup
+  the agent reads and writes no file, so a root parent would only hold
+  the pipes. The helper is still the only root code that can use the
+  keys, with the same boundary as before. The cost: the agent can't
+  start a new helper, so if the helper exits the agent stops and launchd
+  (`KeepAlive`) restarts the whole job. `-u` names the account (the
+  test Mac, where no user can be created, uses `nobody`).

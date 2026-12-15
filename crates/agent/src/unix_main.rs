@@ -6,6 +6,7 @@
 //! vault-agent [conn] run [-D]           # serve the local socket
 //!
 //! conn: -H HOST:PORT -N SERVERNAME -c CA.crt -d STATEDIR -s SOCKET
+//!       -g GROUP -u USER (macOS: clients' group, and the account to run as)
 //!       (defaults: -d /var/db/vault-agent, -s /run/vault-agent/agent.sock on
 //!       Linux, /var/run/vault-agent/agent.sock elsewhere)
 //! ```
@@ -14,6 +15,11 @@
 //! carries on with a warning where that fails (development only). On
 //! OpenBSD it then drops all filesystem access (`unveil`) and pledges
 //! `stdio inet dns unix getpw`.
+//!
+//! On macOS `run` starts as root: it opens the Secure Enclave helper (which
+//! stays a root child behind its pipe, the only part that can use the keys)
+//! and binds the socket, then drops to `-u` (`_vaultagent`) for good.
+//! After that the agent needs no file: it reads nothing and writes nothing.
 
 use crate::cli::{Opts, enroll, server};
 use openvault_agent::identity::Identity;
@@ -22,7 +28,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] [-t tcti | -e se-helper] enroll ID < CODE | run [-D]"
+        "usage: vault-agent [-H addr] [-N name] [-c ca] [-d statedir] [-s socket] [-t tcti | -e se-helper] [-g group] [-u user] enroll ID < CODE | run [-D]"
     );
     ExitCode::from(2)
 }
@@ -48,6 +54,8 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
         Err(e) => return Err(format!("{e} (run as root, or -D for development)")),
     };
     let ident = Identity::load(&o.dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    watch_helper(&ident)?;
     let agent = Agent::new(server(o)?, ident).map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     {
@@ -56,6 +64,8 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
         local::socket_dir(&o.sock, gid).map_err(|e| e.to_string())?;
     }
     let listener = local::bind(&o.sock).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    drop_root(o, dev)?;
     restrict(hardened, dev)?;
     let sup = agent.clone();
     std::thread::Builder::new()
@@ -64,6 +74,49 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     eprintln!("vault-agent: serving {}", o.sock.display());
     local::serve(&listener, &agent);
+    Ok(())
+}
+
+/// macOS: stop when the Secure Enclave helper exits. Without it every
+/// handshake fails, and once root is dropped the agent can't start another;
+/// launchd (`KeepAlive`) restarts the agent, which opens a new one.
+#[cfg(target_os = "macos")]
+fn watch_helper(ident: &Identity) -> Result<(), String> {
+    let openvault_agent::identity::IdentKey::Se(key) = &ident.ident else {
+        return Ok(());
+    };
+    let key = std::sync::Arc::clone(key);
+    std::thread::Builder::new()
+        .name("se-helper-watch".into())
+        .spawn(move || {
+            while !key.helper_ended() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            eprintln!("vault-agent: the Secure Enclave helper ended; stopping");
+            std::process::exit(1);
+        })
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// macOS: become `o.user` once the helper session and the socket are open
+/// (docs/m7-plan.md, step 3). The helper stays root; the agent can't start
+/// another, so if the helper ends the agent stops and launchd restarts it.
+#[cfg(target_os = "macos")]
+fn drop_root(o: &Opts, dev: bool) -> Result<(), String> {
+    if sandbox::effective_uid() != 0 {
+        if dev {
+            eprintln!(
+                "vault-agent: WARNING: not root, so not dropping to {} (-D)",
+                o.user
+            );
+            return Ok(());
+        }
+        return Err(format!("run as root (it drops to {})", o.user));
+    }
+    let (uid, gid) = sandbox::lookup_user(&o.user).map_err(|_| format!("no user {}", o.user))?;
+    sandbox::drop_privileges(uid, gid).map_err(|e| format!("drop to {}: {e}", o.user))?;
+    eprintln!("vault-agent: running as {} ({uid}:{gid})", o.user);
     Ok(())
 }
 

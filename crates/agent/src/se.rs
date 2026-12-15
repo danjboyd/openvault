@@ -168,6 +168,14 @@ impl Conn {
         self.call(OP_SEED, &[])
     }
 
+    /// Whether the helper this session started has exited (a session
+    /// over streams never says so).
+    pub fn ended(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
+    }
+
     /// DER ECDSA P-256 SHA-256 over `msg` (unchecked: see [`SeKey`]).
     ///
     /// # Errors
@@ -243,6 +251,15 @@ impl SeKey {
             point,
             helper,
         }
+    }
+
+    /// Whether the helper has exited. The agent can't start another once
+    /// it has dropped root, so it stops and launchd restarts it.
+    pub fn helper_ended(&self) -> bool {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended()
     }
 
     /// Sign `msg` and keep the signature only if `check` accepts it (a

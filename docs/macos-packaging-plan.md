@@ -72,9 +72,11 @@ an ask then, not before.
 
 ## Before packaging, from the M7 report
 
-- The privilege split: a root parent that keeps the helper, and the
-  agent proper as an unprivileged `_vaultagent` child, as on Windows.
-  The package creates that user when the split exists.
+- The privilege split (N74): the agent drops to `_vaultagent` once the
+  Secure Enclave helper (root) and the socket are open. The package
+  must create that user (a hidden role account with no shell or home,
+  e.g. `dscl . -create /Users/_vaultagent` with a free UID below 500)
+  and the job needs `KeepAlive`: the agent stops if its helper exits.
 - Recreating `/var/run/vault-agent` at boot (above): the agent now
   makes it itself before binding (root:vault-clients 0750), so the job
   needs no wrapper; checked on the test Mac 2026-12-15 (docs/m7-plan.md).

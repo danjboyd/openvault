@@ -12,10 +12,13 @@
     <string>-d</string><string>/var/db/openvault-agent/state</string>
     <string>-s</string><string>/var/run/vault-agent/agent.sock</string>
     <string>-g</string><string>vault-clients</string>
+    <!-- No user can be created on the test Mac: drop to nobody there. -->
+    <string>-u</string><string>nobody</string>
     <string>run</string>
   </array>
 
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>/tmp/ov-agent.log</string>
   <key>StandardErrorPath</key><string>/tmp/ov-agent.log</string>
 </dict>

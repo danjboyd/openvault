@@ -20,6 +20,9 @@ pub(crate) struct Opts {
     pub(crate) se_helper: Option<PathBuf>,
     /// Windows and macOS: the local group allowed on the pipe or socket.
     pub(crate) group: String,
+    /// macOS: the account `run` drops to once its keys and socket are open.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) user: String,
 }
 
 impl Opts {
@@ -41,6 +44,7 @@ impl Opts {
             tcti: None,
             se_helper: None,
             group: group.to_owned(),
+            user: "_vaultagent".to_owned(),
         };
         let mut rest = args;
         while let [flag, val, tail @ ..] = rest {
@@ -53,6 +57,7 @@ impl Opts {
                 "-t" => o.tcti = Some(val.clone()),
                 "-e" => o.se_helper = Some(PathBuf::from(val)),
                 "-g" => val.clone_into(&mut o.group),
+                "-u" => val.clone_into(&mut o.user),
                 _ => break,
             }
             rest = tail;

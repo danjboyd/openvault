@@ -21,6 +21,8 @@
 .Op Fl c Ar ca.crt
 .Op Fl d Ar statedir
 .Op Fl s Ar socket
+.Op Fl g Ar group
+.Op Fl u Ar user
 .Cm run
 .Op Fl D
 .Sh DESCRIPTION
@@ -74,6 +76,17 @@ On
 it then runs under
 .Xr pledge 2
 with no filesystem access.
+On macOS it starts as root, opens its Secure Enclave helper (which stays root,
+behind a pipe), binds the socket, owned by
+.Ar group
+.Pq default Li vault-clients ,
+and then runs as
+.Ar user
+.Pq default Li _vaultagent
+for good.
+If the helper exits,
+.Nm
+stops, so that launchd starts it again.
 .Bl -tag -width Ds
 .It Fl D
 Development: continue without memory locking, and without a sandbox.
