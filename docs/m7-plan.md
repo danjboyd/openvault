@@ -145,8 +145,16 @@ Still open:
   helper session and binds the socket as root, then drops to
   `_vaultagent` (`-u`); the helper stays a root child. If the helper
   exits, the agent stops (it can't start another without root) and
-  launchd's `KeepAlive` restarts the job. Unit tests on Linux; the
-  check on the test Mac is below. The in-process group check still
+  launchd's `KeepAlive` restarts the job. Unit tests on Linux. On the
+  test Mac (2026-12-15, built at b4eedb7, headless, `-u nobody` since no
+  user can be created there): under launchd the agent ran as `nobody`
+  with `vault-se-helper` as its root child; a member of
+  `vault-clients` fetched the secret (so the caller's executable path
+  is still read once unprivileged: the app rule matched); a copy of the
+  client elsewhere was refused; after `kickstart -k`, and after
+  `launchctl kill SIGKILL` on the agent, launchd started it again, it
+  opened a new helper (the old one ended with its pipe) and served.
+  Then everything was removed from the Mac, build tree included. The in-process group check still
   can't be reached while the socket's mode already refuses outsiders.
 - **Packaging:** a launchd plist and install script, signing and
   notarization (stretch plan; docs/macos-packaging-plan.md). The agent
