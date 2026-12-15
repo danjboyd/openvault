@@ -43,6 +43,6 @@ The spec stays authoritative; update this file whenever a defense lands.
 - Shamir arithmetic is not constant time (DECISIONS F2).
 - aws-lc-owned key objects are not in `memlock` buffers (DECISIONS N3);
   covered by keeper-wide `mlockall` in M1.
-- No fuzz target for crypto inputs yet (share parsing, E2E blob parsing).
-  Those parsers are covered by exhaustive truncation and bit-flip tests;
-  fuzz targets for them are added in M1 alongside the storage format.
+- Share parsing and combining have a fuzz target (`fuzz/fuzz_targets/share.rs`,
+  2026-12-15: a combine that succeeds must return the original key). E2E
+  blob parsing is covered by exhaustive truncation and bit-flip tests only.
