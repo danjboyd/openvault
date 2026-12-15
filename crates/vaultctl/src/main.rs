@@ -838,16 +838,24 @@ fn approve_op(c: &Conn, id: &str, yes: bool) -> Result<(), String> {
 /// Ask on the terminal; anything but "yes" declines.
 fn confirm() -> Result<bool, String> {
     use std::io::{BufRead as _, Write as _};
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|e| format!("no terminal to confirm on ({e}); review, then use approve -y"))?;
-    let mut w = &tty;
+    // The console, not stdin/stdout: those may be redirected.
+    #[cfg(unix)]
+    let (input, output) = ("/dev/tty", "/dev/tty");
+    #[cfg(windows)]
+    let (input, output) = ("CONIN$", "CONOUT$");
+    let open = |path: &str, read: bool| {
+        std::fs::OpenOptions::new()
+            .read(read)
+            .write(!read)
+            .open(path)
+            .map_err(|e| format!("no terminal to confirm on ({e}); review, then use approve -y"))
+    };
+    let (tty_in, tty_out) = (open(input, true)?, open(output, false)?);
+    let mut w = &tty_out;
     w.write_all(b"approve? type yes: ")
         .map_err(|e| e.to_string())?;
     let mut line = String::new();
-    std::io::BufReader::new(&tty)
+    std::io::BufReader::new(&tty_in)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     Ok(line.trim() == "yes")
