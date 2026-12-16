@@ -233,7 +233,11 @@ fn unseal(c: &Conn) -> Result<(), String> {
     let k = c.keeper()?;
     let input = read_stdin()?;
     let text = std::str::from_utf8(&input).map_err(|_| "share is not hex")?;
-    let share = unhex(text).ok_or("share is not hex")?;
+    // Shares are copied by hand onto cards, often in groups: ignore spaces
+    // and line breaks.
+    let compact: Zeroizing<String> =
+        Zeroizing::new(text.chars().filter(|ch| !ch.is_whitespace()).collect());
+    let share = unhex(&compact).ok_or("share is not hex")?;
     let mut client = connect(c)?;
     let status =
         client.call_checked(c, &VaultMsg::AdminStatus(AdminSimple { request_id: rid() }))?;
