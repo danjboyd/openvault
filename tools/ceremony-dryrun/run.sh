@@ -33,7 +33,8 @@ echo "== 5. unseal: 3 holders"
 export OPENVAULT_ADDR=127.0.0.1:$P OPENVAULT_NAME=localhost OPENVAULT_CA=$W/ceremony/ca.crt OPENVAULT_CERT=$W/ceremony/dan.crt OPENVAULT_KEY=$W/dan.key
 for i in 1 3; do grep '^share' init.out | sed -n "${i}p" | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal; done
 "$B/vaultctl" status | tee st2; grep -q '^unsealed' st2 && { echo "FAIL: unsealed with 2 shares"; exit 1; } || echo "still sealed after 2 shares: ok"
-grep '^share' init.out | sed -n 5p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
+# The third as copied onto a card: in groups of 8, over several lines.
+grep '^share' init.out | sed -n 5p | sed 's/^share [0-9]*: //; s/.\{8\}/& /g; s/\(\([^ ]* \)\{6\}\)/\1\n/g' | "$B/vaultctl" unseal
 "$B/vaultctl" status | tee st3
 grep -q '^unsealed' st3 || { echo "FAIL: not unsealed after 3"; exit 1; }
 printf test | "$B/vaultctl" put test/ceremony
