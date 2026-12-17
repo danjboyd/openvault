@@ -435,6 +435,11 @@ fn rules_for(promises: &[&str]) -> Result<Vec<Rule>, Error> {
     if dns {
         // getaddrinfo asks the kernel for local addresses (AI_ADDRCONFIG).
         allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_NETLINK))], &mut r);
+        // glibc's stub resolver sends the A and AAAA queries together.
+        allow(&[SYS_sendmmsg], &mut r);
+        // ...and sizes each reply before reading it (FIONREAD, 0x541B on
+        // every Linux architecture we build for; libc types it per target).
+        allow_if(SYS_ioctl, &[Cond::Eq32(1, 0x541B)], &mut r);
     }
     if unix {
         allow_if(SYS_socket, &[Cond::Eq32(0, u(AF_UNIX))], &mut r);
