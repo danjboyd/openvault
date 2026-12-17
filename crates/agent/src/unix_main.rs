@@ -66,6 +66,8 @@ fn run_agent(o: &Opts, dev: bool) -> Result<(), String> {
     let listener = local::bind(&o.sock).map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     drop_root(o, dev)?;
+    #[cfg(target_os = "linux")]
+    load_nss(o);
     restrict(hardened, dev)?;
     let sup = agent.clone();
     std::thread::Builder::new()
@@ -118,6 +120,22 @@ fn drop_root(o: &Opts, dev: bool) -> Result<(), String> {
     sandbox::drop_privileges(uid, gid).map_err(|e| format!("drop to {}: {e}", o.user))?;
     eprintln!("vault-agent: running as {} ({uid}:{gid})", o.user);
     Ok(())
+}
+
+/// glibc loads the NSS modules `nsswitch.conf` names (Debian 13:
+/// `mdns4_minimal` for hosts, `systemd` for passwd) with dlopen the first
+/// time a lookup reaches them, mapping their code executable. Once
+/// `restrict` has run, the filter kills any executable mapping, so the
+/// agent died at its first connection to a vault named in mDNS or DNS.
+/// Make one lookup of each kind the agent makes, before the filter, so
+/// every module they reach is already loaded (glibc never unloads them).
+/// Failures don't matter here: the real lookups report their own.
+#[cfg(target_os = "linux")]
+fn load_nss(o: &Opts) {
+    use std::net::ToSocketAddrs;
+    let _ = o.addr.to_socket_addrs();
+    // A user ID no passwd file has, so every passwd module is tried.
+    let _ = sandbox::user_name(0x7fff_fffe);
 }
 
 /// After setup the agent needs only: connect to the vault (`inet`, `dns`),

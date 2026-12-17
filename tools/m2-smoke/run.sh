@@ -6,6 +6,9 @@
 # vaultd runs sandboxed (pledge/unveil on OpenBSD, seccomp/Landlock on
 # Linux). SMOKE_DEV=1 serves with -D (development mode, loopback only). SMOKE_TCTI (for example
 # swtpm:port=2321) enrolls the agent with its keys in that TPM.
+# SMOKE_AGENT_HOST (for example "$(hostname).local") makes the agent reach the
+# vault by a name that nsswitch.conf resolves through a module (vaultd then
+# listens on all addresses): the hardened agent must survive loading it.
 # SMOKE_WRAP (for example "strace -f -ff -o /some/dir/t") prefixes the
 # vaultd serve and vault-agent run commands, to trace their syscalls.
 set -eu
@@ -16,6 +19,7 @@ W=$(mktemp -d /tmp/ov-m2.XXXXXX)
 VU=${OV_USER:-nobody}
 chmod 0711 "$W"
 PORT=17543
+LISTEN=127.0.0.1; [ -z "${SMOKE_AGENT_HOST:-}" ] || LISTEN=0.0.0.0
 cd "$W"
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 AGENT=
@@ -47,7 +51,7 @@ CPORT=$((PORT + 1))
 mkdir "$W/coll"
 cp "$W/out/ca.crt" "$W/out/collect.crt" "$W/out/collect.key" "$W/coll/"
 $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU $DEV > $W/collect.log 2>&1 < /dev/null &"
-$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $WRAP $B/vaultd serve -d $W/data -l $LISTEN:$PORT -u $VU -L 127.0.0.1:$CPORT -g $DEV > $W/serve.log 2>&1 < /dev/null &"
 sleep 2
 grep '^share' init.out | sed -n 1p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
 grep '^share' init.out | sed -n 2p | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal
@@ -111,7 +115,7 @@ if [ "${AGENT_ROOT:-0}" = 1 ]; then
     # As root: hardened, and on OpenBSD pledged/unveiled. The socket takes
     # the directory's group (BSD semantics; on Linux set it with setgid).
     chmod 2770 "$W/run"
-    $SUDO sh -c "nohup $WRAP $B/vault-agent -H $OPENVAULT_ADDR -N $OPENVAULT_NAME -c $OPENVAULT_CA -d $W/agent -s $W/run/agent.sock run > $W/agent.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $WRAP $B/vault-agent -H ${SMOKE_AGENT_HOST:-127.0.0.1}:$PORT -N $OPENVAULT_NAME -c $OPENVAULT_CA -d $W/agent -s $W/run/agent.sock run > $W/agent.log 2>&1 < /dev/null &"
     AGENT=
 else
     nohup $WRAP "$B/vault-agent" -d "$W/agent" -s "$W/run/agent.sock" run -D > agent.log 2>&1 < /dev/null &
