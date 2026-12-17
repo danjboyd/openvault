@@ -1010,6 +1010,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "openvault-vault-exec"
+version = "0.0.1"
+dependencies = [
+ "openvault-client",
+ "zeroize",
+]
+
+[[package]]
 name = "openvault-vaultctl"
 version = "0.0.1"
 dependencies = [

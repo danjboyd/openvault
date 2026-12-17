@@ -1,0 +1,20 @@
+[package]
+name = "openvault-vault-exec"
+description = "vault-exec: start a program with secrets from the local vault-agent in its environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vault-exec"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+openvault-client = { path = "../client" }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
