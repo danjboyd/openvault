@@ -19,6 +19,11 @@
 # never reused. What was sent is listed in DATADIR/backup/.uploaded; a
 # failed upload is tried again on the next run. Exit 1 if any failed.
 set -eu
+# cron's PATH leaves out /usr/local/bin, where OpenBSD's curl package
+# installs: without this every cron run failed with "curl: not found".
+PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+command -v curl >/dev/null || { echo "openvault-backup-upload: curl not installed" >&2; exit 1; }
 data=/var/openvault
 urlfile=/etc/openvault/backup-url
 prefix=$(hostname -s 2>/dev/null || hostname)

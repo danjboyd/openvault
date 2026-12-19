@@ -50,6 +50,11 @@ sleep 1   # a new second: a new object name
 run | tee out; grep -q "1 sent" out || fail "not retried"
 cmp -s "$(find "$W/bucket/vault1" -name '*-44.ovb')" "$W/data/backup/00000000000000000044.ovb" || fail "44 differs"
 
+echo "--- a cron-like PATH without curl's directory still uploads"
+head -c 2000 /dev/urandom > "$W/data/backup/00000000000000000045.ovb"
+env PATH=/nonexistent /bin/sh "$up" -d "$W/data" -u "$W/url" -p vault1 | tee out
+grep -q "1 sent" out || fail "the uploader depended on the caller's PATH"
+
 echo "--- a URL file others can read is refused"
 chmod 0644 "$W/url"
 if run > out 2>&1; then fail "a world-readable URL file was used"; fi
