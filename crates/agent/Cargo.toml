@@ -26,12 +26,18 @@ openvault-crypto = { path = "../crypto" }
 openvault-memlock = { path = "../memlock" }
 openvault-proto = { path = "../proto" }
 openvault-sandbox = { path = "../sandbox" }
-openvault-platform-tpm = { path = "../platform-tpm" }
+openvault-platform-tpm = { path = "../platform-tpm", default-features = false }
 # Interim: TLS configuration, frame reading and hex helpers are shared with
 # vaultd until they move to a small common crate.
 openvault-vaultd = { path = "../vaultd" }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[features]
+# TPM 2.0 key back end on Linux (links libtss2). Build with
+# --no-default-features for a tier-T3-only agent.
+default = ["tpm"]
+tpm = ["openvault-platform-tpm/tss"]
 
 [target.'cfg(windows)'.dependencies]
 openvault-platform-win = { path = "../platform-win" }

@@ -107,9 +107,13 @@ man vault-agent 8 "$a"
 man vaultclient 3 "$a"
 doc openvault-agent "$a"
 # The TCTI loader opens the device TCTI at run time (/dev/tpmrm0): a
-# dependency readelf can't see.
-tcti=$(dep libtss2-tcti-device.so.0)
-control openvault-agent "$a" "$(shlibdeps "$rel/vault-agent" "$rel/libvaultclient.so"), $tcti, adduser" \
+# dependency readelf can't see. An agent built without the TPM back end
+# (--no-default-features: tier T3 only) links no libtss2 and needs none.
+tcti=
+if readelf -d "$rel/vault-agent" | grep -q 'NEEDED.*libtss2'; then
+	tcti=", $(dep libtss2-tcti-device.so.0)"
+fi
+control openvault-agent "$a" "$(shlibdeps "$rel/vault-agent" "$rel/libvaultclient.so")$tcti, adduser" \
     "OpenVault host agent and client library" \
     "vault-agent fetches secrets from an OpenVault server for the" \
     "applications on this host, caches them in locked memory, and serves" \

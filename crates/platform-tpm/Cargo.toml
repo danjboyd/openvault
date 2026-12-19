@@ -17,7 +17,13 @@ workspace = true
 # The spec names tss-esapi for the Linux agent (§ Platform key back ends).
 # Linux only: OpenBSD has no TPM stack, and the vault never links this.
 [target.'cfg(target_os = "linux")'.dependencies]
-tss-esapi = { version = "7.7.0", default-features = false }
+tss-esapi = { version = "7.7.0", default-features = false, optional = true }
+
+[features]
+# The TPM 2.0 back end (links libtss2). Off for a tier-T3-only agent that
+# has to run where the tss2 libraries or a new enough glibc are missing.
+default = ["tss"]
+tss = ["dep:tss-esapi"]
 
 [dependencies]
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }

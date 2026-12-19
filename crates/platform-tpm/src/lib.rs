@@ -198,23 +198,23 @@ pub fn ecdsa_der(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "tss"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "tss"))]
 pub use linux::Tpm;
 
 /// Stand-in so the agent builds where there is no TPM back end. It can't
 /// be constructed ([`Tpm::open`] always fails), so its other methods are
 /// unreachable.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "tss")))]
 #[derive(Debug)]
 pub struct Tpm(Never);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "tss")))]
 #[derive(Debug)]
 enum Never {}
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "tss")))]
 #[allow(clippy::missing_errors_doc, clippy::unused_self, reason = "stub")]
 impl Tpm {
     /// Always [`Error::Unsupported`].
