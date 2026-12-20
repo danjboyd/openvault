@@ -29,7 +29,7 @@ echo partial > "$W/data/backup/00000000000000000043.ovb.tmp"
 run() { sh "$up" -d "$W/data" -u "$W/url" -p vault1; }
 
 echo "--- two bundles sent, the half-written one not"
-run | tee out; grep -q "2 sent" out || fail "not 2 sent"
+run | tee "$W/out"; grep -q "2 sent" "$W/out" || fail "not 2 sent"
 [ "$(find "$W/bucket/vault1" -type f | wc -l)" -eq 2 ] || fail "bucket doesn't hold 2"
 for c in 41 42; do
     o=$(find "$W/bucket/vault1" -name "*-$c.ovb")
@@ -38,28 +38,28 @@ for c in 41 42; do
 done
 
 echo "--- run again: nothing sent"
-run | tee out; grep -q "0 sent" out || fail "sent again"
+run | tee "$W/out"; grep -q "0 sent" "$W/out" || fail "sent again"
 
 echo "--- the bucket refuses: failed, kept for next run"
 head -c 4000 /dev/urandom > "$W/data/backup/00000000000000000044.ovb"
 touch "$W/bucket/.fail"
-if run > out 2>&1; then cat out; fail "a refused upload passed"; fi
-grep -q "44.ovb failed" out || { cat out; fail "no failure reported"; }
+if run > "$W/out" 2>&1; then cat "$W/out"; fail "a refused upload passed"; fi
+grep -q "44.ovb failed" "$W/out" || { cat "$W/out"; fail "no failure reported"; }
 rm "$W/bucket/.fail"
 sleep 1   # a new second: a new object name
-run | tee out; grep -q "1 sent" out || fail "not retried"
+run | tee "$W/out"; grep -q "1 sent" "$W/out" || fail "not retried"
 cmp -s "$(find "$W/bucket/vault1" -name '*-44.ovb')" "$W/data/backup/00000000000000000044.ovb" || fail "44 differs"
 
 echo "--- a cron-like PATH without curl's directory still uploads"
 head -c 2000 /dev/urandom > "$W/data/backup/00000000000000000045.ovb"
-env PATH=/nonexistent /bin/sh "$up" -d "$W/data" -u "$W/url" -p vault1 | tee out
-grep -q "1 sent" out || fail "the uploader depended on the caller's PATH"
+env PATH=/nonexistent /bin/sh "$up" -d "$W/data" -u "$W/url" -p vault1 | tee "$W/out"
+grep -q "1 sent" "$W/out" || fail "the uploader depended on the caller's PATH"
 
 echo "--- a URL file others can read is refused"
 chmod 0644 "$W/url"
-if run > out 2>&1; then fail "a world-readable URL file was used"; fi
-grep -q "owner only" out || { cat out; fail "wrong refusal"; }
+if run > "$W/out" 2>&1; then fail "a world-readable URL file was used"; fi
+grep -q "owner only" "$W/out" || { cat "$W/out"; fail "wrong refusal"; }
 chmod 0600 "$W/url"
 echo "https://example.org/not-a-par" > "$W/url"
-if run > out 2>&1; then fail "a URL not ending in /o/ was used"; fi
+if run > "$W/out" 2>&1; then fail "a URL not ending in /o/ was used"; fi
 echo "m9-upload: PASS"
