@@ -1,8 +1,11 @@
 # macOS packaging plan (M7 follow-up)
 
-Level 1 below is built: `packaging/macos` (2026-12-21). Its logic is
-tested on Linux with stand-ins for the macOS tools
-(`tools/macos-pkg/run.sh`); a full install on a Mac hasn't been run yet.
+Level 1 below is built: `packaging/macos` (2026-12-21). CI tests its
+logic on Linux with stand-ins for the macOS tools
+(`tools/macos-pkg/run.sh`), and builds, installs, updates and removes it
+on a macOS 15 runner (`tools/macos-pkg/on-mac.sh`). A runner can't
+enroll, so the packaged agent hasn't yet served a secret as
+`_vaultagent`; the drill on the test Mac did, as `nobody`.
 Levels 2 and 3 are plan only.
 
 Nothing here is bought or signed up for. It says what a Mac install
