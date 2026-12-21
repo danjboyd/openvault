@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.openvault.vault-agent</string>
+  <!-- install.sh fills in @ADDR@ and @NAME@. The agent starts as root,
+       opens the Secure Enclave helper and the socket, then drops to -u. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/openvault/vault-agent</string>
+    <string>-H</string><string>@ADDR@</string>
+    <string>-N</string><string>@NAME@</string>
+    <string>-c</string><string>/var/db/openvault-agent/ca.crt</string>
+    <string>-d</string><string>/var/db/openvault-agent/state</string>
+    <string>-g</string><string>vault-clients</string>
+    <string>-u</string><string>_vaultagent</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <!-- The agent stops if its helper ends; launchd starts both again. -->
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/var/log/vault-agent.log</string>
+  <key>StandardErrorPath</key><string>/var/log/vault-agent.log</string>
+</dict>
+</plist>

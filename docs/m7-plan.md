@@ -156,8 +156,10 @@ Still open:
   opened a new helper (the old one ended with its pipe) and served.
   Then everything was removed from the Mac, build tree included. The in-process group check still
   can't be reached while the socket's mode already refuses outsiders.
-- **Packaging:** a launchd plist and install script, signing and
-  notarization (stretch plan; docs/macos-packaging-plan.md). The agent
+- **Packaging:** the launchd job, install and uninstall scripts are in
+  `packaging/macos` (2026-12-21), tested on Linux with stand-ins for the
+  macOS tools; a full install on a Mac is still to be run. Developer ID
+  signing and notarization wait (docs/macos-packaging-plan.md). The agent
   now recreates `/var/run/vault-agent` itself at startup (macOS empties
   `/var/run` at boot). Run on the test Mac 2026-12-15 under launchd:
   started with the directory absent, and again after `bootout`, removing

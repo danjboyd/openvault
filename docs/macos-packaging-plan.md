@@ -1,4 +1,9 @@
-# macOS packaging plan (M7 follow-up; plan only)
+# macOS packaging plan (M7 follow-up)
+
+Level 1 below is built: `packaging/macos` (2026-12-21). Its logic is
+tested on Linux with stand-ins for the macOS tools
+(`tools/macos-pkg/run.sh`); a full install on a Mac hasn't been run yet.
+Levels 2 and 3 are plan only.
 
 Nothing here is bought or signed up for. It says what a Mac install
 needs, what works without an Apple Developer account, and what one
@@ -16,8 +21,8 @@ would add.
 | `/var/run/vault-agent/` | the socket's directory (recreated at boot by the job) | root:vault-clients 0750 |
 | group `vault-clients` | apps that may fetch | `dseditgroup -o create` |
 
-The job runs `vault-agent ... -e /usr/local/libexec/openvault/vault-se-helper
--g vault-clients run`, with `KeepAlive` on and `RunAtLoad`. Enrollment
+The job runs `vault-agent ... -g vault-clients -u _vaultagent run` (the
+state directory names the helper), with `KeepAlive` on and `RunAtLoad`. Enrollment
 is a one-time `vault-agent ... enroll ID` as root (the code on stdin),
 as in `tools/m7-mac`. A second, Mac-specific step: `/var/run` is
 emptied at boot; the agent recreates `/var/run/vault-agent` with that
@@ -61,7 +66,7 @@ can wait until one turns up.
 
 ## Recommendation
 
-Level 1 now: an install script (`packaging/macos/install.sh`), the
+Level 1 (built): an install script (`packaging/macos/install.sh`), the
 plist, and the uninstall steps, all as the drill already did them, with
 a signify-signed tarball like the other platforms once Dan's release
 key exists. Revisit level 3 only when one of these happens: an MDM
@@ -73,10 +78,9 @@ an ask then, not before.
 ## Before packaging, from the M7 report
 
 - The privilege split (N74): the agent drops to `_vaultagent` once the
-  Secure Enclave helper (root) and the socket are open. The package
-  must create that user (a hidden role account with no shell or home,
-  e.g. `dscl . -create /Users/_vaultagent` with a free UID below 500)
-  and the job needs `KeepAlive`: the agent stops if its helper exits.
+  Secure Enclave helper (root) and the socket are open. `install.sh`
+  creates that user (hidden, no shell or home, on an ID from 301 to 450
+  that no user or group has), and the job has `KeepAlive`: the agent stops if its helper exits.
 - Recreating `/var/run/vault-agent` at boot (above): the agent now
   makes it itself before binding (root:vault-clients 0750), so the job
   needs no wrapper; checked on the test Mac 2026-12-15 (docs/m7-plan.md).
