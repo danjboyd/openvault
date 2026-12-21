@@ -1,0 +1,29 @@
+name: macOS install scripts
+# packaging/macos: the scripts' logic on Linux with stand-ins, then a real
+# build, install, update and uninstall on a Mac runner.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  logic:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: allow user namespaces for the throwaway root
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sh tools/macos-pkg/run.sh
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: build and sign (ad hoc)
+        run: sh packaging/macos/build.sh "$RUNNER_TEMP/out"
+      - name: who owns /usr/local on this runner
+        run: ls -ldn /usr/local /usr/local/lib /usr/local/include /usr/local/libexec || true
+      - name: install, update, uninstall
+        run: sh tools/macos-pkg/on-mac.sh "$RUNNER_TEMP/out"

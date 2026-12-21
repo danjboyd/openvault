@@ -1,0 +1,19 @@
+name: T3-only agent
+# vault-agent built without the TPM back end (--no-default-features) must
+# build, link no libtss2 and pass its tests on a runner with no tss2
+# development packages installed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  agent-t3:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: T3-only agent build and tests
+        run: sh tools/t3-agent/run.sh
