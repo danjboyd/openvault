@@ -44,6 +44,26 @@ mkroot 1 4294967297 1; sh "$exp" -d "$W/d" -o "$W/m.prom"
 [ "$(metric openvault_root_counter)" = 4294967297 ] || fail "counter above 2^32"
 ok "a counter above 2^32"
 
+# OpenBSD's od zero-pads -tu1 ("000 013"): a shell would read 013 as
+# octal and 008 as an error. A copy of the exporter runs with an od that
+# pads the same way, on bytes 8, 9 and 13.
+mkdir "$W/obsd"
+realod=$(command -v od)
+cat > "$W/obsd/od" <<EOF
+#!/bin/sh
+"$realod" "\$@" | awk '{ s = ""; for (i = 1; i <= NF; i++) s = s sprintf("%16s", sprintf("%03d", \$i)); print s }'
+EOF
+chmod +x "$W/obsd/od"
+sed "s|^PATH=|PATH=$W/obsd:|" "$exp" > "$W/obsd/root-metrics.sh"
+[ "$(PATH=$W/obsd:$PATH od -An -tu1 -N 2 "$W/d/root" | tr -s ' ')" = " 000 001" ] || fail "the stand-in od"
+mkroot 2313 526605 134744072 # 0x0909, 0x08090d, 0x08080808
+sh "$W/obsd/root-metrics.sh" -d "$W/d" -o "$W/m.prom"
+[ "$(metric openvault_root_ok)" = 1 ] || fail "zero-padded od: not ok"
+[ "$(metric openvault_root_counter)" = 526605 ] || fail "zero-padded od: counter"
+[ "$(metric openvault_root_tree_size)" = 2313 ] || fail "zero-padded od: tree"
+[ "$(metric openvault_root_signed_timestamp_seconds)" = 134744072 ] || fail "zero-padded od: time"
+ok "zero-padded od output (OpenBSD) with bytes 8, 9 and 13"
+
 for case in "short:0 0 0 1 -1" "long:0 0 0 1 1" "format 2:0 0 0 2 0"; do
     what=${case%%:*}; set -- ${case#*:}
     mkroot "$@"; sh "$exp" -d "$W/d" -o "$W/m.prom"
