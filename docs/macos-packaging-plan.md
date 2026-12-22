@@ -57,7 +57,7 @@ can wait until one turns up.
    installed with `sudo installer -pkg FILE -target /`). Only useful if
    it is copied, not downloaded.
 3. **Developer ID signed and notarized (needs the Apple Developer
-   Program, about $99 a year, in Dan's name or the company's).**
+   Program, about $99 a year, in Daniel's name or the company's).**
    A "Developer ID Application" certificate signs the binaries with
    the hardened runtime and a secure timestamp; a "Developer ID
    Installer" certificate signs the `.pkg`; `xcrun notarytool submit
@@ -71,11 +71,11 @@ can wait until one turns up.
 
 Level 1 (built): an install script (`packaging/macos/install.sh`), the
 plist, and the uninstall steps, all as the drill already did them, with
-a signify-signed tarball like the other platforms once Dan's release
+a signify-signed tarball like the other platforms once Daniel's release
 key exists. Revisit level 3 only when one of these happens: an MDM
 (which would also lift Macs from T3 to T1), Macs installed by people
 other than an admin, or a request to distribute outside the company.
-It needs Dan's decision and a yearly fee, so it would come to him as
+It needs Daniel's decision and a yearly fee, so it would come to him as
 an ask then, not before.
 
 ## Before packaging, from the M7 report

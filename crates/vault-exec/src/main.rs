@@ -67,6 +67,11 @@ fn parse(args: Vec<OsString>) -> Result<Plan, String> {
                     {
                         return Err(format!("bad variable name: {var}"));
                     }
+                    // A second -e for the same variable would silently win:
+                    // the program would get a credential nobody meant.
+                    if vars.iter().any(|(v, _)| v == var) {
+                        return Err(format!("{var} is given twice"));
+                    }
                     vars.push((var.to_owned(), name.to_owned()));
                     next = it.next();
                 } else if a == "--" {
@@ -101,20 +106,24 @@ fn status(e: &vault_client::Error) -> u8 {
     }
 }
 
+/// A secret's bytes as an environment value: one trailing line break
+/// (`\n`, `\r\n` or `\r`) dropped; NUL and non-UTF-8 refused. The error
+/// names the problem, never the bytes.
+fn env_text(b: &[u8]) -> Result<Zeroizing<String>, &'static str> {
+    let b = b.strip_suffix(b"\n").unwrap_or(b);
+    let b = b.strip_suffix(b"\r").unwrap_or(b);
+    if b.contains(&0) {
+        return Err("contains a NUL byte");
+    }
+    std::str::from_utf8(b)
+        .map(|t| Zeroizing::new(t.to_owned()))
+        .map_err(|_| "is not UTF-8")
+}
+
 /// Fetch one secret as an environment value.
 fn value(name: &str) -> Result<Zeroizing<String>, (u8, String)> {
     let s = vault_client::fetch(name).map_err(|e| (status(&e), format!("{name}: {e}")))?;
-    let v = s.expose(|b| {
-        let b = b.strip_suffix(b"\n").unwrap_or(b);
-        let b = b.strip_suffix(b"\r").unwrap_or(b);
-        if b.contains(&0) {
-            return Err("contains a NUL byte");
-        }
-        std::str::from_utf8(b)
-            .map(|t| Zeroizing::new(t.to_owned()))
-            .map_err(|_| "is not UTF-8")
-    });
-    v.map_err(|why| {
+    s.expose(env_text).map_err(|why| {
         (
             1,
             format!("{name}: the value {why}, so it can't be an environment variable"),
@@ -198,8 +207,65 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plan, parse};
+    use super::{Plan, env_text, parse, status};
     use std::ffi::OsString;
+    use vault_client::Error;
+
+    #[test]
+    fn values_lose_one_line_break_only() {
+        for (raw, want) in [
+            (&b"tok"[..], "tok"),
+            (b"tok\n", "tok"),
+            (b"tok\r\n", "tok"),
+            (b"tok\r", "tok"),
+            (b"tok\n\n", "tok\n"),
+            (b" tok \n", " tok "),
+            (b"\n", ""),
+            (b"", ""),
+            ("é€".as_bytes(), "é€"),
+        ] {
+            assert_eq!(
+                env_text(raw).as_deref().map(String::as_str),
+                Ok(want),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_that_cannot_be_variables_are_refused_without_echo() {
+        for raw in [
+            &b"to\0k"[..],
+            b"\0",
+            b"tok\0\n",
+            b"\xff\xfeSEKRIT",
+            b"SEKRIT\xc3",
+        ] {
+            let e = env_text(raw).unwrap_err();
+            assert!(!e.contains("SEKRIT") && !e.contains("tok"), "{e}");
+        }
+    }
+
+    #[test]
+    fn exit_status_is_the_vault_code_or_one() {
+        for c in 2..=7u16 {
+            assert_eq!(u16::from(status(&Error::Refused(c))), c);
+        }
+        for c in [0u16, 1, 8, 10, 11, 255, 256, 999] {
+            assert_eq!(status(&Error::Refused(c)), 1, "{c}");
+        }
+        assert_eq!(status(&Error::Protocol), 1);
+        assert_eq!(status(&Error::BadName), 1);
+    }
+
+    #[test]
+    fn a_variable_given_twice_is_refused() {
+        assert!(p(&["-e", "T=a", "-e", "T=b", "x"]).is_err());
+        assert!(
+            p(&["-e", "T=a", "-e", "U=a", "x"]).is_ok(),
+            "one secret, two names is fine"
+        );
+    }
 
     fn p(a: &[&str]) -> Result<Plan, String> {
         parse(a.iter().map(OsString::from).collect())

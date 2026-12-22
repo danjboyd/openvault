@@ -1,0 +1,21 @@
+name: Packaging scripts
+# packaging/release: sign and verify with a throwaway key, tampering refused.
+# packaging/root-metrics.sh: the standby-freshness exporter on synthetic roots.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  release-sign:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y --no-install-recommends signify-openbsd
+      - run: sh tools/release-sign/run.sh
+  root-metrics:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh tools/root-metrics/run.sh

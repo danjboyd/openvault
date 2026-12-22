@@ -34,4 +34,6 @@ Status 2026-12-11. Done tonight:
 7. **Off-host backups** (N63): done. Uploader, local drill, and one real
    upload to the bucket from the OpenBSD VM; devops locks the 90-day
    retention. The timer is switched on with the production hosts.
-8. **Release signing** with signify(1), a key the owner holds.
+8. **Release signing** with signify(1), a key the owner holds. Scripts
+   and drill done (`packaging/release/`, `tools/release-sign`); the owner
+   still makes the key and commits its public half.
