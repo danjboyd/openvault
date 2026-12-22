@@ -22,3 +22,16 @@ install script prints, and `pkg_add curl`. The OpenBSD port installs it
 too and depends on curl (added after 0.0.1p0, whose package lacked both;
 not yet built). Drill: `sh tools/m9-upload/run.sh`.
 
+## Standby freshness
+
+`root-metrics.sh` writes this node's committed root (counter, tree size,
+signing time) as Prometheus textfile metrics. It is read-only and needs
+no vault login, so it runs from a root crontab every minute on the
+primary and on the standby. An alert compares the two counters: a
+standby whose counter trails the primary's for some minutes would lose
+writes at a failover. Drill: `sh tools/root-metrics/run.sh [target/release]`.
+
+## Release signing
+
+See `release/README.md`.
+

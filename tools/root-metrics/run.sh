@@ -1,0 +1,67 @@
+#!/bin/sh
+# Drill for packaging/root-metrics.sh. Synthetic root files: a good one
+# reads back its fields; a missing, short, long or wrong-format file
+# gives openvault_root_ok 0. With a target/release dir, also a real root
+# from a throwaway `vaultd init` (synthetic shares, discarded).
+#   sh tools/root-metrics/run.sh [target/release]
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+B=${1:-}
+exp=$here/../../packaging/root-metrics.sh
+W=$(mktemp -d "${TMPDIR:-/tmp}/ov-rootm.XXXXXX")
+SUDO=doas; command -v doas >/dev/null || SUDO=sudo
+trap '$SUDO rm -rf "$W" 2>/dev/null || rm -rf "$W"' EXIT
+n=0
+ok() { n=$((n + 1)); echo "ok $n: $*"; }
+fail() { echo "FAIL: $*" >&2; cat "$W/m.prom" >&2 2>/dev/null || true; exit 1; }
+metric() { sed -n "s/^$1 //p" "$W/m.prom"; }
+u64() { # big-endian bytes of $1 as octal escapes
+    v=$1 s=
+    for _ in 1 2 3 4 5 6 7 8; do s="\\$(printf %03o $((v % 256)))$s"; v=$((v / 256)); done
+    printf "$s"
+}
+mkroot() { # tree counter time [format] [extra bytes]
+    {
+        printf '\000\00'"${4:-1}"
+        u64 "$1"; head -c 32 /dev/zero; u64 "$2"; u64 "$3"
+        head -c $((3373 + ${5:-0})) /dev/zero
+    } > "$W/d/root"
+}
+mkdir "$W/d"
+
+mkroot 1234 987654321 1797969000
+sh "$exp" -d "$W/d" -o "$W/m.prom"
+[ "$(metric openvault_root_ok)" = 1 ] || fail "good root not ok"
+[ "$(metric openvault_root_counter)" = 987654321 ] || fail counter
+[ "$(metric openvault_root_tree_size)" = 1234 ] || fail tree
+[ "$(metric openvault_root_signed_timestamp_seconds)" = 1797969000 ] || fail time
+t=$(metric openvault_root_metrics_timestamp_seconds); now=$(date +%s)
+[ $((now - t)) -le 5 ] || fail "run time"
+[ ! -e "$W/m.prom.tmp" ] || fail "tmp left behind"
+ok "a good root reads back counter, tree size and time"
+
+mkroot 1 4294967297 1; sh "$exp" -d "$W/d" -o "$W/m.prom"
+[ "$(metric openvault_root_counter)" = 4294967297 ] || fail "counter above 2^32"
+ok "a counter above 2^32"
+
+for case in "short:0 0 0 1 -1" "long:0 0 0 1 1" "format 2:0 0 0 2 0"; do
+    what=${case%%:*}; set -- ${case#*:}
+    mkroot "$@"; sh "$exp" -d "$W/d" -o "$W/m.prom"
+    [ "$(metric openvault_root_ok)" = 0 ] && [ "$(metric openvault_root_counter)" = 0 ] || fail "$what accepted"
+    ok "a $what root gives ok 0"
+done
+rm "$W/d/root"; sh "$exp" -d "$W/d" -o "$W/m.prom"
+[ "$(metric openvault_root_ok)" = 0 ] || fail "missing accepted"
+ok "a missing root gives ok 0"
+
+if [ -n "$B" ]; then
+    B=$(cd "$B" && pwd)
+    mkdir "$W/v"; chmod 0711 "$W"
+    $SUDO "$B/vaultd" init -d "$W/v" -k 2 -n 3 -s a,b,c > /dev/null 2>&1 || fail "vaultd init"
+    $SUDO sh "$exp" -d "$W/v" -o "$W/m.prom"
+    [ "$(metric openvault_root_ok)" = 1 ] || fail "real root not ok"
+    s=$(metric openvault_root_signed_timestamp_seconds); now=$(date +%s)
+    [ $((now - s)) -le 60 ] || fail "real root time $s"
+    ok "a real root from vaultd init parses (counter $(metric openvault_root_counter), tree $(metric openvault_root_tree_size))"
+fi
+echo "root-metrics: PASS ($n checks)"
