@@ -34,11 +34,19 @@ while getopts d:o: o; do
 done
 [ -n "$out" ] || { echo "usage: openvault-root-metrics [-d DATADIR] -o FILE.prom" >&2; exit 2; }
 
+# Bytes $3 of file $1 from offset $2, as decimal numbers one per word.
+# od's own spacing and padding differ: OpenBSD prints "000 013", and a
+# shell would read 013 as octal and 008 as an error. awk's +0 reads each
+# word as decimal.
+bytes() {
+    od -An -v -tu1 -j "$2" -N "$3" "$1" | awk '{ for (i = 1; i <= NF; i++) printf "%d ", $i + 0 }'
+}
+
 # Bytes off..off+7 of $1 as a big-endian unsigned number (fits: counters
 # and times are far below 2^63).
 be64() {
     # shellcheck disable=SC2046
-    set -- $(od -An -v -tu1 -j "$2" -N 8 "$1")
+    set -- $(bytes "$1" "$2" 8)
     [ $# = 8 ] || return 1
     v=0
     for b in "$@"; do v=$((v * 256 + b)); done
@@ -49,7 +57,7 @@ root=$dir/root
 encoded_len=3431 # BODY_LEN 58 + Ed25519 64 + ML-DSA-65 3309
 ok=0 counter=0 tree=0 signed=0
 if [ -f "$root" ] && [ "$(wc -c < "$root" | tr -d ' ')" = "$encoded_len" ] &&
-    [ "$(od -An -tu1 -N 2 "$root" | tr -s ' ' | sed 's/^ //;s/ $//')" = "0 1" ]; then
+    [ "$(bytes "$root" 0 2)" = "0 1 " ]; then
     if tree=$(be64 "$root" 2) && counter=$(be64 "$root" 42) && signed=$(be64 "$root" 50); then
         ok=1
     else
