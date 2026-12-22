@@ -1,0 +1,15 @@
+name: Release signing
+# packaging/release: sign and verify with a throwaway key; tampering refused.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  drill:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y --no-install-recommends signify-openbsd
+      - run: sh tools/release-sign/run.sh
