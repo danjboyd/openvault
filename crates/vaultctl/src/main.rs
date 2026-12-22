@@ -915,17 +915,27 @@ fn parse_tier(t: Option<&String>) -> Result<Tier, String> {
     }
 }
 
+/// Whether the fingerprint an admin typed (as `vault-agent enroll` printed
+/// it, colons and case optional) is the vault's short fingerprint. All 32
+/// hex digits must be typed: a prefix never matches.
+fn fingerprint_matches(typed: &str, short: &str) -> bool {
+    let strip = |s: &str| -> String {
+        s.trim()
+            .chars()
+            .filter(|ch| *ch != ':')
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let (want, have) = (strip(typed), strip(short));
+    want.len() == 32 && want == have
+}
+
 /// Approve a pending host, but only if its key fingerprint is the one the
 /// host's operator read out from `vault-agent enroll`. The signature also
 /// covers the hostname and tier typed here (not what the vault reports), so
 /// the keeper refuses if the enrollment was relabelled.
 fn approve(c: &Conn, id: &str, fp: &str, host: &str, tier: Tier) -> Result<(), String> {
     let id = vaultd::pki::parse_hex16(id).ok_or("bad enrollment ID")?;
-    let want: String = fp
-        .chars()
-        .filter(|ch| *ch != ':')
-        .collect::<String>()
-        .to_ascii_lowercase();
     let mut client = connect(c)?;
     let reply = client.call_checked(
         c,
@@ -939,11 +949,10 @@ fn approve(c: &Conn, id: &str, fp: &str, host: &str, tier: Tier) -> Result<(), S
         .iter()
         .find(|e| e.enrollment_id == id)
         .ok_or("no pending enrollment with that ID")?;
-    let have: String = vaultd::adminsig::short_fingerprint(&entry.key_fingerprint)
-        .chars()
-        .filter(|ch| *ch != ':')
-        .collect();
-    if want.len() < 32 || have != want {
+    if !fingerprint_matches(
+        fp,
+        &vaultd::adminsig::short_fingerprint(&entry.key_fingerprint),
+    ) {
         return Err(format!(
             "fingerprint mismatch: the vault has {} for {}; do not approve",
             vaultd::adminsig::short_fingerprint(&entry.key_fingerprint),
@@ -1002,5 +1011,115 @@ fn main() -> ExitCode {
             eprintln!("vaultctl: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::vault::ErrorCode;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn unhex_round_trips_and_refuses_junk() {
+        let bytes: Vec<u8> = (0u8..=255).collect();
+        let h = hex(&bytes);
+        assert_eq!(unhex(&h).as_deref().map(Vec::as_slice), Some(&bytes[..]));
+        assert_eq!(
+            unhex(" 0aFf\n").as_deref().map(Vec::as_slice),
+            Some(&[0x0a, 0xff][..])
+        );
+        assert_eq!(unhex("").as_deref().map(Vec::len), Some(0));
+        for bad in ["abc", "zz", "0g", "+1", "-1", "é0", "0 1"] {
+            assert!(unhex(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn simple_commands_take_no_extra_words() {
+        type Is = fn(&VaultMsg) -> bool;
+        let cases: [(&[&str], Is); 6] = [
+            (&["status"], |m| matches!(m, VaultMsg::AdminStatus(_))),
+            (&["pending"], |m| {
+                matches!(m, VaultMsg::AdminEnrollPending(_))
+            }),
+            (&["ops"], |m| matches!(m, VaultMsg::AdminOpsPending(_))),
+            (&["audit", "verify"], |m| {
+                matches!(m, VaultMsg::AdminAuditVerify(_))
+            }),
+            (&["backup", "now"], |m| {
+                matches!(m, VaultMsg::AdminBackupNow(_))
+            }),
+            (&["backup", "verify"], |m| {
+                matches!(m, VaultMsg::AdminBackupVerify(_))
+            }),
+        ];
+        for (w, is) in cases {
+            let m = simple(&args(w)).unwrap_or_else(|| panic!("{w:?}"));
+            assert!(is(&m), "{w:?}");
+            let mut more = w.to_vec();
+            more.push("x");
+            assert!(simple(&args(&more)).is_none(), "{more:?}");
+        }
+        for w in [&[][..], &["backup"], &["audit"], &["Status"], &["status "]] {
+            assert!(simple(&args(w)).is_none(), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn two_requests_never_share_an_id() {
+        let ids: std::collections::HashSet<[u8; 16]> = (0..64).map(|_| rid()).collect();
+        assert_eq!(ids.len(), 64);
+    }
+
+    #[test]
+    fn tiers() {
+        assert!(matches!(parse_tier(None), Ok(Tier::T3)));
+        for (t, want) in [("T1", Tier::T1), ("T2", Tier::T2), ("T3", Tier::T3)] {
+            assert_eq!(parse_tier(Some(&t.to_owned())).ok(), Some(want));
+        }
+        for bad in ["t1", "T0", "T4", "", " T1", "T1 "] {
+            assert!(parse_tier(Some(&bad.to_owned())).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_must_be_whole_and_equal() {
+        let fp = [0xabu8; 32];
+        let short = vaultd::adminsig::short_fingerprint(&fp);
+        assert!(fingerprint_matches(&short, &short));
+        assert!(fingerprint_matches(&short.to_ascii_uppercase(), &short));
+        assert!(fingerprint_matches(&short.replace(':', ""), &short));
+        assert!(fingerprint_matches(&format!(" {short}\n"), &short));
+        // A prefix, an empty string, one digit off, or extra digits: no.
+        assert!(!fingerprint_matches(&short[..short.len() - 1], &short));
+        assert!(!fingerprint_matches("", &short));
+        assert!(!fingerprint_matches(":::", ""));
+        let mut off = short.clone();
+        off.replace_range(0..1, "b");
+        assert!(!fingerprint_matches(&off, &short));
+        assert!(!fingerprint_matches(&format!("{short}00"), &short));
+        let other = vaultd::adminsig::short_fingerprint(&[0xacu8; 32]);
+        assert!(!fingerprint_matches(&other, &short));
+    }
+
+    #[test]
+    fn error_text_names_every_code() {
+        for n in 1..=11u16 {
+            let t = error_text(ErrorCode(n));
+            assert!(t.starts_with(&format!("vault error {n}: ")), "{t}");
+        }
+        assert_eq!(error_text(ErrorCode(999)), "vault error 999");
+        assert_eq!(error_text(ErrorCode(0)), "vault error 0");
+    }
+
+    #[test]
+    fn audit_verify_failure_is_an_error() {
+        assert!(show_audit(b"FAIL at 7: bad signature").is_err());
+        assert!(show_audit(b"ok: 3 entries").is_ok());
+        assert!(show_audit(b"").is_ok());
     }
 }

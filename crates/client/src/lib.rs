@@ -521,6 +521,163 @@ mod tests {
         assert!(!format!("{e} {e:?}").contains("SEK"));
     }
 
+    /// A fake agent that answers each request with the bytes `reply` makes
+    /// from its request ID, then hangs up after `n` requests.
+    fn serve_raw(
+        n: usize,
+        reply: impl Fn([u8; 16]) -> Vec<u8> + Send + 'static,
+    ) -> (PathBuf, std::thread::JoinHandle<usize>) {
+        let mut tag = [0u8; 8];
+        getrandom::fill(&mut tag).unwrap();
+        let path = std::env::temp_dir().join(format!("ovc-{}.sock", u64::from_be_bytes(tag)));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut served = 0usize;
+            for _ in 0..n {
+                let mut h = [0u8; HEADER_LEN];
+                if s.read_exact(&mut h).is_err() {
+                    break;
+                }
+                let (_, _, len) = frame::decode_header(&h).unwrap();
+                let mut body = vec![0u8; len];
+                s.read_exact(&mut body).unwrap();
+                s.write_all(&reply(body[..16].try_into().unwrap())).unwrap();
+                served = served.saturating_add(1);
+            }
+            served
+        });
+        (path, handle)
+    }
+
+    fn ok_frame(rid: [u8; 16], value: &[u8]) -> Vec<u8> {
+        LocalMsg::Ok(LocalOk {
+            request_id: rid,
+            version: 3,
+            value: SecretBytes::from_slice(value),
+        })
+        .encode_frame()
+        .unwrap()
+        .to_vec()
+    }
+
+    #[test]
+    fn a_reply_to_another_request_breaks_the_connection() {
+        // The agent answers with a different request ID: the client must
+        // refuse the reply and every later call on that connection, so a
+        // stale or crossed reply never reaches the caller as its secret.
+        let (p, t) = serve_raw(2, |mut rid| {
+            rid[0] ^= 1;
+            ok_frame(rid, b"not-yours")
+        });
+        let c = Client::connect(&p).unwrap();
+        assert_eq!(c.fetch("db/pw").unwrap_err(), Error::Protocol);
+        assert!(matches!(c.fetch("db/pw"), Err(Error::Agent(_))));
+        assert!(matches!(c.ping(), Err(Error::Agent(_))));
+        drop(c);
+        assert_eq!(t.join().unwrap(), 1, "nothing more was sent");
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn a_refusal_for_another_request_is_a_protocol_error() {
+        let (p, t) = serve_raw(1, |mut rid| {
+            rid[15] ^= 0x80;
+            LocalMsg::Err(LocalErr {
+                request_id: rid,
+                code: proto::vault::ErrorCode::DENIED,
+            })
+            .encode_frame()
+            .unwrap()
+            .to_vec()
+        });
+        let e = Client::connect(&p).unwrap().fetch("db/pw").unwrap_err();
+        t.join().unwrap();
+        std::fs::remove_file(p).unwrap();
+        assert_eq!(e, Error::Protocol);
+    }
+
+    #[test]
+    fn a_refusal_leaves_the_connection_usable() {
+        // DENIED is an answer, not a broken stream: the next fetch works.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (p, t) = serve_raw(2, move |rid| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                LocalMsg::Err(LocalErr {
+                    request_id: rid,
+                    code: proto::vault::ErrorCode::NOT_FOUND,
+                })
+                .encode_frame()
+                .unwrap()
+                .to_vec()
+            } else {
+                ok_frame(rid, b"v")
+            }
+        });
+        let c = Client::connect(&p).unwrap();
+        assert_eq!(
+            c.fetch("a").unwrap_err(),
+            Error::Refused(proto::vault::ErrorCode::NOT_FOUND.0)
+        );
+        assert!(c.fetch("a").unwrap().expose(|b| b == b"v"));
+        drop(c);
+        assert_eq!(t.join().unwrap(), 2);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn an_empty_secret_is_a_protocol_error() {
+        // The wire form of OK with a zero length: the agent never sends
+        // one, so a reply like it is not trusted.
+        let (p, t) = serve_raw(1, |rid| {
+            let mut f = ok_frame(rid, b"x");
+            let body_len = 28u32;
+            f[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&body_len.to_be_bytes());
+            f.truncate(HEADER_LEN + 28);
+            f[HEADER_LEN + 24..HEADER_LEN + 28].copy_from_slice(&0u32.to_be_bytes());
+            f
+        });
+        let e = Client::connect(&p).unwrap().fetch("db/pw").unwrap_err();
+        t.join().unwrap();
+        std::fs::remove_file(p).unwrap();
+        assert_eq!(e, Error::Protocol);
+    }
+
+    #[test]
+    fn a_bad_name_is_refused_before_anything_is_sent() {
+        let (p, t) = serve_raw(1, |rid| ok_frame(rid, b"x"));
+        let c = Client::connect(&p).unwrap();
+        for bad in ["", "/abs", "Upper", "a b", "a\0b", ".hidden"] {
+            assert_eq!(c.fetch(bad).unwrap_err(), Error::BadName, "{bad:?}");
+        }
+        // The connection is still good, and nothing was sent for the bad names.
+        assert!(c.fetch("ok/name").unwrap().expose(|b| b == b"x"));
+        drop(c);
+        assert_eq!(t.join().unwrap(), 1);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn ping_checks_the_request_id() {
+        let ping = |rid| {
+            LocalMsg::Ping(proto::local::LocalPing { request_id: rid })
+                .encode_frame()
+                .unwrap()
+                .to_vec()
+        };
+        let (p, t) = serve_raw(1, ping);
+        assert_eq!(Client::connect(&p).unwrap().ping(), Ok(()));
+        t.join().unwrap();
+        std::fs::remove_file(p).unwrap();
+        let (p, t) = serve_raw(1, move |mut rid| {
+            rid[3] ^= 4;
+            ping(rid)
+        });
+        assert_eq!(Client::connect(&p).unwrap().ping(), Err(Error::Protocol));
+        t.join().unwrap();
+        std::fs::remove_file(p).unwrap();
+    }
+
     #[test]
     fn clear_zeroes_in_place() {
         let mut s = Secret {
