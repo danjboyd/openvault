@@ -556,7 +556,9 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         _ => return Ok(None),
     };
     let mut client = connect(&c)?;
-    let reply = client.call_checked(&c, &req)?;
+    let reply = client
+        .call_checked(&c, &req)
+        .map_err(|e| older_vault(&req, e))?;
     show(reply).map(Some)
 }
 
@@ -592,6 +594,18 @@ fn audit_check(c: &Conn, log: &str) -> Result<(), String> {
         }
     );
     Ok(())
+}
+
+/// A vault older than 0.0.2 doesn't know `cancel` and hangs up: say so.
+fn older_vault(req: &VaultMsg, e: String) -> String {
+    if matches!(req, VaultMsg::AdminCancelOp(_)) && e.contains("end of file") {
+        format!(
+            "{e}: this vault is older than 0.0.2 and has no cancel; a second admin's \
+             approval, or the 24 h lapse, clears the operation"
+        )
+    } else {
+        e
+    }
 }
 
 /// Per requester: how many of the allowed pending operations they hold and
