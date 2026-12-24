@@ -70,7 +70,7 @@ verifying, with tests. Nothing in the protocol, vaultctl or the keeper calls it 
 
 ## Draft decision (for DECISIONS.md once Daniel agrees)
 
-**N77 (proposed). Admin signatures become hybrid.** Admin operations carry a P-256 signature (the hardware key,
+**N78 (proposed). Admin signatures become hybrid.** Admin operations carry a P-256 signature (the hardware key,
 N27) and an Ed25519+ML-DSA-65 dual signature, from a software key bound to the admin in the root-signed admins
 record. Both must verify. The post-quantum half signs the certificate's key ID and the message under
 `admin-pq/<label>`.
