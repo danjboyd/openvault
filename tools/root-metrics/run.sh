@@ -24,8 +24,8 @@ u64() { # big-endian bytes of $1 as octal escapes
 mkroot() { # tree counter time [format] [extra bytes]
     {
         printf '\000\00'"${4:-1}"
-        u64 "$1"; head -c 32 /dev/zero; u64 "$2"; u64 "$3"
-        head -c $((3373 + ${5:-0})) /dev/zero
+        u64 "$1"; dd if=/dev/zero bs=32 count=1 2>/dev/null; u64 "$2"; u64 "$3"
+        dd if=/dev/zero bs=$((3373 + ${5:-0})) count=1 2>/dev/null
     } > "$W/d/root"
 }
 mkdir "$W/d"

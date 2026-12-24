@@ -137,7 +137,7 @@ tick; as_bob V approve -y "$OP" >> "$LOG"; tock "bob: approve"
 
 note "== A3-5: the admin stores 3 made-up tokens (ask's read -rs form)"
 for a in acct-a acct-b acct-c; do
-    tok="tok-FAKE-$(head -c 30 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    tok="tok-FAKE-$(dd if=/dev/urandom bs=30 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
     printf '%s' "$tok" > "want.$a"
     tick; dan_put "app/$a/token" "$tok" > put.out; tock "alice: put $a"
     [ "$(cat put.out)" = ok ] || fail "put printed: $(cat put.out)"

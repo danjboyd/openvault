@@ -68,7 +68,7 @@ export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/o
 unseal "$W/out/keeper.pub" 1 2 3
 umask 077
 for n in db/password api/token smtp/password; do
-    v=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    v=$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
     printf '%s' "$v" > "want.$(echo $n | tr / _)"
     printf '%s' "$v" | "$B/vaultctl" put "$n"
 done
