@@ -9,6 +9,8 @@
 #   3. Pointed at the standby's address but still naming the old primary,
 #      TLS refuses: the server name must change too (docs/runbooks/standby.md).
 #   4. Revoked, the host loses its cached copies and can't reconnect.
+#   5. Given both nodes (-H primary,standby -N name1,name2), the running
+#      agent moves to the promoted standby by itself: no repoint, no restart.
 #   sh tools/failover-agent/run.sh target/release
 # Needs sudo or doas (vaultd as root, for memory locking) and a C compiler.
 set -eu
@@ -107,7 +109,8 @@ ID=$(awk '$1=="id"{print $2}' enroll.out)
 awk '$1=="code"{print $2}' enroll.out | "$B/vault-agent" -H 127.0.0.1:$PORT -N localhost -c "$W/out/ca.crt" -d "$W/agent" enroll "$ID" > ae.out
 "$B/vaultctl" enroll approve "$ID" "$(awk '/^key fingerprint:/{print $3}' ae.out)" web01 T3 >/dev/null
 mkdir -p run
-start_agent 127.0.0.1:$PORT localhost
+# Both nodes, primary first: the agent finds whichever serves (item 5).
+start_agent 127.0.0.1:$PORT,127.0.0.1:$SPORT localhost,127.0.0.1
 export OPENVAULT_AGENT_SOCKET=$W/run/agent.sock
 ./fetch app/key | tee f1.out
 grep -q "len=3" f1.out || fail "first fetch"
@@ -134,6 +137,16 @@ as_bob "$B/vaultctl" promote >/dev/null
 t1=$(date +%s)
 echo "   promoted $((t1 - t0)) s after the kill (machine time; people take longer)"
 printf 'two' | "$B/vaultctl" put app/new >/dev/null
+
+echo "== 5. the same agent, never restarted, given both nodes"
+t2=$(date +%s); ok=
+for _ in $(seq 1 90); do
+    if ./fetch app/new > f9.out 2>&1; then ok=1; break; fi
+    sleep 1
+done
+[ -n "$ok" ] || fail "the agent didn't move to the promoted standby by itself: $(tail -1 f9.out)"
+grep -q "len=3" f9.out || fail "wrong value from the promoted standby"
+echo "   served by the promoted standby $(( $(date +%s) - t2 )) s after promotion, with no repoint or restart"
 
 echo "== 3. the agent at the standby's address, still naming the old primary"
 stop_agent

@@ -254,6 +254,7 @@ fn scenario(se_helper: Option<&Path>) {
         addr: addr.to_string(),
         name: "vault.test".into(),
         ca_der: ca_der.clone(),
+        ..Server::default()
     };
     let state_dir = dir.join("agent-state");
     let ident = match se_helper {

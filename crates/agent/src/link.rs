@@ -17,7 +17,7 @@ use rustls::{ClientConnection, StreamOwned};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use vaultd::tls::{self, Client};
@@ -31,7 +31,16 @@ const POLL: Duration = Duration::from_millis(20);
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Where the vault is and how to recognise it.
-#[derive(Debug, Clone)]
+///
+/// `addr` and `name` are the primary. `alternates` are further nodes (a
+/// standby), each with its own address and certificate name, all under the
+/// same pinned CA. Enrollment and renewal try the node that last served
+/// first, then the others in order, and move on only when a node can't
+/// serve: unreachable, a TLS failure, or `UNAVAILABLE` or `SEALED` (an
+/// unpromoted standby answers `UNAVAILABLE`). Any other answer, such as
+/// `REVOKED` or `NEEDS_APPROVAL`, is the vault's and is final. The
+/// long-lived connection goes to the node that just renewed.
+#[derive(Debug, Clone, Default)]
 pub struct Server {
     /// `host:port`.
     pub addr: String,
@@ -39,21 +48,78 @@ pub struct Server {
     pub name: String,
     /// The internal CA certificate (DER), pinned.
     pub ca_der: Vec<u8>,
+    /// Further nodes, as (`host:port`, certificate name), in order.
+    pub alternates: Vec<(String, String)>,
+    /// The node that last served: 0 is `addr`, then `alternates`. Shared by
+    /// clones.
+    pub current: Arc<AtomicUsize>,
+}
+
+/// Whether `e` means "this node can't serve now, try another".
+fn try_next(e: &AgentError) -> bool {
+    match e {
+        AgentError::Unreachable(_) | AgentError::Tls(_) => true,
+        AgentError::Refused(c) => *c == ErrorCode::UNAVAILABLE || *c == ErrorCode::SEALED,
+        _ => false,
+    }
 }
 
 impl Server {
-    fn tcp(&self) -> Result<TcpStream, AgentError> {
-        let t =
-            TcpStream::connect(&self.addr).map_err(|e| AgentError::Unreachable(e.to_string()))?;
+    /// How many nodes there are.
+    #[must_use]
+    pub fn nodes(&self) -> usize {
+        self.alternates.len().saturating_add(1)
+    }
+
+    /// Node `i`'s address and certificate name.
+    fn node(&self, i: usize) -> (&str, &str) {
+        match i.checked_sub(1).and_then(|j| self.alternates.get(j)) {
+            Some((a, n)) => (a, n),
+            None => (&self.addr, &self.name),
+        }
+    }
+
+    /// The node that last served, as (`host:port`, certificate name).
+    #[must_use]
+    pub fn serving(&self) -> (&str, &str) {
+        self.node(self.current.load(Ordering::SeqCst))
+    }
+
+    /// `f` on each node in turn, from the one that last served, until one
+    /// gives an answer that isn't [`try_next`]; that node becomes current.
+    fn each<T>(&self, mut f: impl FnMut(usize) -> Result<T, AgentError>) -> Result<T, AgentError> {
+        let n = self.nodes();
+        let start = self
+            .current
+            .load(Ordering::SeqCst)
+            .checked_rem(n)
+            .unwrap_or(0);
+        let mut last = AgentError::Unreachable("no vault node".into());
+        for k in 0..n {
+            let i = start.saturating_add(k).checked_rem(n).unwrap_or(0);
+            match f(i) {
+                Err(e) if try_next(&e) => last = e,
+                done => {
+                    self.current.store(i, Ordering::SeqCst);
+                    return done;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn tcp(addr: &str) -> Result<TcpStream, AgentError> {
+        let t = TcpStream::connect(addr).map_err(|e| AgentError::Unreachable(e.to_string()))?;
         t.set_nodelay(true)
             .map_err(|e| AgentError::Unreachable(e.to_string()))?;
         Ok(t)
     }
 
-    fn anonymous(&self) -> Result<Client, AgentError> {
+    fn anonymous(&self, i: usize) -> Result<Client, AgentError> {
+        let (addr, name) = self.node(i);
         let cfg = tls::anonymous_client_config(&self.ca_der)
             .map_err(|e| AgentError::Tls(e.to_string()))?;
-        Client::connect(self.tcp()?, cfg, &self.name)
+        Client::connect(Self::tcp(addr)?, cfg, name)
             .map_err(|e| AgentError::Unreachable(e.to_string()))
     }
 }
@@ -61,7 +127,7 @@ impl Server {
 fn attest(c: &mut Client, ident: &Identity, code: Option<&[u8]>) -> Result<VaultMsg, AgentError> {
     let io = |e: std::io::Error| AgentError::Unreachable(e.to_string());
     let rid = crypto::rng::array();
-    let VaultMsg::AttestChallenge(ch) = c
+    let ch = match c
         .call(&VaultMsg::Hello(Hello {
             request_id: rid,
             versions: vec![1],
@@ -69,8 +135,11 @@ fn attest(c: &mut Client, ident: &Identity, code: Option<&[u8]>) -> Result<Vault
             enrollment_id: Some(ident.id),
         }))
         .map_err(io)?
-    else {
-        return Err(AgentError::Refused(ErrorCode::BAD_REQUEST));
+    {
+        VaultMsg::AttestChallenge(ch) => ch,
+        // A standby says UNAVAILABLE here; pass the vault's code on.
+        VaultMsg::Error(e) => return Err(AgentError::Refused(e.code)),
+        _ => return Err(AgentError::Refused(ErrorCode::BAD_REQUEST)),
     };
     let (kind, quote, evidence) = ident.attest_response(&ch.nonce, code)?;
     let mut resp = AttestResponse {
@@ -108,10 +177,12 @@ fn attest(c: &mut Client, ident: &Identity, code: Option<&[u8]>) -> Result<Vault
 /// # Errors
 /// [`AgentError`]; `Refused(NEEDS_APPROVAL)` means "submitted".
 pub fn enroll(server: &Server, ident: &Identity, code: &[u8]) -> Result<(), AgentError> {
-    match attest(&mut server.anonymous()?, ident, Some(code))? {
-        VaultMsg::Error(e) => Err(AgentError::Refused(e.code)),
-        _ => Err(AgentError::Refused(ErrorCode::BAD_REQUEST)),
-    }
+    server.each(
+        |i| match attest(&mut server.anonymous(i)?, ident, Some(code))? {
+            VaultMsg::Error(e) => Err(AgentError::Refused(e.code)),
+            _ => Err(AgentError::Refused(ErrorCode::BAD_REQUEST)),
+        },
+    )
 }
 
 /// Prove possession of the enrolled key and receive a 1-hour certificate.
@@ -120,11 +191,11 @@ pub fn enroll(server: &Server, ident: &Identity, code: &[u8]) -> Result<(), Agen
 /// [`AgentError`]: `Refused(NEEDS_APPROVAL)` while the admin hasn't
 /// approved, `Refused(REVOKED)` after revocation.
 pub fn renew(server: &Server, ident: &Identity) -> Result<Vec<u8>, AgentError> {
-    match attest(&mut server.anonymous()?, ident, None)? {
+    server.each(|i| match attest(&mut server.anonymous(i)?, ident, None)? {
         VaultMsg::CertIssue(c) => Ok(c.cert_der),
         VaultMsg::Error(e) => Err(AgentError::Refused(e.code)),
         _ => Err(AgentError::Refused(ErrorCode::BAD_REQUEST)),
-    }
+    })
 }
 
 /// Waiting callers by request ID, with when they started waiting.
@@ -152,8 +223,9 @@ impl core::fmt::Debug for Link {
 }
 
 impl Link {
-    /// Connect with the agent certificate and start the worker. Pushes go
-    /// to `cache`; `REVOKED` also sets `revoked`.
+    /// Connect with the agent certificate to the node that last served
+    /// ([`Server::serving`], the one [`renew`] just used) and start the
+    /// worker. Pushes go to `cache`; `REVOKED` also sets `revoked`.
     ///
     /// # Errors
     /// [`AgentError`].
@@ -167,10 +239,11 @@ impl Link {
         let cfg =
             tls::client_config_with_signer(&server.ca_der, cert_der, ident.ident.tls_signer()?)
                 .map_err(|e| AgentError::Tls(e.to_string()))?;
-        let name = ServerName::try_from(server.name.clone())
-            .map_err(|e| AgentError::Tls(e.to_string()))?;
+        let (addr, name) = server.serving();
+        let name =
+            ServerName::try_from(name.to_owned()).map_err(|e| AgentError::Tls(e.to_string()))?;
         let conn = ClientConnection::new(cfg, name).map_err(|e| AgentError::Tls(e.to_string()))?;
-        let tcp = server.tcp()?;
+        let tcp = Server::tcp(addr)?;
         tcp.set_read_timeout(Some(tls::HANDSHAKE_TIMEOUT))
             .map_err(|e| AgentError::Unreachable(e.to_string()))?;
         let mut s = StreamOwned::new(conn, tcp);
@@ -318,5 +391,89 @@ fn worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn three() -> Server {
+        Server {
+            addr: "a:1".into(),
+            name: "a".into(),
+            alternates: vec![("b:1".into(), "b".into()), ("c:1".into(), "c".into())],
+            ..Server::default()
+        }
+    }
+
+    #[test]
+    fn nodes_are_tried_in_order_and_the_one_that_serves_is_kept() {
+        let s = three();
+        assert_eq!((s.nodes(), s.serving()), (3, ("a:1", "a")));
+        // a can't serve (down), b is an unpromoted standby, c serves.
+        let mut seen = Vec::new();
+        let r = s.each(|i| {
+            seen.push(i);
+            match i {
+                0 => Err(AgentError::Unreachable("down".into())),
+                1 => Err(AgentError::Refused(ErrorCode::UNAVAILABLE)),
+                _ => Ok(i),
+            }
+        });
+        assert_eq!((r, seen), (Ok(2), vec![0, 1, 2]));
+        assert_eq!(s.serving(), ("c:1", "c"));
+        // A clone shares it, and the next round starts at c.
+        let mut seen = Vec::new();
+        let _ = s.clone().each(|i| {
+            seen.push(i);
+            Ok(())
+        });
+        assert_eq!(seen, [2]);
+    }
+
+    #[test]
+    fn the_vaults_own_answer_is_final() {
+        let s = three();
+        // b is up and says the host is revoked: c isn't asked.
+        let mut seen = Vec::new();
+        let r: Result<(), _> = s.each(|i| {
+            seen.push(i);
+            match i {
+                0 => Err(AgentError::Tls("handshake".into())),
+                _ => Err(AgentError::Refused(ErrorCode::REVOKED)),
+            }
+        });
+        assert_eq!(
+            (r, seen),
+            (Err(AgentError::Refused(ErrorCode::REVOKED)), vec![0, 1])
+        );
+        assert_eq!(s.serving(), ("b:1", "b"));
+        // A sealed node is skipped like an unreachable one.
+        let r: Result<(), _> = s.each(|i| match i {
+            1 => Err(AgentError::Refused(ErrorCode::SEALED)),
+            _ => Err(AgentError::Unreachable("down".into())),
+        });
+        assert_eq!(r, Err(AgentError::Unreachable("down".into())));
+        assert_eq!(
+            s.serving(),
+            ("b:1", "b"),
+            "nothing served: current is unchanged"
+        );
+    }
+
+    #[test]
+    fn one_node_is_the_old_behaviour() {
+        let s = Server {
+            addr: "a:1".into(),
+            name: "a".into(),
+            ..Server::default()
+        };
+        let mut n = 0;
+        let r: Result<(), _> = s.each(|_| {
+            n += 1;
+            Err(AgentError::Unreachable("down".into()))
+        });
+        assert_eq!((r.is_err(), n), (true, 1));
     }
 }

@@ -47,7 +47,12 @@ and vault2's certificate carries only its own names (from `init -S`). The
 enrollment needs nothing: the same client certificate works on vault2.
 Until an agent is repointed it keeps serving what it has cached, for the
 lease (by default an hour, at most a day), and nothing new.
-`tools/failover-agent` drills this. It now runs without a standby: it takes writes on its
+Agents started with both nodes (`-H vault1:7443,vault2:7443 -N
+vault1,vault2`) need none of this: they move to vault2 on their own once
+it is promoted, within seconds. An agent never goes back to a node on
+its own while the one it uses still serves; still, keep the old primary
+stopped until it is re-seeded as the new standby. `tools/failover-agent`
+drills both. It now runs without a standby: it takes writes on its
 own, with no second copy until you re-seed, so re-seed next. (Its
 `vaultd serve` flags still say `--standby`, which a promoted vault
 ignores; give it `-R` when you re-seed.)

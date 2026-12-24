@@ -80,11 +80,33 @@ fn unhex(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     Some(out)
 }
 
+/// The nodes in `-H` and `-N`: comma-separated lists, primary first, the
+/// same length (`-H vault1:7443,vault2:7443 -N vault1,vault2`).
+pub(crate) fn nodes(addr: &str, name: &str) -> Result<Vec<(String, String)>, String> {
+    let split = |s: &str| -> Vec<String> { s.split(',').map(|p| p.trim().to_owned()).collect() };
+    let (addrs, names) = (split(addr), split(name));
+    if addrs.len() != names.len() {
+        return Err(format!(
+            "-H names {} node(s) and -N {}: give one certificate name per address",
+            addrs.len(),
+            names.len()
+        ));
+    }
+    if addrs.iter().chain(&names).any(String::is_empty) {
+        return Err("-H and -N need an address and a name for every node".into());
+    }
+    Ok(addrs.into_iter().zip(names).collect())
+}
+
 pub(crate) fn server(o: &Opts) -> Result<Server, String> {
+    let mut nodes = nodes(&o.addr, &o.name)?.into_iter();
+    let (addr, name) = nodes.next().ok_or("no vault node")?;
     Ok(Server {
-        addr: o.addr.clone(),
-        name: o.name.clone(),
+        addr,
+        name,
         ca_der: std::fs::read(&o.ca).map_err(|e| format!("{}: {e}", o.ca))?,
+        alternates: nodes.collect(),
+        ..Server::default()
     })
 }
 
@@ -122,5 +144,29 @@ pub(crate) fn enroll(o: &Opts, id: &str) -> Result<(), String> {
         }
         Err(e) => Err(e.to_string()),
         Ok(()) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nodes;
+
+    #[test]
+    fn node_lists() {
+        let n = |a: &str, b: &str| nodes(a, b);
+        assert_eq!(
+            n("v1:7443", "v1").unwrap(),
+            [("v1:7443".to_owned(), "v1".to_owned())]
+        );
+        assert_eq!(
+            n("v1:7443, v2:7443", "v1,v2").unwrap(),
+            [
+                ("v1:7443".to_owned(), "v1".to_owned()),
+                ("v2:7443".to_owned(), "v2".to_owned())
+            ]
+        );
+        assert!(n("v1:7443,v2:7443", "v1").is_err());
+        assert!(n("v1:7443,", "v1,v2").is_err());
+        assert!(n("", "").is_err());
     }
 }
