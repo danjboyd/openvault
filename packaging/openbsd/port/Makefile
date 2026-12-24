@@ -7,8 +7,9 @@
 #      bsd.port.mk, then make makesum again.
 #   4. make test; make package; make port-lib-depends-check
 #   5. make update-plist, then check pkg/PLIST against the one here.
-# The _vaultd uid/gid (800 in pkg/PLIST) is a placeholder until one is
-# reserved in infrastructure/db/user.list.
+# The _vaultd uid/gid is 906, as in the installed 0.0.1 packages, so an
+# upgrade keeps the user that owns the data directory. It is local (our
+# infrastructure/db/user.list), not reserved upstream.
 
 COMMENT =	on-prem post-quantum secrets vault (server and tools)
 
