@@ -19,6 +19,7 @@
 //! vaultctl [conn] policy FILE          # push a policy file (two-person, signed)
 //! vaultctl [conn] ops                  # operations waiting for a second admin
 //! vaultctl [conn] approve [-y] OPID    # review and approve one (a different admin)
+//! vaultctl [conn] cancel OPID          # withdraw one of your own pending operations
 //! vaultctl [conn] admin list           # listed admins and certificate fingerprints
 //! vaultctl [conn] admin cert NAME      # print NAME's certificate (DER) to stdout
 //! vaultctl [conn] admin add NAME SPKI  # two-person; SPKI from `vaultctl keygen`
@@ -43,9 +44,9 @@ use proto::SecretName;
 mod signer;
 
 use proto::vault::{
-    AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminAuditTail, AdminById, AdminDelete,
-    AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet,
-    AdminPolicyPush, AdminRestore, AdminSimple, AdminUnsealWithout, Tier, VaultMsg,
+    AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminAuditTail, AdminById, AdminCancelOp,
+    AdminDelete, AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList,
+    AdminOpGet, AdminPolicyPush, AdminRestore, AdminSimple, AdminUnsealWithout, Tier, VaultMsg,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -56,7 +57,7 @@ use zeroize::Zeroizing;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|unseal --pin|unseal --without-witnesses|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify|restore --allow-rollback COUNTER"
+        "usage: vaultctl keygen OUTPREFIX\n       vaultctl [-H addr] [-N name] [-c ca] [-C cert] [-K key] [-P keeper.pub] status|unseal|unseal --pin|unseal --without-witnesses|put NAME|rotate NAME|get NAME [VERSION]|get --op OPID NAME|delete NAME|list [PREFIX]|enroll HOST [TIER]|pending|enroll approve ID FINGERPRINT HOST [TIER]|revoke ID|promote|policy FILE|ekca FILE|ops|approve [-y] OPID|cancel OPID|admin list|admin cert NAME|admin add NAME SPKI|admin remove NAME|audit tail [N]|audit verify|audit check LOG|backup now|backup verify|restore --allow-rollback COUNTER"
     );
     ExitCode::from(2)
 }
@@ -334,6 +335,16 @@ fn error_text(code: proto::vault::ErrorCode) -> String {
         C::NO_WITNESS => {
             "unseal refused: no rollback witness could be reached (see the vault's log)"
         }
+        C::TOO_MANY_PENDING => {
+            "you already have the most pending operations the vault allows (8, each \
+             waiting up to 24 h): see `vaultctl ops`; another admin approves them, or \
+             you cancel one with `vaultctl cancel OPID`"
+        }
+        C::STALE => {
+            "stale request: check this machine's clock; a policy must also be newer than \
+             the one in force, and a request already submitted can't be sent again \
+             (see `vaultctl ops`)"
+        }
         _ => return format!("vault error {}", code.0),
     };
     format!("vault error {}: {what}", code.0)
@@ -519,6 +530,7 @@ fn run(args: &[String]) -> Result<Option<()>, String> {
         [cmd, sub, rest @ ..] if cmd == "admin" => return admin_cmd(&c, sub, rest).map(Some),
         [cmd, id] if cmd == "approve" => return approve_op(&c, id, false).map(Some),
         [cmd, y, id] if cmd == "approve" && y == "-y" => return approve_op(&c, id, true).map(Some),
+        [cmd, id] if cmd == "cancel" => cancel_op(&c, id)?,
         [cmd, id] if cmd == "revoke" => signed_by_id(
             &c,
             VaultMsg::AdminEnrollRevoke,
@@ -839,6 +851,21 @@ fn approve_op(c: &Conn, id: &str, yes: bool) -> Result<(), String> {
     show(reply)
 }
 
+/// The requesting admin withdraws their own pending operation.
+fn cancel_op(c: &Conn, id: &str) -> Result<VaultMsg, String> {
+    let op_id = vaultd::pki::parse_hex16(id).ok_or("bad operation ID")?;
+    let auth = sign(
+        c,
+        vaultd::ops::CANCEL_OP_LABEL,
+        &vaultd::ops::cancel_op_message(&op_id),
+    )?;
+    Ok(VaultMsg::AdminCancelOp(AdminCancelOp {
+        request_id: rid(),
+        op_id,
+        auth,
+    }))
+}
+
 /// Ask on the terminal; anything but "yes" declines.
 fn confirm() -> Result<bool, String> {
     use std::io::{BufRead as _, Write as _};
@@ -1108,7 +1135,7 @@ mod tests {
 
     #[test]
     fn error_text_names_every_code() {
-        for n in 1..=11u16 {
+        for n in 1..=13u16 {
             let t = error_text(ErrorCode(n));
             assert!(t.starts_with(&format!("vault error {n}: ")), "{t}");
         }

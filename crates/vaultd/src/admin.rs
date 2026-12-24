@@ -75,6 +75,8 @@ fn code_for(e: ServiceError) -> ErrorCode {
         ServiceError::NotInitialised => ErrorCode::SEALED,
         ServiceError::RolledBack => ErrorCode::ROLLED_BACK,
         ServiceError::NoWitness => ErrorCode::NO_WITNESS,
+        ServiceError::TooManyPending => ErrorCode::TOO_MANY_PENDING,
+        ServiceError::Stale => ErrorCode::STALE,
         // (Any other HSM error: no HSM here, or none answering.)
         ServiceError::StandbyUnavailable
         | ServiceError::StandbyDiverged
@@ -319,6 +321,7 @@ impl<S: Storage> State<S> {
                 | VaultMsg::AdminOpsPending(_)
                 | VaultMsg::AdminOpGet(_)
                 | VaultMsg::AdminApprove(_)
+                | VaultMsg::AdminCancelOp(_)
                 | VaultMsg::AdminAdminAdd(_)
                 | VaultMsg::AdminAdminRemove(_)
                 | VaultMsg::AdminRestore(_)
@@ -513,6 +516,9 @@ impl<S: Storage> State<S> {
                 }
                 r
             }
+            VaultMsg::AdminCancelOp(m) => self.with_vault(rid, |v, _| {
+                ops::cancel(v, &m.op_id, &m.auth, now).map(|()| ok_reply(rid))
+            }),
             _ => err(rid, ErrorCode::UNAVAILABLE),
         }
     }
@@ -852,6 +858,7 @@ fn request_id_of(m: &VaultMsg) -> Option<[u8; 16]> {
         VaultMsg::AdminEnrollRevoke(x) | VaultMsg::AdminPromote(x) => x.request_id,
         VaultMsg::AdminUnsealWithout(x) => x.request_id,
         VaultMsg::AdminApprove(x) => x.request_id,
+        VaultMsg::AdminCancelOp(x) => x.request_id,
         VaultMsg::AdminOpGet(x) => x.request_id,
         VaultMsg::AdminAdminAdd(x) => x.request_id,
         VaultMsg::AdminAdminRemove(x) => x.request_id,

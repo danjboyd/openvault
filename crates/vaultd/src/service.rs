@@ -100,6 +100,11 @@ pub enum ServiceError {
     /// The standby holds a different history at our counter: it is never
     /// written over; the operator decides (runbook).
     StandbyDiverged,
+    /// The admin already has `ops::MAX_PENDING_PER_ADMIN` pending operations.
+    TooManyPending,
+    /// A signed request outside the clock window, a replay, or a policy not
+    /// newer than the stored one.
+    Stale,
 }
 
 impl fmt::Display for ServiceError {
@@ -119,6 +124,8 @@ impl fmt::Display for ServiceError {
             Self::StandbyUnavailable => f.write_str("the standby did not confirm the write"),
             Self::NotReplicated => f.write_str("written here, but the standby did not confirm it"),
             Self::StandbyDiverged => f.write_str("the standby holds a different history"),
+            Self::TooManyPending => f.write_str("too many pending operations for this admin"),
+            Self::Stale => f.write_str("stale request"),
         }
     }
 }

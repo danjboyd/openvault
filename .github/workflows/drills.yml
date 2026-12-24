@@ -1,0 +1,30 @@
+name: drills
+on:
+  push:
+    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/m2-smoke/fetch.c', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
+  pull_request:
+    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/m2-smoke/fetch.c', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
+permissions:
+  contents: read
+jobs:
+  vault-drills:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: TPM library (vault-agent links tss2 by default)
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libtss2-dev pkg-config
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the vault binaries
+        run: |
+          cargo build --locked --release --bin vaultd --bin vaultctl --bin vault-agent --bin vault-collect
+          cargo build --locked --release -p openvault-client-ffi
+      - name: Fleet drill (round, breaks, back-out)
+        run: sh tools/fleet-drill/run.sh target/release
+      - name: Fleet drill (round state through a restore)
+        run: MODE=restore sh tools/fleet-drill/run.sh target/release
+      - name: Restore drill (bundle, upload, host lost, recover, unseal)
+        run: sh tools/restore-drill/run.sh target/release
+      - name: Failover seen from a host (cache, repoint by name, same enrollment)
+        run: sh tools/failover-agent/run.sh target/release

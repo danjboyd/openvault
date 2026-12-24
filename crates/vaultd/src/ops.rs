@@ -38,6 +38,8 @@ pub const OP_SECS: u64 = 24 * 3600;
 pub const OP_LABEL: &str = "admin-op";
 /// Label for the second admin's approval.
 pub const APPROVE_OP_LABEL: &str = "admin-approve-op";
+/// Signing label for the requesting admin's withdrawal of their own op.
+pub const CANCEL_OP_LABEL: &str = "admin-cancel-op";
 /// Label for collecting an approved break-glass read.
 pub const COLLECT_LABEL: &str = "admin-collect";
 /// Pending operations one admin may have at a time, so no admin can flood
@@ -176,6 +178,14 @@ pub fn approve_op_message(op_id: &[u8; 16], review: &[u8; 32]) -> Vec<u8> {
     m
 }
 
+/// What the requesting admin signs to withdraw their own operation.
+#[must_use]
+pub fn cancel_op_message(op_id: &[u8; 16]) -> Vec<u8> {
+    let mut m = b"openvault/cancel-op/v1".to_vec();
+    m.extend_from_slice(op_id);
+    m
+}
+
 /// What the asking admin signs to collect an approved read: the operation,
 /// the time, and the SHA-512/256 of the one-time key the value is sealed to
 /// (so the frontend can't substitute its own, N26).
@@ -301,9 +311,11 @@ fn fresh(issued_at: u64, now: u64) -> bool {
 /// operation's signs [`op_message`] over [`Op::encode`].
 ///
 /// # Errors
-/// [`ServiceError::AdminAuth`]; [`ServiceError::Policy`] for a stale
-/// request or a bad policy; [`ServiceError::NotFound`] for a delete of a
-/// secret that doesn't exist; vault errors.
+/// [`ServiceError::AdminAuth`]; [`ServiceError::Stale`] for a stale or
+/// replayed request; [`ServiceError::TooManyPending`] past
+/// [`MAX_PENDING_PER_ADMIN`]; [`ServiceError::Policy`] for a bad policy;
+/// [`ServiceError::NotFound`] for a delete of a secret that doesn't exist;
+/// vault errors.
 pub fn request<S: Storage>(
     a: &mut Agents,
     v: &mut Vault<S>,
@@ -318,7 +330,7 @@ pub fn request<S: Storage>(
         let admin =
             v.verify_admin_id(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
         if !fresh(issued_at, now) {
-            return Err(ServiceError::Policy);
+            return Err(ServiceError::Stale);
         }
         runnable(v, &op)?;
         admin
@@ -327,14 +339,14 @@ pub fn request<S: Storage>(
     let name = record_name(&op_id)?;
     // A replay, pending or already approved, finds its record.
     if v.ever_written(&name) {
-        return Err(ServiceError::Policy);
+        return Err(ServiceError::Stale);
     }
     let mine = load_all(v)?
         .iter()
         .filter(|(_, p)| p.requester_key == who.key && p.expires_at > now)
         .count();
     if mine >= MAX_PENDING_PER_ADMIN {
-        return Err(ServiceError::Policy);
+        return Err(ServiceError::TooManyPending);
     }
     let op = match op {
         // The approver sees, and the requester gets, one fixed version.
@@ -586,6 +598,33 @@ pub fn approve<S: Storage>(
             Ok(Done::Restored(before))
         }
     }
+}
+
+/// The requesting admin withdraws their own pending operation (an approved
+/// read not yet collected included): the record is deleted, which frees
+/// one of their [`MAX_PENDING_PER_ADMIN`] slots. Nothing runs.
+///
+/// # Errors
+/// [`ServiceError::NotFound`] for an unknown or lapsed operation;
+/// [`ServiceError::AdminAuth`] for a bad signature or anyone but the
+/// admin who asked (same name, certificate and key).
+pub fn cancel<S: Storage>(
+    v: &mut Vault<S>,
+    op_id: &[u8; 16],
+    auth: &AdminAuth,
+    now: u64,
+) -> Result<(), ServiceError> {
+    let name = record_name(op_id)?;
+    let p = Pending::decode(v.get(&name, None)?.value.as_slice())?;
+    if p.expires_at <= now {
+        return Err(ServiceError::NotFound);
+    }
+    let who = v.verify_admin_id(auth, CANCEL_OP_LABEL, &cancel_op_message(op_id), now)?;
+    if who.name != p.requested_by || who.cert != p.requester_cert || who.key != p.requester_key {
+        return Err(ServiceError::AdminAuth);
+    }
+    v.delete(&name, now)?;
+    Ok(())
 }
 
 /// A second admin: a different name, certificate and key.
