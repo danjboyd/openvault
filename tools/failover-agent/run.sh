@@ -6,6 +6,7 @@
 #   2. Pointed at the promoted standby's name, the same enrollment (same
 #      client certificate) works: a new secret written after the takeover is
 #      served, and a rotation reaches it.
+#   4. Revoked, the host loses its cached copies and can't reconnect.
 #   3. Pointed at the standby's address but still naming the old primary,
 #      TLS refuses: the server name must change too (docs/runbooks/standby.md).
 #   sh tools/failover-agent/run.sh target/release
@@ -151,4 +152,14 @@ sleep 0.5
 ./fetch app/key | tee f6.out
 grep -q "len=6" f6.out || fail "the rotation didn't reach the agent through the new primary"
 echo "   the same enrollment works against the promoted standby; a rotation reaches it"
+
+echo "== 4. revoke the host: it loses even its cached copies"
+"$B/vaultctl" revoke "$ID" >/dev/null
+sleep 1
+if ./fetch app/key > f7.out 2>&1; then fail "a revoked host was still served: $(cat f7.out)"; fi
+echo "   cached copy gone after revoke: $(tail -1 f7.out)"
+stop_agent
+start_agent 127.0.0.1:$SPORT 127.0.0.1
+if ./fetch app/new > f8.out 2>&1; then fail "a revoked host reconnected and was served"; fi
+echo "   reconnecting doesn't help: $(tail -1 f8.out)"
 echo "failover-agent: PASS"
