@@ -17,6 +17,8 @@ pub mod backup;
 mod crashtest;
 pub mod guard;
 pub mod hsm;
+#[cfg(feature = "hybrid-admin")]
+pub mod hybrid_admin;
 pub mod ipc;
 pub mod keeper;
 pub mod ledger;
