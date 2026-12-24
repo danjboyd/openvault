@@ -57,24 +57,24 @@ gen_policy() {
 }
 share() { grep '^share' init.out | sed -n "${1}p" | sed 's/^share [0-9]*: //'; }
 unseal3() { for i in 1 2 3; do share "$i" | "$B/vaultctl" unseal >/dev/null; done; }
-as_jared() { OPENVAULT_CERT=$W/out/jared.crt OPENVAULT_KEY=$W/jared.key "$@"; }
+as_bob() { OPENVAULT_CERT=$W/out/bob.crt OPENVAULT_KEY=$W/bob.key "$@"; }
 V() { "$B/vaultctl" "$@"; }
 # the admin's put, exactly as ask 13243 rev 2 has it (bash; stdin stands in for the terminal).
 dan_put() { # NAME VALUE
     printf '%s\n' "$2" | PATH="$B:$PATH" bash -c 'IFS= read -rs T && [ -n "$T" ] && printf %s "$T" | vaultctl put '"$1"'; unset T'
 }
-# What break-glass reads back (dan asks, jared approves): the exact stored bytes.
+# What break-glass reads back (alice asks, bob approves): the exact stored bytes.
 stored() { # NAME -> file
     V get "$1" > g.out
     op=$(awk '$1=="op"{print $2}' g.out)
-    as_jared V approve -y "$op" >/dev/null
+    as_bob V approve -y "$op" >/dev/null
     V get --op "$op" "$1" > "$2"
 }
 HOSTS="host-01 host-02 host-03 host-04 host-05 host-06 host-07 host-08 host-09 host-10 host-11"
 
-note "== setup: throwaway vault, 3 of 5, dan and jared, collector ($(date -u +%FT%TZ))"
-V keygen dan >/dev/null; V keygen jared >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 3 -n 5 -s localhost -a dan=dan.spki -a jared=jared.spki \
+note "== setup: throwaway vault, 3 of 5, alice and bob, collector ($(date -u +%FT%TZ))"
+V keygen alice >/dev/null; V keygen bob >/dev/null
+$SUDO "$B/vaultd" init -d "$W/data" -k 3 -n 5 -s localhost -a alice=alice.spki -a bob=bob.spki \
     -o "$W/out" -C 127.0.0.1 > init.out
 $SUDO chown -R "$(id -u)" out init.out
 mkdir coll; cp out/ca.crt out/collect.crt out/collect.key coll/
@@ -83,13 +83,13 @@ $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU >> $W/
 sleep 1
 start_vault
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
-    OPENVAULT_CERT=$W/out/dan.crt OPENVAULT_KEY=$W/dan.key
+    OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
 unseal3
 umask 077
 
 if [ "${MODE:-}" = restore ]; then
 note "== D: round-1 state survives a restore from a bundle"
-gen_policy > policy.conf; V policy policy.conf > op.out; as_jared V approve -y "$(awk '$1=="op"{print $2}' op.out)" >/dev/null
+gen_policy > policy.conf; V policy policy.conf > op.out; as_bob V approve -y "$(awk '$1=="op"{print $2}' op.out)" >/dev/null
 for a in acct-a acct-b acct-c; do printf '%s' "tok-FAKE-$a-$$" > "want.$a"; dan_put "app/$a/token" "$(cat want.$a)" >/dev/null; done
 for h in host-02 host-07; do
     V enroll $h T3 > e.$h; id=$(awk '$1=="id"{print $2}' e.$h); code=$(awk '$1=="code"{print $2}' e.$h)
@@ -111,7 +111,7 @@ tock "recover + restart + unseal"
 V -P "$W/out2/keeper.pub" status | grep -q '^unsealed' || fail "not unsealed"
 for a in acct-a acct-b acct-c; do
     V -P "$W/out2/keeper.pub" get "app/$a/token" > g.out; op=$(awk '$1=="op"{print $2}' g.out)
-    as_jared V -P "$W/out2/keeper.pub" approve -y "$op" >/dev/null
+    as_bob V -P "$W/out2/keeper.pub" approve -y "$op" >/dev/null
     V -P "$W/out2/keeper.pub" get --op "$op" "app/$a/token" > got.$a
     cmp -s want.$a got.$a || fail "$a differs after restore"
 done
@@ -126,19 +126,19 @@ exit 0
 fi
 note "== A2: the admin pushes the staged rule; a second admin approves (two-person)"
 gen_policy > policy.conf
-tick; V policy policy.conf > op.out; tock "dan: policy push"
+tick; V policy policy.conf > op.out; tock "alice: policy push"
 cat op.out >> "$LOG"
 OP=$(awk '$1=="op"{print $2}' op.out)
 [ -n "$OP" ] || fail "no op id"
-V approve -y "$OP" >/dev/null 2>&1 && fail "dan approved his own push"
-note "  dan cannot approve his own push: ok"
-tick; as_jared V approve -y "$OP" >> "$LOG"; tock "jared: approve"
+V approve -y "$OP" >/dev/null 2>&1 && fail "alice approved his own push"
+note "  alice cannot approve his own push: ok"
+tick; as_bob V approve -y "$OP" >> "$LOG"; tock "bob: approve"
 
 note "== A3-5: the admin stores 3 made-up tokens (ask's read -rs form)"
 for a in acct-a acct-b acct-c; do
     tok="tok-FAKE-$(head -c 30 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     printf '%s' "$tok" > "want.$a"
-    tick; dan_put "app/$a/token" "$tok" > put.out; tock "dan: put $a"
+    tick; dan_put "app/$a/token" "$tok" > put.out; tock "alice: put $a"
     [ "$(cat put.out)" = ok ] || fail "put printed: $(cat put.out)"
     grep -q FAKE put.out && fail "put echoed the token"
     stored "app/$a/token" "got.$a"
@@ -155,7 +155,7 @@ note "  ok (version stays $after)"
 note "== A6: the admin's enroll loop, exactly as written"
 tick
 for h in $HOSTS; do echo "== $h"; V enroll $h T3; done > enroll.out
-tock "dan: enroll loop (11 hosts)"
+tock "alice: enroll loop (11 hosts)"
 [ "$(grep -c '^code' enroll.out)" = 11 ] || fail "not 11 codes"
 note "  output shape (codes redacted):"
 sed -n 1,4p enroll.out | sed 's/^code\t.*/code\t<redacted>/' | sed 's/^/    /' >> "$LOG"
@@ -180,7 +180,7 @@ tick
 while read -r h id fp; do
     V enroll approve "$id" "$fp" "$h" T3 >> approve.out || fail "approve $h"
 done < fps
-tock "dan: 11 approves"
+tock "alice: 11 approves"
 [ "$(V pending | wc -l)" = 0 ] || fail "pending not empty after approvals"
 note "  pending is empty"
 
@@ -192,9 +192,9 @@ V policy policy.conf > op1.out; O1=$(awk '$1=="op"{print $2}' op1.out)
 printf '# rehearsal edit 2\n' >> policy.conf
 V policy policy.conf > op2.out; O2=$(awk '$1=="op"{print $2}' op2.out)
 V ops > ops.out; note "  ops pending: $(grep -c . ops.out)"; cat ops.out >> "$LOG"
-as_jared V approve -y "$O2" >/dev/null && note "  jared approves the newer op: ok"
-if as_jared V approve -y "$O1" > old.out 2>&1; then
-    fail "jared could ALSO approve the OLDER op after the newer one: $(cat old.out)"
+as_bob V approve -y "$O2" >/dev/null && note "  bob approves the newer op: ok"
+if as_bob V approve -y "$O1" > old.out 2>&1; then
+    fail "bob could ALSO approve the OLDER op after the newer one: $(cat old.out)"
 else
     note "  the older op is refused after the newer one: $(cat old.out)"
 fi
@@ -248,10 +248,10 @@ id_ok=$(awk '$1=="host-10"{print $2}' fps)
 V revoke "$id_ok" > rvk.out 2>&1 && note "  revoke an approved host: $(cat rvk.out)"
 V delete app/acct-c/token > del.out
 DO=$(awk '$1=="op"{print $2}' del.out)
-as_jared V approve -y "$DO" >/dev/null && note "  delete a token: two-person, done"
+as_bob V approve -y "$DO" >/dev/null && note "  delete a token: two-person, done"
 V list app/ | sed 's/^/    list: /' >> "$LOG"
 : > empty.conf
-V policy empty.conf > op3.out 2>&1 && { O3=$(awk '$1=="op"{print $2}' op3.out); as_jared V approve -y "$O3" >/dev/null && note "  push an empty (deny-all) rule: done"; } \
+V policy empty.conf > op3.out 2>&1 && { O3=$(awk '$1=="op"{print $2}' op3.out); as_bob V approve -y "$O3" >/dev/null && note "  push an empty (deny-all) rule: done"; } \
     || note "  empty rule push: $(cat op3.out)"
 V audit verify | tail -1 | sed 's/^/  audit verify: /' >> "$LOG"
 note "== B7: the admin repeats the push many times (8 pending ops per admin, 24 h each)"
@@ -259,19 +259,19 @@ n=0; while [ $n -lt 9 ]; do
     printf '# r7 %s\n' "$n" >> policy.conf; sleep 1
     if V policy policy.conf > /dev/null 2> r7.err; then n=$((n+1)); else break; fi
 done
-note "  pushes accepted before refusal: $n (ops already pending: $(V ops | grep -c 'by dan')); refusal: $(head -1 r7.err)"
+note "  pushes accepted before refusal: $n (ops already pending: $(V ops | grep -c 'by alice')); refusal: $(head -1 r7.err)"
 [ "$n" = 8 ] || fail "expected 8 pushes before the limit, got $n"
 grep -q "vault error 12" r7.err || fail "the limit wasn't named: $(cat r7.err)"
 
 if V delete app/acct-b/token > d7.out 2>&1; then note "  delete while at the cap: accepted"; else note "  delete while at the cap: refused ($(cat d7.out))"; fi
-c1=$(V ops | awk '/by dan/{print $1}' | head -1)
-if as_jared V cancel "$c1" > cj.out 2>&1; then fail "jared cancelled dan's op"; else note "  jared can't cancel dan's op: $(cat cj.out)"; fi
-if V cancel "$c1" > cc.out 2>&1; then note "  dan cancels his own op: $(cat cc.out); pending now $(V ops | grep -c 'by dan')"; else note "  dan cancel: $(cat cc.out)"; fi
-grep -q '^ok' cc.out || fail "dan couldn't cancel his own op"
+c1=$(V ops | awk '/by alice/{print $1}' | head -1)
+if as_bob V cancel "$c1" > cj.out 2>&1; then fail "bob cancelled alice's op"; else note "  bob can't cancel alice's op: $(cat cj.out)"; fi
+if V cancel "$c1" > cc.out 2>&1; then note "  alice cancels his own op: $(cat cc.out); pending now $(V ops | grep -c 'by alice')"; else note "  alice cancel: $(cat cc.out)"; fi
+grep -q '^ok' cc.out || fail "alice couldn't cancel his own op"
 if V delete app/acct-b/token > d9.out 2>&1; then note "  delete after one cancel: accepted"; else note "  delete after one cancel: refused ($(cat d9.out))"; fi
-last=$(V ops | awk '/by dan/{print $1}' | tail -1)
-V ops | awk '/by dan/{print $1}' > ops7
-for o in $(cat ops7); do as_jared V approve -y "$o" >/dev/null 2>&1 && echo "$o" > approved7; done
-note "  way out: jared approves each pending push (newest wins, older ones are refused): $(V ops | grep -c 'by dan') left pending"
+last=$(V ops | awk '/by alice/{print $1}' | tail -1)
+V ops | awk '/by alice/{print $1}' > ops7
+for o in $(cat ops7); do as_bob V approve -y "$o" >/dev/null 2>&1 && echo "$o" > approved7; done
+note "  way out: bob approves each pending push (newest wins, older ones are refused): $(V ops | grep -c 'by alice') left pending"
 if V delete app/acct-a/token > d8.out 2>&1; then note "  delete after clearing: accepted"; else note "  delete after clearing: refused ($(cat d8.out))"; fi
 note "fleet-drill: PASS"
