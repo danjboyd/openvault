@@ -331,7 +331,9 @@ mod sys {
     use super::Error;
     use core::ptr::NonNull;
     use std::sync::Mutex;
-    use windows_sys::Win32::Foundation::{ERROR_WORKING_SET_QUOTA, GetLastError};
+    use windows_sys::Win32::Foundation::{
+        ERROR_NO_SYSTEM_RESOURCES, ERROR_WORKING_SET_QUOTA, GetLastError,
+    };
     use windows_sys::Win32::System::ErrorReporting::{
         WerRegisterExcludedMemoryBlock, WerUnregisterExcludedMemoryBlock,
     };
@@ -371,39 +373,55 @@ mod sys {
             .ok_or(Error::Map)
     }
 
-    /// Lock `[ptr, ptr+len)`, growing the working set once if Windows
-    /// says the quota is the problem.
+    /// How often to make room before giving up.
+    const TRIES: usize = 16;
+
+    /// Lock `[ptr, ptr+len)`, growing the working set if Windows says the
+    /// quota is the problem. Another thread may take the new room before this
+    /// one does, so it asks for more each time, and tries again.
     fn lock(ptr: *const core::ffi::c_void, len: usize) -> Result<(), Error> {
-        // SAFETY: the range is our own committed allocation.
-        if unsafe { VirtualLock(ptr, len) } != 0 {
+        let try_lock = || {
+            // SAFETY: the range is our own committed allocation.
+            if unsafe { VirtualLock(ptr, len) } != 0 {
+                return Ok(true);
+            }
+            // SAFETY: reads this thread's last error.
+            match unsafe { GetLastError() } {
+                ERROR_WORKING_SET_QUOTA => Ok(false),
+                // Seen for a moment while other threads lock and release.
+                ERROR_NO_SYSTEM_RESOURCES => {
+                    std::thread::sleep(core::time::Duration::from_millis(1));
+                    Ok(false)
+                }
+                _ => Err(Error::Lock),
+            }
+        };
+        if try_lock()? {
             return Ok(());
         }
-        // SAFETY: reads this thread's last error.
-        if unsafe { GetLastError() } != ERROR_WORKING_SET_QUOTA {
-            return Err(Error::Lock);
-        }
         let _g = GROW.lock().map_err(|_| Error::Lock)?;
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: the current-process pseudo-handle; out pointers.
-        let p = unsafe { GetCurrentProcess() };
-        // SAFETY: as above.
-        if unsafe { GetProcessWorkingSetSize(p, &raw mut min, &raw mut max) } == 0 {
-            return Err(Error::Lock);
+        for n in 1..=TRIES {
+            let (mut min, mut max) = (0usize, 0usize);
+            // SAFETY: the current-process pseudo-handle; out pointers.
+            let p = unsafe { GetCurrentProcess() };
+            // SAFETY: as above.
+            if unsafe { GetProcessWorkingSetSize(p, &raw mut min, &raw mut max) } == 0 {
+                return Err(Error::Lock);
+            }
+            let grow = len.checked_mul(2 * n).ok_or(Error::TooLarge)?;
+            let (min, max) = (
+                min.checked_add(grow).ok_or(Error::TooLarge)?,
+                max.checked_add(grow).ok_or(Error::TooLarge)?,
+            );
+            // SAFETY: as above; only ever grows.
+            if unsafe { SetProcessWorkingSetSize(p, min, max) } == 0 {
+                return Err(Error::Lock);
+            }
+            if try_lock()? {
+                return Ok(());
+            }
         }
-        let grow = len.checked_mul(2).ok_or(Error::TooLarge)?;
-        let (min, max) = (
-            min.checked_add(grow).ok_or(Error::TooLarge)?,
-            max.checked_add(grow).ok_or(Error::TooLarge)?,
-        );
-        // SAFETY: as above; only ever grows.
-        if unsafe { SetProcessWorkingSetSize(p, min, max) } == 0 {
-            return Err(Error::Lock);
-        }
-        // SAFETY: as for the first VirtualLock.
-        if unsafe { VirtualLock(ptr, len) } == 0 {
-            return Err(Error::Lock);
-        }
-        Ok(())
+        Err(Error::Lock)
     }
 
     impl Mapping {
@@ -547,6 +565,25 @@ mod tests {
     fn large_multi_page_buffer() {
         let b = LockedBuf::new(3 * 4096 + 1).unwrap();
         assert_eq!(b.as_slice().len(), 3 * 4096 + 1);
+    }
+
+    /// Threads that all need more room at once must not take it from each
+    /// other. Windows gives a process little to begin with, and keeps at most
+    /// 512 blocks out of error reports. Elsewhere the limit is fixed, so this
+    /// stays small.
+    #[test]
+    fn many_threads_lock_at_once() {
+        let each = if cfg!(windows) { 25 } else { 4 };
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    start.wait();
+                    let held: Vec<_> = (0..each).map(|_| LockedBuf::new(32).unwrap()).collect();
+                    assert_eq!(held.len(), each);
+                });
+            }
+        });
     }
 
     /// Rule 1: the mapping is locked, dump-excluded and wipe-on-fork, as
