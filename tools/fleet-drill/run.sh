@@ -124,7 +124,7 @@ V -P "$W/out2/keeper.pub" policy policy.conf > op4.out && note "  admins and pol
 note "fleet-drill restore: PASS"
 exit 0
 fi
-note "== A2: the admin pushes the staged rule; Jared approves (two-person)"
+note "== A2: the admin pushes the staged rule; a second admin approves (two-person)"
 gen_policy > policy.conf
 tick; V policy policy.conf > op.out; tock "dan: policy push"
 cat op.out >> "$LOG"
