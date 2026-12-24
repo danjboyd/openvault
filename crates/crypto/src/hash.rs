@@ -7,6 +7,7 @@
 //! power of two smaller than n. The domain-separation bytes prevent a leaf
 //! from being passed off as an interior node.
 
+#[cfg(feature = "provider-aws-lc")]
 use aws_lc_rs::digest;
 
 /// SHA-512/256 output length.
@@ -15,6 +16,7 @@ pub const HASH_LEN: usize = 32;
 /// A SHA-512/256 digest.
 pub type Hash = [u8; HASH_LEN];
 
+#[cfg(feature = "provider-aws-lc")]
 fn finish(ctx: digest::Context) -> Hash {
     let d = ctx.finish();
     let mut out = [0u8; HASH_LEN];
@@ -26,6 +28,14 @@ fn finish(ctx: digest::Context) -> Hash {
 }
 
 /// SHA-512/256 of the concatenation of `parts`.
+#[cfg(not(feature = "provider-aws-lc"))]
+#[must_use]
+pub fn sha512_256(parts: &[&[u8]]) -> Hash {
+    crate::client::sha512_256(parts)
+}
+
+/// SHA-512/256 of the concatenation of `parts`.
+#[cfg(feature = "provider-aws-lc")]
 #[must_use]
 pub fn sha512_256(parts: &[&[u8]]) -> Hash {
     let mut ctx = digest::Context::new(&digest::SHA512_256);
@@ -35,9 +45,17 @@ pub fn sha512_256(parts: &[&[u8]]) -> Hash {
     finish(ctx)
 }
 
+/// SHA-256, as in the other provider.
+#[cfg(not(feature = "provider-aws-lc"))]
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    crate::client::sha256(data)
+}
+
 /// SHA-256, only where a fixed external algorithm requires it: hardware
 /// keys sign SHA-256 digests (ECDSA P-256 with SHA-256 in TLS and in the
 /// TPM). Everything the vault defines itself uses SHA-512/256.
+#[cfg(feature = "provider-aws-lc")]
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let d = digest::digest(&digest::SHA256, data);
@@ -49,6 +67,14 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// HMAC-SHA-256 (RFC 2104) of the concatenation of `parts` under `key`.
+#[cfg(not(feature = "provider-aws-lc"))]
+#[must_use]
+pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    crate::client::hmac_sha256(key, parts)
+}
+
+/// HMAC-SHA-256 (RFC 2104) of the concatenation of `parts` under `key`.
+#[cfg(feature = "provider-aws-lc")]
 #[must_use]
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     use aws_lc_rs::hmac;

@@ -1,11 +1,14 @@
 //! HKDF-SHA-512 (RFC 5869), from the provider.
 
 use crate::{Error, Result};
+#[cfg(feature = "provider-aws-lc")]
 use aws_lc_rs::hkdf;
 use memlock::LockedBuf;
 
+#[cfg(feature = "provider-aws-lc")]
 struct Len(usize);
 
+#[cfg(feature = "provider-aws-lc")]
 impl hkdf::KeyType for Len {
     fn len(&self) -> usize {
         self.0
@@ -23,6 +26,14 @@ pub fn hkdf_sha512_into(salt: &[u8], ikm: &[u8], info: &[&[u8]], out: &mut [u8])
     if out.is_empty() || out.len() > MAX_OUTPUT {
         return Err(Error::InvalidInput);
     }
+    fill(salt, ikm, info, out)
+}
+
+#[cfg(not(feature = "provider-aws-lc"))]
+use crate::client::hkdf_sha512 as fill;
+
+#[cfg(feature = "provider-aws-lc")]
+fn fill(salt: &[u8], ikm: &[u8], info: &[&[u8]], out: &mut [u8]) -> Result<()> {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA512, salt).extract(ikm);
     let okm = prk
         .expand(info, Len(out.len()))

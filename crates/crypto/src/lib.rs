@@ -17,17 +17,26 @@
 //! | [`tpm`] | TPM2 `MakeCredential` (`KDFa`, `KDFe`, RSA-OAEP, AES-CFB, HMAC) | provider |
 //!
 //! "Provider" is aws-lc-rs (decision #2 seam, `provider-aws-lc` feature).
+//! Client targets it doesn't build for use `provider-client`, which has only
+//! [`hash`], [`kdf`] and what stands on them. With both, aws-lc-rs is used.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
-#[cfg(not(feature = "provider-aws-lc"))]
-compile_error!("openvault-crypto needs a provider feature; only `provider-aws-lc` exists");
+#[cfg(not(any(feature = "provider-aws-lc", feature = "provider-client")))]
+compile_error!("openvault-crypto needs a provider feature: `provider-aws-lc` or `provider-client`");
 
 pub mod aead;
+#[cfg(feature = "provider-client")]
+#[cfg_attr(
+    feature = "provider-aws-lc",
+    allow(dead_code, reason = "aws-lc-rs is used when both are built")
+)]
+mod client;
 pub mod e2e;
 pub mod hash;
 pub mod hsmwrap;
+#[cfg(feature = "provider-aws-lc")]
 pub mod ident;
 pub mod kcv;
 pub mod kdf;
@@ -35,7 +44,9 @@ pub mod keys;
 pub mod record;
 pub mod rng;
 pub mod shamir;
+#[cfg(feature = "provider-aws-lc")]
 pub mod sign;
+#[cfg(feature = "provider-aws-lc")]
 pub mod tpm;
 
 use core::fmt;
