@@ -61,8 +61,9 @@ use `-N openvault` (or `openvault,openvault` with both addresses), whichever
 node they reach. A single-address agent, such as a 0.0.1 agent, then needs only
 its address changed after a takeover, not its name, and a DNS alias moved to
 vault2 does exactly that. Names on the certificates are fixed when they are
-issued: for a vault made without the shared name, it comes at the next
-re-seed or recovery (`-s`/`-S` there too). `tools/shared-name` drills it.
+issued: a vault made without the shared name gets it only from a
+recovery (`vaultd recover` takes the same `-s`/`-S` lists), which is why the live
+vaults use the node list instead. `tools/shared-name` drills it.
 
 The promoted vault now runs without a standby: it takes writes on its
 own, with no second copy until you re-seed, so re-seed next. (Its
