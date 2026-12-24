@@ -642,3 +642,52 @@ fn a_restore_needs_two_admins_and_rolls_back_under_a_newer_root() {
     drop(v);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_requester_cancels_their_own_op_and_frees_the_slot() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    let bob = Admin::new(&mut v, "bob");
+    let alias = alice.alias(&mut v, "alice2");
+    for i in 0..=MAX_PENDING_PER_ADMIN {
+        v.put(&n(&format!("s/{i}")), b"x", [0; 32], NOW).unwrap();
+    }
+    let mut ids = Vec::new();
+    for i in 0..MAX_PENDING_PER_ADMIN {
+        ids.push(alice.delete(&mut a, &mut v, &format!("s/{i}"), NOW).unwrap().0);
+    }
+    let last = format!("s/{MAX_PENDING_PER_ADMIN}");
+    assert_eq!(
+        alice.delete(&mut a, &mut v, &last, NOW).err(),
+        Some(ServiceError::TooManyPending)
+    );
+    let by = |who: &Admin, v: &mut Vault, id: &[u8; 16], now: u64| {
+        cancel(v, id, &who.sign(CANCEL_OP_LABEL, &cancel_op_message(id)), now)
+    };
+    // Only the admin who asked: not another admin, not the same key under
+    // another name, not a signature under another label or over another op.
+    assert_eq!(by(&bob, &mut v, &ids[0], NOW), Err(ServiceError::AdminAuth));
+    assert_eq!(by(&alias, &mut v, &ids[0], NOW), Err(ServiceError::AdminAuth));
+    let wrong_label = alice.sign(APPROVE_OP_LABEL, &cancel_op_message(&ids[0]));
+    assert_eq!(cancel(&mut v, &ids[0], &wrong_label, NOW), Err(ServiceError::AdminAuth));
+    let other_op = alice.sign(CANCEL_OP_LABEL, &cancel_op_message(&ids[1]));
+    assert_eq!(cancel(&mut v, &ids[0], &other_op, NOW), Err(ServiceError::AdminAuth));
+    // Alice withdraws one: it's gone, nothing ran, and her slot is free.
+    assert_eq!(by(&alice, &mut v, &ids[0], NOW), Ok(()));
+    assert!(v.get(&n("s/0"), None).is_ok());
+    assert_eq!(by(&alice, &mut v, &ids[0], NOW), Err(ServiceError::NotFound));
+    assert_eq!(bob.approve(&mut a, &mut v, &ids[0], NOW), Err(ServiceError::NotFound));
+    assert!(alice.delete(&mut a, &mut v, &last, NOW).is_ok());
+    // A lapsed op can't be cancelled (it's swept instead).
+    assert_eq!(
+        by(&alice, &mut v, &ids[1], NOW + OP_SECS),
+        Err(ServiceError::NotFound)
+    );
+    // The others are untouched and still approvable.
+    assert_eq!(
+        bob.approve(&mut a, &mut v, &ids[1], NOW),
+        Ok(Done::Deleted(n("s/1")))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

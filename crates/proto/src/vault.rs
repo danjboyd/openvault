@@ -1210,6 +1210,34 @@ impl Message for AdminApproveOp {
     }
 }
 
+/// `ADMIN_CANCEL_OP`: the requesting admin withdraws their own pending
+/// operation (freeing one of their `MAX_PENDING_PER_ADMIN` slots), signed
+/// over its ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminCancelOp {
+    pub request_id: RequestId,
+    pub op_id: [u8; 16],
+    pub auth: AdminAuth,
+}
+
+impl Message for AdminCancelOp {
+    const TYPE: MsgType = MsgType::AdminCancelOp;
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        out.extend_from_slice(&self.request_id);
+        out.extend_from_slice(&self.op_id);
+        self.auth.write(out)
+    }
+
+    fn decode_body(r: &mut Reader<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            request_id: read_rid(r)?,
+            op_id: r.array()?,
+            auth: AdminAuth::read(r)?,
+        })
+    }
+}
+
 /// One pending two-person operation, as `vaultctl ops` lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingOp {
@@ -1904,6 +1932,7 @@ pub enum VaultMsg {
     AdminEnrollRevoke(AdminById),
     AdminEnrollMigrate(AdminEnrollMigrate),
     AdminApprove(AdminApproveOp),
+    AdminCancelOp(AdminCancelOp),
     AdminOpsPending(AdminSimple),
     AdminAdminAdd(AdminAdminAdd),
     AdminAdminRemove(AdminAdminRemove),
@@ -1971,6 +2000,7 @@ impl VaultMsg {
             Self::AdminEnrollRevoke(_) => MsgType::AdminEnrollRevoke,
             Self::AdminEnrollMigrate(_) => MsgType::AdminEnrollMigrate,
             Self::AdminApprove(_) => MsgType::AdminApprove,
+            Self::AdminCancelOp(_) => MsgType::AdminCancelOp,
             Self::AdminAuditTail(_) => MsgType::AdminAuditTail,
             Self::AdminAuditVerify(_) => MsgType::AdminAuditVerify,
             Self::AdminBackupNow(_) => MsgType::AdminBackupNow,
@@ -2032,6 +2062,7 @@ impl VaultMsg {
             Self::AdminEnrollApprove(m) => &m.request_id,
             Self::AdminEnrollRevoke(m) | Self::AdminPromote(m) => &m.request_id,
             Self::AdminApprove(m) => &m.request_id,
+            Self::AdminCancelOp(m) => &m.request_id,
             Self::AdminEnrollMigrate(m) => &m.request_id,
             Self::AdminAuditTail(m) => &m.request_id,
             Self::AdminRestore(m) => &m.request_id,
@@ -2098,6 +2129,7 @@ impl VaultMsg {
             Self::AdminEnrollRevoke(m) | Self::AdminPromote(m) => m.encode_body(out),
             Self::AdminUnsealWithout(m) => m.encode_body(out),
             Self::AdminApprove(m) => m.encode_body(out),
+            Self::AdminCancelOp(m) => m.encode_body(out),
             Self::AdminEnrollMigrate(m) => m.encode_body(out),
             Self::AdminAuditTail(m) => m.encode_body(out),
             Self::AdminRestore(m) => m.encode_body(out),
@@ -2172,6 +2204,7 @@ impl VaultMsg {
                 Self::AdminEnrollMigrate(AdminEnrollMigrate::decode(payload)?)
             }
             MsgType::AdminApprove => Self::AdminApprove(AdminApproveOp::decode(payload)?),
+            MsgType::AdminCancelOp => Self::AdminCancelOp(AdminCancelOp::decode(payload)?),
             MsgType::AdminOpsPending => Self::AdminOpsPending(AdminSimple::decode(payload)?),
             MsgType::AdminAdminList => Self::AdminAdminList(AdminSimple::decode(payload)?),
             MsgType::AdminAdminAdd => Self::AdminAdminAdd(AdminAdminAdd::decode(payload)?),
@@ -2414,6 +2447,14 @@ mod tests {
                 auth: AdminAuth {
                     cert_der: vec![2; 300],
                     signature: vec![1; 71],
+                },
+            }),
+            VaultMsg::AdminCancelOp(AdminCancelOp {
+                request_id: RID,
+                op_id: [6; 16],
+                auth: AdminAuth {
+                    cert_der: vec![2; 300],
+                    signature: vec![1; 72],
                 },
             }),
             VaultMsg::AdminOpsPending(simple.clone()),

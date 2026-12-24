@@ -162,6 +162,18 @@ skips the question, for scripts.
 The vault refuses the administrator who asked (by name, certificate or
 key), an administrator removed since asking, an expired operation, and
 any second approval.
+.Pp
+Each administrator may have at most eight operations pending at once,
+each for up to 24 hours; past that, new requests are refused
+.Pq vault error 12
+until one is approved, cancelled or expires.
+.It Cm cancel Ar opid
+Withdraw one of your own pending operations, including an approved
+break-glass read not yet collected.
+Nothing runs; the operation is deleted and its slot freed.
+Only the administrator who asked
+.Pq same name, certificate and key
+can cancel it; the cancellation is in the audit log.
 .It Cm admin list
 List the administrators the vault accepts, with the SHA-256 fingerprints
 of their certificates.

@@ -76,6 +76,7 @@ pub fn describe(req: &VaultMsg) -> Described {
         VaultMsg::AdminEnrollRevoke(_) => op("enroll-revoke"),
         VaultMsg::AdminEnrollMigrate(_) => op("enroll-migrate"),
         VaultMsg::AdminApprove(_) => op("approve"),
+        VaultMsg::AdminCancelOp(_) => op("cancel"),
         VaultMsg::AdminOpsPending(_) => op("ops-pending"),
         VaultMsg::AdminOpGet(_) => op("op-get"),
         VaultMsg::AdminAdminAdd(_) => op("admin-add"),
