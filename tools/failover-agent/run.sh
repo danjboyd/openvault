@@ -6,9 +6,9 @@
 #   2. Pointed at the promoted standby's name, the same enrollment (same
 #      client certificate) works: a new secret written after the takeover is
 #      served, and a rotation reaches it.
-#   4. Revoked, the host loses its cached copies and can't reconnect.
 #   3. Pointed at the standby's address but still naming the old primary,
 #      TLS refuses: the server name must change too (docs/runbooks/standby.md).
+#   4. Revoked, the host loses its cached copies and can't reconnect.
 #   sh tools/failover-agent/run.sh target/release
 # Needs sudo or doas (vaultd as root, for memory locking) and a C compiler.
 set -eu

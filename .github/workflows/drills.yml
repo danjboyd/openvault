@@ -12,6 +12,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: TPM library (vault-agent links tss2 by default)
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libtss2-dev pkg-config
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: Build the vault binaries
