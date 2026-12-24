@@ -1550,3 +1550,19 @@ behind its seam until the owner decides otherwise.
   start a new helper, so if the helper exits the agent stops and launchd
   (`KeepAlive`) restarts the whole job. `-u` names the account (the
   test Mac, where no user can be created, uses `nobody`).
+- **N75. A second, client-only crypto provider (`provider-client`).**
+  The password-manager page runs in a browser (wasm32-unknown-unknown),
+  where aws-lc-rs doesn't build. `openvault-crypto` gains an off-by-default
+  feature that takes SHA-512/256, SHA-256, HMAC-SHA-256 and HKDF-SHA-512
+  from RustCrypto's `sha2`, `hmac` and `hkdf`. If both providers are built,
+  aws-lc-rs is used. Without aws-lc there are no `sign`, `tpm` or `ident`
+  modules, so no vault host or agent can be built on it alone. A test
+  compares every function with aws-lc-rs around the block sizes; the
+  Wycheproof and FIPS vectors run under both. This isn't decision #2's
+  fallback (F3): our own programs still build only aws-lc-rs.
+  `openvault-memlock` gets `unlocked-browser`, off by default and only for
+  wasm32 with `target_os = "unknown"`. There, buffers are ordinary memory,
+  still wiped on drop, because a browser page can't lock memory. WASI
+  and every other target still fail closed (`Unsupported`). A crate that
+  gives locking up has to name the feature. Contributed by the
+  password-manager agent, and reviewed here.

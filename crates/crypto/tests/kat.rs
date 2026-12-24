@@ -157,6 +157,7 @@ fn hkdf_sha512_wycheproof() {
     c.done(80);
 }
 
+#[cfg(feature = "provider-aws-lc")]
 #[test]
 fn ed25519_wycheproof() {
     let v = load("ed25519_test.json");
@@ -177,12 +178,14 @@ fn ed25519_wycheproof() {
     c.done(150);
 }
 
+#[cfg(feature = "provider-aws-lc")]
 fn has_ctx(t: &Value) -> bool {
     t.get("ctx")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
 }
 
+#[cfg(feature = "provider-aws-lc")]
 #[test]
 fn mldsa65_verify_wycheproof() {
     let v = load("mldsa_65_verify_test.json");
@@ -218,6 +221,7 @@ fn mldsa65_verify_wycheproof() {
     c.done(100);
 }
 
+#[cfg(feature = "provider-aws-lc")]
 #[test]
 fn mldsa65_keygen_from_seed_wycheproof() {
     let v = load("mldsa_65_sign_seed_test.json");
@@ -284,6 +288,7 @@ fn sha512_256_fips180_4() {
     );
 }
 
+#[cfg(feature = "provider-aws-lc")]
 #[test]
 fn ecdsa_p256_sha256_wycheproof() {
     let v = load("ecdsa_secp256r1_sha256_test.json");

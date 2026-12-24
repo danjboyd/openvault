@@ -11,6 +11,12 @@ publish.workspace = true
 [lib]
 name = "memlock"
 
+[features]
+# In a browser's WebAssembly (wasm32-unknown-unknown) nothing can be locked, so
+# buffers fail there. This gives that up: they become ordinary memory, still
+# wiped on drop. It changes nothing on any other target.
+unlocked-browser = []
+
 [lints.rust]
 # This is the one audited memory-locking module the spec allows to use unsafe.
 unsafe_code = "deny"
