@@ -36,6 +36,18 @@ pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
+#[cfg(feature = "passphrase")]
+pub(crate) fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+    // HMAC takes a key of any length, so this can't fail.
+    let Ok(mut m) = hmac::Hmac::<Sha512>::new_from_slice(key) else {
+        std::process::abort();
+    };
+    for p in parts {
+        m.update(p);
+    }
+    m.finalize().into_bytes().into()
+}
+
 /// The caller has checked the length of `out`.
 pub(crate) fn hkdf_sha512(salt: &[u8], ikm: &[u8], info: &[&[u8]], out: &mut [u8]) -> Result<()> {
     hkdf::Hkdf::<Sha512>::new(Some(salt), ikm)
@@ -60,6 +72,11 @@ mod tests {
             assert_eq!(
                 super::hmac_sha256(a, &[b, a]),
                 crate::hash::hmac_sha256(a, &[b, a])
+            );
+            #[cfg(feature = "passphrase")]
+            assert_eq!(
+                super::hmac_sha512(a, &[b, a]),
+                crate::hash::hmac_sha512(a, &[b, a])
             );
             for len in [1, 32, 64, 65, 500, crate::kdf::MAX_OUTPUT] {
                 for (salt, ikm) in [(a, b), (&b""[..], a), (a, &b"k"[..])] {
