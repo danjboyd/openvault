@@ -53,6 +53,12 @@ pub const ROOT_FILE: &str = "root";
 /// 3): holds the batch's signed root, and lets `open` discard more than
 /// one uncommitted record if the batch was cut short.
 pub const CATCHUP_FILE: &str = "catchup";
+/// Plain metrics: when each pending two-person operation was requested
+/// (its record's `created_at`, one decimal per line, oldest first), so a
+/// credential-free exporter can count them before an admin reaches the
+/// limit of eight (`packaging/root-metrics.sh`). Who asked is sealed and
+/// isn't here. Rewritten after a commit only when it changes.
+pub const PENDING_FILE: &str = "pending";
 
 /// Store failures. Messages carry no data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +202,7 @@ impl Store {
             std::fs::remove_file(dir.join(CATCHUP_FILE))?;
             fsutil::sync_dir(dir)?;
         }
+        store.note_pending();
         Ok(store)
     }
 
@@ -505,7 +512,9 @@ impl Store {
         self.catchup = None;
         self.index_through(self.records.len())?;
         std::fs::remove_file(self.dir.join(CATCHUP_FILE))?;
-        fsutil::sync_dir(&self.dir)
+        fsutil::sync_dir(&self.dir)?;
+        self.note_pending();
+        Ok(())
     }
 
     /// Undo a catch-up in place: the log cut back, the records and tree
@@ -598,7 +607,29 @@ impl Store {
             .map_err(|_| StoreError::Corrupt)?;
         fsutil::replace(&self.dir, ROOT_FILE, &root.encode())?;
         self.root = Some(root.clone());
-        self.index_through(self.records.len())
+        self.index_through(self.records.len())?;
+        self.note_pending();
+        Ok(())
+    }
+
+    /// [`PENDING_FILE`] for what is committed now. Metrics only: a failure
+    /// never fails the commit it follows.
+    fn note_pending(&self) {
+        let mut times: Vec<u64> = self
+            .list(crate::ops::PENDING_PREFIX)
+            .iter()
+            .filter_map(|(n, _)| self.latest(n).map(Record::created_at))
+            .collect();
+        times.sort_unstable();
+        let mut text = String::new();
+        for t in &times {
+            text.push_str(&t.to_string());
+            text.push('\n');
+        }
+        let path = self.dir.join(PENDING_FILE);
+        if fsutil::read_opt(&path).ok().flatten().as_deref() != Some(text.as_bytes()) {
+            let _ = fsutil::replace(&self.dir, PENDING_FILE, text.as_bytes());
+        }
     }
 
     /// A standby drops whatever it holds uncommitted: a catch-up the

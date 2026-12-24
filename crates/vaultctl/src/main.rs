@@ -401,7 +401,7 @@ fn show(reply: VaultMsg) -> Result<(), String> {
             eprintln!("a second admin must run: vaultctl approve {id}");
         }
         VaultMsg::AdminOpList(l) => {
-            for e in l.entries {
+            for e in &l.entries {
                 println!(
                     "{}\tby {}\texpires {}\t{}",
                     vaultd::pki::hex16(&e.op_id),
@@ -409,6 +409,10 @@ fn show(reply: VaultMsg) -> Result<(), String> {
                     e.expires_at,
                     e.summary
                 );
+            }
+            // For people, on stderr so scripts reading stdout don't change.
+            for line in ops_summary(&l.entries, now()?) {
+                eprintln!("{line}");
             }
         }
         VaultMsg::AdminAuditEntries(a) => {
@@ -588,6 +592,33 @@ fn audit_check(c: &Conn, log: &str) -> Result<(), String> {
         }
     );
     Ok(())
+}
+
+/// Per requester: how many of the allowed pending operations they hold and
+/// when the next one lapses, for `vaultctl ops`.
+fn ops_summary(entries: &[proto::vault::PendingOp], now: u64) -> Vec<String> {
+    let mut by: std::collections::BTreeMap<&str, (usize, u64)> = std::collections::BTreeMap::new();
+    for e in entries {
+        let s = by.entry(e.requested_by.as_str()).or_insert((0, u64::MAX));
+        s.0 = s.0.saturating_add(1);
+        s.1 = s.1.min(e.expires_at);
+    }
+    let max = vaultd::ops::MAX_PENDING_PER_ADMIN;
+    by.into_iter()
+        .map(|(who, (n, next))| {
+            let left = next.saturating_sub(now);
+            let full = if n >= max {
+                ": full; new requests are refused until one is approved, cancelled or lapses"
+            } else {
+                ""
+            };
+            format!(
+                "{who}: {n} of {max} pending, next lapses in {}h{:02}m{full}",
+                left / 3600,
+                left % 3600 / 60
+            )
+        })
+        .collect()
 }
 
 fn now() -> Result<u64, String> {
@@ -1043,6 +1074,28 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ops_summary_counts_per_admin() {
+        let op = |who: &str, expires_at| proto::vault::PendingOp {
+            op_id: [0; 16],
+            kind: 1,
+            summary: String::new(),
+            requested_by: who.into(),
+            expires_at,
+            review: [0; 32],
+        };
+        let mut ops = vec![op("bob", 1000 + 3600), op("alice", 1000 + 7260)];
+        ops.extend((0..7).map(|_| op("alice", 1000 + 86_400)));
+        assert_eq!(
+            super::ops_summary(&ops, 1000),
+            [
+                "alice: 8 of 8 pending, next lapses in 2h01m: full; new requests are refused until one is approved, cancelled or lapses",
+                "bob: 1 of 8 pending, next lapses in 1h00m",
+            ]
+        );
+        assert!(super::ops_summary(&[], 1000).is_empty());
+    }
+
     use super::*;
     use proto::vault::ErrorCode;
 

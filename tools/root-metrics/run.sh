@@ -2,7 +2,8 @@
 # Drill for packaging/root-metrics.sh. Synthetic root files: a good one
 # reads back its fields; a missing, short, long or wrong-format file
 # gives openvault_root_ok 0. With a target/release dir, also a real root
-# from a throwaway `vaultd init` (synthetic shares, discarded).
+# from a throwaway `vaultd init` (synthetic shares, discarded). Also the
+# pending-operation count from DATADIR/pending.
 #   sh tools/root-metrics/run.sh [target/release]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -74,6 +75,21 @@ rm "$W/d/root"; sh "$exp" -d "$W/d" -o "$W/m.prom"
 [ "$(metric openvault_root_ok)" = 0 ] || fail "missing accepted"
 ok "a missing root gives ok 0"
 
+# DATADIR/pending: no file (an older vaultd) is 0; lapsed lines (older
+# than a day) and junk don't count; the oldest live one gives the age.
+[ "$(metric openvault_pending_ops)" = 0 ] && [ "$(metric openvault_pending_ops_oldest_age_seconds)" = 0 ] ||
+    fail "no pending file"
+ok "no pending file gives 0 pending"
+now=$(date +%s)
+printf '%s\n' $((now - 90000)) $((now - 3600)) $((now - 60)) junk $((now - 10)) > "$W/d/pending"
+sh "$exp" -d "$W/d" -o "$W/m.prom"
+[ "$(metric openvault_pending_ops)" = 3 ] || fail "pending count"
+age=$(metric openvault_pending_ops_oldest_age_seconds)
+[ "$age" -ge 3600 ] && [ "$age" -le 3610 ] || fail "oldest age $age"
+: > "$W/d/pending"; sh "$exp" -d "$W/d" -o "$W/m.prom"
+[ "$(metric openvault_pending_ops)" = 0 ] || fail "empty pending file"
+ok "pending: 3 live of 4 timed lines, lapsed and junk skipped, oldest an hour; empty is 0"
+
 if [ -n "$B" ]; then
     B=$(cd "$B" && pwd)
     mkdir "$W/v"; chmod 0711 "$W"
@@ -82,6 +98,8 @@ if [ -n "$B" ]; then
     [ "$(metric openvault_root_ok)" = 1 ] || fail "real root not ok"
     s=$(metric openvault_root_signed_timestamp_seconds); now=$(date +%s)
     [ $((now - s)) -le 60 ] || fail "real root time $s"
-    ok "a real root from vaultd init parses (counter $(metric openvault_root_counter), tree $(metric openvault_root_tree_size))"
+    $SUDO test -f "$W/v/pending" || fail "vaultd init wrote no pending file"
+    [ "$(metric openvault_pending_ops)" = 0 ] || fail "a new vault has pending ops"
+    ok "a real root from vaultd init parses (counter $(metric openvault_root_counter), tree $(metric openvault_root_tree_size)); pending 0"
 fi
 echo "root-metrics: PASS ($n checks)"

@@ -667,6 +667,12 @@ fn the_requester_cancels_their_own_op_and_frees_the_slot() {
         alice.delete(&mut a, &mut v, &last, NOW).err(),
         Some(ServiceError::TooManyPending)
     );
+    // The plain metrics file counts them, with when each was asked.
+    let pending_file = || std::fs::read_to_string(dir.join(crate::store::PENDING_FILE)).unwrap();
+    assert_eq!(
+        pending_file(),
+        format!("{NOW}\n").repeat(MAX_PENDING_PER_ADMIN)
+    );
     let by = |who: &Admin, v: &mut Vault, id: &[u8; 16], now: u64| {
         cancel(
             v,
@@ -694,6 +700,7 @@ fn the_requester_cancels_their_own_op_and_frees_the_slot() {
     );
     // Alice withdraws one: it's gone, nothing ran, and her slot is free.
     assert_eq!(by(&alice, &mut v, &ids[0], NOW), Ok(()));
+    assert_eq!(pending_file().lines().count(), MAX_PENDING_PER_ADMIN - 1);
     assert!(v.get(&n("s/0"), None).is_ok());
     assert_eq!(
         by(&alice, &mut v, &ids[0], NOW),

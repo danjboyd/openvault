@@ -20,7 +20,16 @@
 #   openvault_root_tree_size          log records it covers
 #   openvault_root_signed_timestamp_seconds   when vaultd signed it
 #   openvault_root_ok                 1 if the file read and parsed, else 0
+#   openvault_pending_ops             two-person operations waiting for a
+#                                     second admin (from DATADIR/pending;
+#                                     each admin may have at most 8)
+#   openvault_pending_ops_oldest_age_seconds  how long the oldest has waited
 #   openvault_root_metrics_timestamp_seconds  when this script ran
+#
+# DATADIR/pending (vaultd 0.0.2 and later) lists when each pending
+# operation was asked, one time per line; who asked is sealed and isn't
+# there. One older than a day has lapsed and isn't counted. Without the
+# file (an older vaultd), both pending metrics are 0.
 set -eu
 PATH=/bin:/usr/bin:/sbin:/usr/sbin
 dir=/var/openvault
@@ -66,6 +75,14 @@ if [ -f "$root" ] && [ "$(wc -c < "$root" | tr -d ' ')" = "$encoded_len" ] &&
 fi
 
 now=$(date +%s)
+pending=0 oldest_age=0
+if [ -f "$dir/pending" ]; then
+    # shellcheck disable=SC2046
+    set -- $(awk -v now="$now" '
+        /^[0-9]+$/ && $1 + 86400 > now { n++; if (min == "" || $1 < min) min = $1 }
+        END { printf "%d %d\n", n, (n ? now - min : 0) }' "$dir/pending")
+    pending=$1 oldest_age=$2
+fi
 tmp=$out.tmp
 {
     echo "# HELP openvault_root_counter Counter of this node's committed database root."
@@ -80,6 +97,12 @@ tmp=$out.tmp
     echo "# HELP openvault_root_ok 1 if the root file was read and parsed."
     echo "# TYPE openvault_root_ok gauge"
     echo "openvault_root_ok $ok"
+    echo "# HELP openvault_pending_ops Two-person operations waiting for a second admin (at most 8 per admin)."
+    echo "# TYPE openvault_pending_ops gauge"
+    echo "openvault_pending_ops $pending"
+    echo "# HELP openvault_pending_ops_oldest_age_seconds How long the oldest pending operation has waited."
+    echo "# TYPE openvault_pending_ops_oldest_age_seconds gauge"
+    echo "openvault_pending_ops_oldest_age_seconds $oldest_age"
     echo "# HELP openvault_root_metrics_timestamp_seconds When this exporter last ran."
     echo "# TYPE openvault_root_metrics_timestamp_seconds gauge"
     echo "openvault_root_metrics_timestamp_seconds $now"
