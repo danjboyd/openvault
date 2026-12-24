@@ -12,7 +12,7 @@
 
 COMMENT =	on-prem post-quantum secrets vault (server and tools)
 
-V =		0.0.1
+V =		0.0.2
 DIST_TUPLE =	github danjboyd openvault v${V} .
 PKGNAME =	openvault-${V}
 CATEGORIES =	security
