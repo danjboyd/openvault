@@ -1,9 +1,9 @@
 name: drills
 on:
   push:
-    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/m2-smoke/fetch.c', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
+    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/m2-smoke/fetch.c', 'tools/m3-tpm/**', 'tools/tpm-check/**', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
   pull_request:
-    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/m2-smoke/fetch.c', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
+    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/m2-smoke/fetch.c', 'tools/m3-tpm/**', 'tools/tpm-check/**', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
 permissions:
   contents: read
 jobs:
@@ -28,3 +28,24 @@ jobs:
         run: sh tools/restore-drill/run.sh target/release
       - name: Failover seen from a host (cache, repoint by name, same enrollment)
         run: sh tools/failover-agent/run.sh target/release
+  tpm-drills:
+    # TPM enrollment, credential activation, renewal and the suspend after a
+    # PCR change, on swtpm: the paths the unit tests can't reach.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: swtpm, tpm2-tools and the TPM library
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends swtpm swtpm-tools tpm2-tools libtss2-dev pkg-config
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the vault binaries
+        run: |
+          cargo build --locked --release --bin vaultd --bin vaultctl --bin vault-agent --bin vault-collect
+          cargo build --locked --release -p openvault-client-ffi
+      - name: MakeCredential and the agent's TPM back end on swtpm
+        run: sh tools/tpm-check/run.sh
+      - name: M3 on swtpm (T1 enrollment, suspend on a PCR change, re-approval)
+        run: sh tools/m3-tpm/run.sh target/release
