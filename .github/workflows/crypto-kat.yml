@@ -23,6 +23,10 @@ jobs:
         run: |
           cargo test --locked -p openvault-crypto --no-default-features --features provider-client
           cargo test --locked -p openvault-crypto --features provider-client
+      - name: passphrase (Argon2id, HMAC-SHA-512), with each provider
+        run: |
+          cargo test --locked -p openvault-crypto --features passphrase
+          cargo test --locked -p openvault-crypto --no-default-features --features passphrase,provider-client
   browser-build:
     # provider-client and memlock's unlocked-browser build for a browser page.
     # A library build only: the page supplies getrandom's custom back end.

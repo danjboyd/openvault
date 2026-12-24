@@ -1566,3 +1566,12 @@ behind its seam until the owner decides otherwise.
   and every other target still fail closed (`Unsupported`). A crate that
   gives locking up has to name the feature. Contributed by the
   password-manager agent, and reviewed here.
+- **N76. Argon2id and HMAC-SHA-512 for another project, off by default.**
+  danjboyd/PasswordManager uses this crate and needs both. They live here,
+  behind the `passphrase` feature, so that it doesn't wrap primitives of its
+  own. The vault doesn't use them. The caller gives every Argon2 parameter:
+  there are no defaults. The crate refuses what is too weak or would use up
+  the machine, because parameters read from a file are an attacker's to
+  choose: 19 MiB to 4 GiB, 1 to 16 passes, 1 to 16 lanes, a salt of 16 to 64
+  bytes and an output of 16 to 64 bytes. The working memory is too large to
+  lock. It is wiped after use, but could reach swap in between.
