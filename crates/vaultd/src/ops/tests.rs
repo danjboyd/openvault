@@ -141,11 +141,11 @@ fn bad_requests_and_approvals_are_refused() {
     // Stale or future requests (held back by a frontend) are refused.
     assert_eq!(
         alice.delete(&mut a, &mut v, "db/pw", NOW - 301).err(),
-        Some(ServiceError::Policy)
+        Some(ServiceError::Stale)
     );
     assert_eq!(
         alice.delete(&mut a, &mut v, "db/pw", NOW + 301).err(),
-        Some(ServiceError::Policy)
+        Some(ServiceError::Stale)
     );
     // A secret that doesn't exist, or a reserved one, can't be deleted.
     assert_eq!(
@@ -218,7 +218,7 @@ fn policy_push_waits_for_approval_and_still_refuses_rollback() {
     // The older one would roll the policy back: refused, and consumed.
     assert_eq!(
         bob.approve(&mut a, &mut v, &id1, NOW + 7200),
-        Err(ServiceError::Policy)
+        Err(ServiceError::Stale)
     );
     assert!(pending(&mut a, &mut v, NOW + 7200).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
@@ -479,7 +479,7 @@ fn replays_and_floods_are_refused() {
     let (id, _) = request(&mut a, &mut v, op.clone(), NOW, &auth, NOW).unwrap();
     assert_eq!(
         request(&mut a, &mut v, op.clone(), NOW, &auth, NOW).err(),
-        Some(ServiceError::Policy)
+        Some(ServiceError::Stale)
     );
     // Still refused once it has been approved and run.
     assert_eq!(
@@ -489,7 +489,7 @@ fn replays_and_floods_are_refused() {
     v.put(&n("s/0"), b"again", [0; 32], NOW).unwrap();
     assert_eq!(
         request(&mut a, &mut v, op, NOW, &auth, NOW).err(),
-        Some(ServiceError::Policy)
+        Some(ServiceError::Stale)
     );
     // At most MAX_PENDING_PER_ADMIN pending per admin; others unaffected.
     for i in 1..=MAX_PENDING_PER_ADMIN {
@@ -499,7 +499,7 @@ fn replays_and_floods_are_refused() {
     }
     assert_eq!(
         alice.delete(&mut a, &mut v, "s/0", NOW + 1).err(),
-        Some(ServiceError::Policy)
+        Some(ServiceError::TooManyPending)
     );
     assert!(bob.delete(&mut a, &mut v, "s/0", NOW).is_ok());
     std::fs::remove_dir_all(dir).unwrap();

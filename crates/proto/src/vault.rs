@@ -43,6 +43,12 @@ impl ErrorCode {
     pub const ROLLED_BACK: Self = Self(10);
     /// Unseal refused: no rollback witness could be reached (DECISIONS N40).
     pub const NO_WITNESS: Self = Self(11);
+    /// The admin already has the most pending operations the vault allows
+    /// (`MAX_PENDING_PER_ADMIN`): approve, cancel or let some expire first.
+    pub const TOO_MANY_PENDING: Self = Self(12);
+    /// The signed request is stale: outside the clock window, already
+    /// submitted, or (for a policy) not newer than the policy in force.
+    pub const STALE: Self = Self(13);
 }
 
 /// Trust tiers (spec § Trust tiers).

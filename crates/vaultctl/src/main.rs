@@ -334,6 +334,16 @@ fn error_text(code: proto::vault::ErrorCode) -> String {
         C::NO_WITNESS => {
             "unseal refused: no rollback witness could be reached (see the vault's log)"
         }
+        C::TOO_MANY_PENDING => {
+            "you already have the most pending operations the vault allows (8, each \
+             waiting up to 24 h): see `vaultctl ops`; another admin approves them, or \
+             you cancel one with `vaultctl cancel OPID`"
+        }
+        C::STALE => {
+            "stale request: check this machine's clock; a policy must also be newer than \
+             the one in force, and a request already submitted can't be sent again \
+             (see `vaultctl ops`)"
+        }
         _ => return format!("vault error {}", code.0),
     };
     format!("vault error {}: {what}", code.0)
@@ -1108,7 +1118,7 @@ mod tests {
 
     #[test]
     fn error_text_names_every_code() {
-        for n in 1..=11u16 {
+        for n in 1..=13u16 {
             let t = error_text(ErrorCode(n));
             assert!(t.starts_with(&format!("vault error {n}: ")), "{t}");
         }

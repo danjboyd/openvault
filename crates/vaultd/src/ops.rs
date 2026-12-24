@@ -301,9 +301,11 @@ fn fresh(issued_at: u64, now: u64) -> bool {
 /// operation's signs [`op_message`] over [`Op::encode`].
 ///
 /// # Errors
-/// [`ServiceError::AdminAuth`]; [`ServiceError::Policy`] for a stale
-/// request or a bad policy; [`ServiceError::NotFound`] for a delete of a
-/// secret that doesn't exist; vault errors.
+/// [`ServiceError::AdminAuth`]; [`ServiceError::Stale`] for a stale or
+/// replayed request; [`ServiceError::TooManyPending`] past
+/// [`MAX_PENDING_PER_ADMIN`]; [`ServiceError::Policy`] for a bad policy;
+/// [`ServiceError::NotFound`] for a delete of a secret that doesn't exist;
+/// vault errors.
 pub fn request<S: Storage>(
     a: &mut Agents,
     v: &mut Vault<S>,
@@ -318,7 +320,7 @@ pub fn request<S: Storage>(
         let admin =
             v.verify_admin_id(auth, OP_LABEL, &op_message(issued_at, &op.encode()?), now)?;
         if !fresh(issued_at, now) {
-            return Err(ServiceError::Policy);
+            return Err(ServiceError::Stale);
         }
         runnable(v, &op)?;
         admin
@@ -327,14 +329,14 @@ pub fn request<S: Storage>(
     let name = record_name(&op_id)?;
     // A replay, pending or already approved, finds its record.
     if v.ever_written(&name) {
-        return Err(ServiceError::Policy);
+        return Err(ServiceError::Stale);
     }
     let mine = load_all(v)?
         .iter()
         .filter(|(_, p)| p.requester_key == who.key && p.expires_at > now)
         .count();
     if mine >= MAX_PENDING_PER_ADMIN {
-        return Err(ServiceError::Policy);
+        return Err(ServiceError::TooManyPending);
     }
     let op = match op {
         // The approver sees, and the requester gets, one fixed version.

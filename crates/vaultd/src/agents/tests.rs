@@ -540,7 +540,7 @@ fn reserved_policy_and_bad_policy_refused() {
     // Replaying it (same or older issue time) is refused, as is a future time.
     assert_eq!(
         admin.push(&mut a, &mut v, p1, NOW),
-        Err(ServiceError::Policy)
+        Err(ServiceError::Stale)
     );
     assert_eq!(
         admin.push(
@@ -549,7 +549,7 @@ fn reserved_policy_and_bad_policy_refused() {
             b"secret \"b\" { }",
             NOW + POLICY_CLOCK_SKEW + 1
         ),
-        Err(ServiceError::Policy)
+        Err(ServiceError::Stale)
     );
     // So is a stale one held back and applied later.
     let auth = adminsig::sign(
@@ -567,7 +567,7 @@ fn reserved_policy_and_bad_policy_refused() {
             &auth,
             NOW + 1 + POLICY_CLOCK_SKEW + 1
         ),
-        Err(ServiceError::Policy)
+        Err(ServiceError::Stale)
     );
     // A signature over different text is refused.
     let auth = adminsig::sign(

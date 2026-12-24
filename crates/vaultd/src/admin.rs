@@ -75,6 +75,8 @@ fn code_for(e: ServiceError) -> ErrorCode {
         ServiceError::NotInitialised => ErrorCode::SEALED,
         ServiceError::RolledBack => ErrorCode::ROLLED_BACK,
         ServiceError::NoWitness => ErrorCode::NO_WITNESS,
+        ServiceError::TooManyPending => ErrorCode::TOO_MANY_PENDING,
+        ServiceError::Stale => ErrorCode::STALE,
         // (Any other HSM error: no HSM here, or none answering.)
         ServiceError::StandbyUnavailable
         | ServiceError::StandbyDiverged
