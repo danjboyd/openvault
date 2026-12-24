@@ -1550,3 +1550,8 @@ behind its seam until the owner decides otherwise.
   start a new helper, so if the helper exits the agent stops and launchd
   (`KeepAlive`) restarts the whole job. `-u` names the account (the
   test Mac, where no user can be created, uses `nobody`).
+- **N77. Locked memory on iPhone.** `memlock` failed closed on iOS, so an
+  app built on `crypto` couldn't hold a key there. It now does what N72
+  does on macOS: `mlock` and `minherit(VM_INHERIT_NONE)`. An iPhone app
+  can't fork, and iOS writes no core dumps for apps, so there is nothing
+  more to switch off. Nothing of the vault itself runs on iOS.

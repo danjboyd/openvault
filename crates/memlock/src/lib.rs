@@ -261,7 +261,7 @@ mod sys {
             // reading zeros, so the secret still never reaches the child.
             // Core dumps are off for the whole process instead
             // (`sandbox::harden`, RLIMIT_CORE 0). An iPhone app can't fork,
-            // and iOS writes no core dumps (DECISIONS N75).
+            // and iOS writes no core dumps (DECISIONS N77).
             // SAFETY: the range is exactly our own mapping.
             let rc = unsafe {
                 libc::minherit(
