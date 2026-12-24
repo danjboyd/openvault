@@ -44,9 +44,9 @@ use proto::SecretName;
 mod signer;
 
 use proto::vault::{
-    AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminCancelOp, AdminAuditTail, AdminById, AdminDelete,
-    AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList, AdminOpGet,
-    AdminPolicyPush, AdminRestore, AdminSimple, AdminUnsealWithout, Tier, VaultMsg,
+    AdminAdminAdd, AdminAdminRemove, AdminApproveOp, AdminAuditTail, AdminById, AdminCancelOp,
+    AdminDelete, AdminEkcaPush, AdminEnrollApproval, AdminEnrollBegin, AdminGet, AdminList,
+    AdminOpGet, AdminPolicyPush, AdminRestore, AdminSimple, AdminUnsealWithout, Tier, VaultMsg,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;

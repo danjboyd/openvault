@@ -969,3 +969,167 @@ fn clone_claim_suspends_and_admin_reapproval_restores() {
     ));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A self-signed CA certificate, PEM, as an EK CA bundle holds.
+fn ca_pem() -> String {
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    p.self_signed(&kp).unwrap().pem()
+}
+
+#[test]
+fn ekca_push_is_signed_fresh_and_parses() {
+    let (dir, mut v) = vault();
+    let admin = Admin::new(&mut v);
+    let push = |v: &mut Vault, who: &Admin, bundle: &[u8], at: u64, now: u64| {
+        let auth = adminsig::sign(
+            &who.key,
+            &who.cert,
+            adminsig::EKCA_LABEL,
+            &adminsig::ekca_message(at, bundle),
+        )
+        .unwrap();
+        Agents::push_ekca(v, bundle, at, &auth, now)
+    };
+    let one = ca_pem();
+    let two = format!("{}{}", ca_pem(), ca_pem());
+    // Junk, a PEM block that isn't a certificate, and a damaged one: refused
+    // before the signature is even looked at.
+    for bad in [
+        &b"not pem at all"[..],
+        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+    ] {
+        assert_eq!(
+            push(&mut v, &admin, bad, NOW, NOW),
+            Err(ServiceError::Policy),
+            "{bad:?}"
+        );
+    }
+    // A signature under another label, or over another bundle, is refused.
+    let other = adminsig::sign(
+        &admin.key,
+        &admin.cert,
+        adminsig::POLICY_LABEL,
+        &adminsig::ekca_message(NOW, one.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(
+        Agents::push_ekca(&mut v, one.as_bytes(), NOW, &other, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    let wrong = adminsig::sign(
+        &admin.key,
+        &admin.cert,
+        adminsig::EKCA_LABEL,
+        &adminsig::ekca_message(NOW, two.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(
+        Agents::push_ekca(&mut v, one.as_bytes(), NOW, &wrong, NOW),
+        Err(ServiceError::AdminAuth)
+    );
+    // Outside the clock window either way: stale.
+    assert_eq!(
+        push(
+            &mut v,
+            &admin,
+            one.as_bytes(),
+            NOW - POLICY_CLOCK_SKEW - 1,
+            NOW
+        ),
+        Err(ServiceError::Stale)
+    );
+    assert_eq!(
+        push(
+            &mut v,
+            &admin,
+            one.as_bytes(),
+            NOW + POLICY_CLOCK_SKEW + 1,
+            NOW
+        ),
+        Err(ServiceError::Stale)
+    );
+    // A good one is stored; the same or an older time again is a replay.
+    assert_eq!(push(&mut v, &admin, one.as_bytes(), NOW, NOW), Ok(()));
+    assert_eq!(ekca(&mut v).unwrap(), one.as_bytes());
+    assert_eq!(
+        push(&mut v, &admin, two.as_bytes(), NOW, NOW),
+        Err(ServiceError::Stale)
+    );
+    assert_eq!(
+        push(&mut v, &admin, two.as_bytes(), NOW - 1, NOW),
+        Err(ServiceError::Stale)
+    );
+    // A newer one replaces it; an empty bundle (trust no EK CA) is allowed.
+    assert_eq!(
+        push(&mut v, &admin, two.as_bytes(), NOW + 1, NOW + 1),
+        Ok(())
+    );
+    assert_eq!(ekca(&mut v).unwrap(), two.as_bytes());
+    assert_eq!(push(&mut v, &admin, b"", NOW + 2, NOW + 2), Ok(()));
+    assert!(ekca(&mut v).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Makes the `quote` field for a nonce and evidence.
+type Quote<'a> = &'a dyn Fn(&[u8; 32], &[u8]) -> Vec<u8>;
+
+#[test]
+fn malformed_evidence_is_denied_and_revoke_is_idempotent() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let h = Host::new();
+    let NewEnrollment { id, code, .. } = a.begin(&mut v, "web02", Tier::T1, NOW).unwrap();
+    let ev = h.evidence(code.as_slice());
+    let mut try_once = |kind, quote: Quote<'_>, ev: &[u8], act: &[u8]| {
+        let nonce = a.challenge(id, NOW);
+        a.attest(&mut v, &nonce, kind, &quote(&nonce, ev), ev, act, NOW)
+            .unwrap()
+    };
+    let signed = |nonce: &[u8; 32], ev: &[u8]| h.sign(&id, nonce, ev);
+    let junk = |_: &[u8; 32], _: &[u8]| vec![1u8; 40];
+    // MDM attestation isn't accepted at all; TPM evidence that doesn't
+    // parse is refused before anything else.
+    assert_eq!(
+        try_once(EvidenceKind::MdmAttestation, &signed, &ev, &[]),
+        Attest::Denied
+    );
+    assert_eq!(
+        try_once(EvidenceKind::TpmQuote, &junk, &ev, &[]),
+        Attest::Denied
+    );
+    // Possession with an activation, with a trailing TPM part, or cut
+    // short: denied, even though correctly signed.
+    assert_eq!(
+        try_once(EvidenceKind::Possession, &signed, &ev, b"x"),
+        Attest::Denied
+    );
+    let mut long = ev.clone();
+    long.extend_from_slice(b"tpm part");
+    assert_eq!(
+        try_once(EvidenceKind::Possession, &signed, &long, &[]),
+        Attest::Denied
+    );
+    assert_eq!(
+        try_once(EvidenceKind::Possession, &signed, &ev[..ev.len() - 1], &[]),
+        Attest::Denied
+    );
+    // None of that used up the code: the real evidence still enrolls.
+    assert_eq!(
+        try_once(EvidenceKind::Possession, &signed, &ev, &[]),
+        Attest::NeedsApproval
+    );
+    Admin::new(&mut v).approve(&mut v, &id, &fp(&h)).unwrap();
+    // Revoking twice is fine, and the host stays revoked; an unknown ID is
+    // NotFound.
+    assert_eq!(Agents::revoke(&mut v, &id, NOW), Ok(()));
+    assert_eq!(Agents::revoke(&mut v, &id, NOW), Ok(()));
+    assert_eq!(renew(&mut a, &mut v, &h, &id), Attest::Revoked);
+    assert_eq!(
+        Agents::revoke(&mut v, &[9; 16], NOW),
+        Err(ServiceError::NotFound)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
