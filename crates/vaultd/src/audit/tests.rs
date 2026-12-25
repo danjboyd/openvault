@@ -572,3 +572,136 @@ fn the_logger_killed_mid_write_leaves_a_sound_log() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+// ---- a crash between a commit and its log entry ----
+
+/// A keeper over `audit` (a logger thread on that directory) runs `f`
+/// with its recorder; the logger stops when the recorder is dropped.
+#[cfg(unix)]
+fn with_recorder<R>(
+    audit: &std::path::Path,
+    f: impl FnOnce(&mut recorder::Recorder<std::os::unix::net::UnixStream>) -> R,
+) -> R {
+    use std::os::unix::net::UnixStream;
+    let (near, far) = UnixStream::pair().unwrap();
+    let d = audit.to_path_buf();
+    let server = std::thread::spawn(move || {
+        let log = ship::SharedLog::new(file::AuditFile::open(&d).unwrap());
+        let witness = || Ok(None);
+        serve_logger_for_test(far, &log, &witness);
+    });
+    let mut rec = recorder::Recorder::open(chan::LoggerClient::new(near)).unwrap();
+    let out = f(&mut rec);
+    drop(rec);
+    server.join().unwrap();
+    out
+}
+
+#[cfg(unix)]
+fn serve_logger_for_test(
+    far: std::os::unix::net::UnixStream,
+    log: &ship::SharedLog,
+    witness: &dyn Fn() -> chan::WitnessAnswer,
+) {
+    chan::serve_logger(&mut crate::ipc::Channel::new(far), log, witness).unwrap();
+}
+
+/// The whole log under `dir`, checked from its first entry, and its
+/// entries.
+#[cfg(unix)]
+fn verify_dir(
+    dir: &std::path::Path,
+    apk: &crypto::sign::DualPublicKey,
+    rpk: &crypto::sign::DualPublicKey,
+) -> (Result<Report, AuditError>, Vec<Entry>) {
+    let bytes = std::fs::read(dir.join(file::AUDIT_DIR).join(file::LOG_FILE)).unwrap();
+    let rep = verify_file(&bytes, apk, rpk).map(|(r, torn)| {
+        assert!(!torn);
+        r
+    });
+    let mut entries = Vec::new();
+    file::parse_log(&bytes, |_, s| {
+        entries.push(Entry::decode(&s.entry)?);
+        Ok(())
+    })
+    .unwrap();
+    (rep, entries)
+}
+
+/// A keeper that stopped after committing a write but before logging it
+/// leaves the store one root ahead of the log. The next keeper logs that
+/// root, says it was unlogged, and the chain verifies again, also after
+/// later writes; without the catch-up, the log would never verify again.
+#[cfg(unix)]
+#[test]
+fn a_root_committed_but_not_logged_is_logged_by_the_next_keeper() {
+    let dir = tmpdir("unlogged-root");
+    let data = dir.join("data");
+    let audit = dir.join("logger");
+    std::fs::create_dir(&audit).unwrap();
+    let (_shares, v) =
+        crate::service::initialise(&data, 2, 3, 1, &["vault.test".to_string()]).unwrap();
+    let (apk, rpk) = (v.audit_public().clone(), v.root_public().clone());
+    let mut state: crate::admin::State =
+        crate::admin::State::Unsealed(v, crate::agents::Agents::new());
+    let name = proto::SecretName::new("app/k").unwrap();
+    let put = |state: &mut crate::admin::State, value: &[u8]| {
+        state
+            .vault_mut()
+            .unwrap()
+            .put(&name, value, [0; 32], 2)
+            .unwrap();
+    };
+
+    // Keeper 1 logs a write, then commits another and stops before
+    // logging it.
+    with_recorder(&audit, |rec| {
+        put(&mut state, b"one");
+        rec.event(&mut state, "test", None, 2).unwrap();
+        put(&mut state, b"two");
+        drop(state.vault_mut().unwrap().take_new_roots());
+    });
+    let store_root = state
+        .vault_mut()
+        .unwrap()
+        .root()
+        .unwrap()
+        .unwrap()
+        .body
+        .counter;
+    let (rep, _) = verify_dir(&audit, &apk, &rpk);
+    assert_eq!(
+        rep.unwrap().last_root,
+        Some(store_root - 1),
+        "the log is one root behind"
+    );
+
+    // Keeper 2: its first entry while unsealed catches up.
+    with_recorder(&audit, |rec| {
+        rec.event(&mut state, "unseal-test", None, 3).unwrap();
+    });
+    let (rep, entries) = verify_dir(&audit, &apk, &rpk);
+    assert_eq!(rep.unwrap().last_root, Some(store_root));
+    let ops: Vec<&str> = entries.iter().map(|e| e.op.as_str()).collect();
+    let n = ops.len();
+    assert_eq!(
+        &ops[n - 3..],
+        [OP_ROOT, recorder::OP_ROOT_UNLOGGED, "unseal-test"]
+    );
+    assert_eq!(entries[n - 2].version, Some(store_root));
+
+    // Later writes chain on, and a keeper with nothing to catch up adds
+    // nothing.
+    with_recorder(&audit, |rec| {
+        put(&mut state, b"three");
+        rec.event(&mut state, "test", None, 4).unwrap();
+    });
+    let (rep, entries) = verify_dir(&audit, &apk, &rpk);
+    assert_eq!(rep.unwrap().last_root, Some(store_root + 1));
+    let unlogged = entries
+        .iter()
+        .filter(|e| e.op == recorder::OP_ROOT_UNLOGGED)
+        .count();
+    assert_eq!(unlogged, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

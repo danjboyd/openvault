@@ -5,7 +5,10 @@
 //! A failure here is fatal to the keeper: it withholds the reply and
 //! exits, and the parent restarts the set sealed. A write that committed
 //! but wasn't logged then shows as a store root newer than the last
-//! logged root, which `audit verify` and rollback protection report.
+//! logged root. The next keeper logs that root at its first entry after
+//! unseal, followed by a [`OP_ROOT_UNLOGGED`] entry, so the chain stays
+//! whole: the root is on record, and so is the fact that the request
+//! which made it is not (DECISIONS N79).
 
 use super::chan::{LogError, LoggerClient};
 use super::describe::{decision, who};
@@ -19,6 +22,11 @@ use std::io::{Read, Write};
 
 /// The `who` of entries the vault writes itself (roots).
 pub const VAULTD: &str = "vaultd";
+
+/// The op of the entry that follows a root logged only after a restart:
+/// the keeper stopped between that root's commit and its log entry, so
+/// the request that made it was never logged.
+pub const OP_ROOT_UNLOGGED: &str = "root-unlogged";
 
 /// Bytes of entries in one `audit tail` reply (the wire frame is 128 KiB).
 const TAIL_BUDGET: usize = 112 * 1024;
@@ -76,6 +84,9 @@ pub fn verify_text(
 pub struct Recorder<T> {
     log: LoggerClient<T>,
     head: Head,
+    /// Whether this keeper has compared the store's root with the log's
+    /// (once, at its first entry while unsealed).
+    caught_up: bool,
 }
 
 impl<T: Read + Write> Recorder<T> {
@@ -85,7 +96,11 @@ impl<T: Read + Write> Recorder<T> {
     /// [`LogError`].
     pub fn open(mut log: LoggerClient<T>) -> Result<Self, LogError> {
         let head = log.head()?;
-        Ok(Self { log, head })
+        Ok(Self {
+            log,
+            head,
+            caught_up: false,
+        })
     }
 
     /// The chain's head as the keeper sees it.
@@ -177,6 +192,85 @@ impl<T: Read + Write> Recorder<T> {
         Ok(())
     }
 
+    /// The counter of the newest root entry in the log, read back from
+    /// its end a page at a time.
+    fn last_logged_root(&mut self) -> Result<Option<u64>, LogError> {
+        let page_len = u64::from(super::chan::MAX_READ);
+        let mut end = self.head.next_seq;
+        while end > 0 {
+            let from = end.saturating_sub(page_len);
+            let n = u32::try_from(end.saturating_sub(from)).map_err(|_| LogError::Io)?;
+            let page = self.log.read(from, n)?;
+            if page.is_empty() {
+                break;
+            }
+            for s in page.iter().rev() {
+                let e = super::Entry::decode(&s.entry).map_err(|_| LogError::Io)?;
+                if e.op == OP_ROOT {
+                    return Ok(e.version);
+                }
+            }
+            end = from;
+        }
+        Ok(None)
+    }
+
+    /// Once per keeper, at its first entry while unsealed: if the store's
+    /// root is exactly one newer than the log's last root, the previous
+    /// keeper stopped between a commit and its log entry. Log that root
+    /// and then say so, so the chain stays whole and rotation, recovery
+    /// and the collector can follow it. One request commits at most one
+    /// root, so a crash leaves at most one unlogged; any other gap is
+    /// left for `audit verify` to report. `pending` says the request
+    /// being logged made roots of its own: the store's root is then one
+    /// of those, and there is nothing to compare.
+    fn catch_up<S: Storage>(
+        &mut self,
+        state: &mut State<S>,
+        pending: bool,
+        now: u64,
+    ) -> Result<(), LogError> {
+        if self.caught_up {
+            return Ok(());
+        }
+        let Some(v) = state.vault_mut() else {
+            return Ok(());
+        };
+        self.caught_up = true;
+        if pending {
+            return Ok(());
+        }
+        let Ok(Some(root)) = v.root() else {
+            return Ok(());
+        };
+        let counter = root.body.counter;
+        let Some(last) = self.last_logged_root()? else {
+            return Ok(());
+        };
+        if last.checked_add(1) != Some(counter) {
+            return Ok(());
+        }
+        eprintln!(
+            "vaultd[keeper]: root {counter} was committed but not logged (a crash between the two); logging it now"
+        );
+        self.root(state, &root, now)?;
+        self.append(
+            state,
+            Entry {
+                seq: 0,
+                prev: super::GENESIS,
+                time: now,
+                request: [0; 16],
+                who: VAULTD.to_owned(),
+                op: OP_ROOT_UNLOGGED.to_owned(),
+                name: None,
+                version: Some(counter),
+                decision: Decision::Info,
+                detail: Vec::new(),
+            },
+        )
+    }
+
     /// Log one root.
     ///
     /// # Errors
@@ -218,6 +312,7 @@ impl<T: Read + Write> Recorder<T> {
         now: u64,
     ) -> Result<(), LogError> {
         let roots = state.vault_mut().map(crate::service::Vault::take_new_roots);
+        self.catch_up(state, roots.as_ref().is_some_and(|r| !r.is_empty()), now)?;
         for r in roots.iter().flatten() {
             self.root(state, r, now)?;
         }
@@ -252,6 +347,7 @@ impl<T: Read + Write> Recorder<T> {
         now: u64,
     ) -> Result<(), LogError> {
         let roots = state.vault_mut().map(crate::service::Vault::take_new_roots);
+        self.catch_up(state, roots.as_ref().is_some_and(|r| !r.is_empty()), now)?;
         for r in roots.iter().flatten() {
             self.root(state, r, now)?;
         }

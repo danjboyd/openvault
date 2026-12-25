@@ -1550,3 +1550,19 @@ behind its seam until the owner decides otherwise.
   start a new helper, so if the helper exits the agent stops and launchd
   (`KeepAlive`) restarts the whole job. `-u` names the account (the
   test Mac, where no user can be created, uses `nobody`).
+- **N79. A root committed but not logged is logged by the next keeper.**
+  The keeper logs each request, with the root it committed, before it
+  answers. A crash between the commit and that log entry (found by
+  `tools/crash-drill`: SIGKILL at a random moment, about once in 150
+  kills) left the store one root ahead of the log. Because root entries
+  must count up by one, `audit verify` then failed for good. The same
+  check would also make `rotate-master` and recovery from the
+  collector's copy refuse. Now each keeper, at its first entry while
+  unsealed, compares the store's root with the log's last root. If the
+  store is exactly one ahead, it logs that root and then a
+  `root-unlogged` entry (who `vaultd`, version = that counter), so the
+  chain is whole again. The log records that root, and also that the
+  request which made it was never logged. One request commits at most
+  one root, so a crash can't leave more than one unlogged. Any other gap
+  is left for `audit verify` to report, as before. The log format and
+  the verifier are unchanged.
