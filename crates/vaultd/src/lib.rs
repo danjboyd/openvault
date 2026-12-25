@@ -67,6 +67,62 @@ pub mod fuzzing {
     pub fn attest_request(op: u8, body: &[u8]) {
         crate::tpm_attest::fuzz_handle(op, body);
     }
+
+    /// An admin signature check with attacker-chosen bytes against a real
+    /// CA (made once per process), with one genuine admin `alice` whose
+    /// certificate and signature over a fixed message are known. The first
+    /// byte picks what the rest of `data` replaces: odd, the certificate
+    /// (with alice's signature); even, the signature (with alice's
+    /// certificate). Returns `false` if a check accepted what it must not:
+    /// a certificate other than alice's, or a name other than "alice".
+    #[must_use]
+    // Fuzzing only: a setup failure must stop the run, not pass silently.
+    #[allow(clippy::expect_used)]
+    pub fn admin_signature(data: &[u8]) -> bool {
+        use std::sync::OnceLock;
+        struct Fixed {
+            ca: Vec<u8>,
+            cert: Vec<u8>,
+            sig: Vec<u8>,
+        }
+        const NOW: u64 = 1_800_000_000;
+        const MSG: &[u8] = b"fuzz: a fixed admin message";
+        static FIXED: OnceLock<Fixed> = OnceLock::new();
+        let f = FIXED.get_or_init(|| {
+            let ca = crate::pki::Ca::generate(NOW).expect("CA");
+            let (key, spki) = crate::pki::generate_admin_key().expect("key");
+            let cert = ca.issue_admin("alice", &spki, NOW).expect("cert");
+            let auth = crate::adminsig::sign(&key, &cert, crate::adminsig::POLICY_LABEL, MSG)
+                .expect("sign");
+            Fixed {
+                ca: ca.cert_der().to_vec(),
+                cert,
+                sig: auth.signature,
+            }
+        });
+        let Some((&mode, rest)) = data.split_first() else {
+            return true;
+        };
+        let auth = if mode % 2 == 1 {
+            // Parsers that see the certificate before any check.
+            let _ = crate::adminsig::cert_key(rest);
+            proto::vault::AdminAuth {
+                cert_der: rest.to_vec(),
+                signature: f.sig.clone(),
+            }
+        } else {
+            proto::vault::AdminAuth {
+                cert_der: f.cert.clone(),
+                signature: rest.to_vec(),
+            }
+        };
+        match crate::adminsig::verify(&f.ca, &auth, crate::adminsig::POLICY_LABEL, MSG, NOW) {
+            None => true,
+            // ECDSA signatures have two valid forms, so only the
+            // certificate is held to exact bytes.
+            Some(name) => name == "alice" && (mode % 2 == 0 || auth.cert_der == f.cert),
+        }
+    }
 }
 
 /// Crash-test hook: in test builds, `abort()` when `OPENVAULT_FAILPOINT`
