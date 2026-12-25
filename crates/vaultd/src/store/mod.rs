@@ -92,7 +92,14 @@ impl fmt::Display for StoreError {
 impl std::error::Error for StoreError {}
 
 impl From<std::io::Error> for StoreError {
-    fn from(_: std::io::Error) -> Self {
+    /// The OS's reason goes to the log here, as `Io` carries none: a full
+    /// or read-only disk must be visible to the operator, not just an
+    /// "internal error" at the client. (A missing file is often expected,
+    /// and the callers that expect it say so themselves.)
+    fn from(e: std::io::Error) -> Self {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("vaultd: storage: {e}");
+        }
         Self::Io
     }
 }

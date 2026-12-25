@@ -8,11 +8,17 @@
 # `vaultd recover` with 3 shares and the collector's log; unseal with 3
 # other shares; every secret is read back by break-glass (dan asks,
 # jared approves) and must match what was put.
-#   sh tools/restore-drill/run.sh target/release
+#   sh tools/restore-drill/run.sh target/release [OLD]
+# With OLD (a directory holding an earlier release's vaultd, vaultctl and
+# vault-collect), the vault, its collector and its backup are made by the
+# earlier release, and the recovery is done by this one: a bundle and a
+# collector log in the old formats, restored by the new release.
 # Needs sudo or doas (vaultd runs as root; its children drop to nobody).
 set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
+V=$B
+[ -n "${2:-}" ] && V=$(cd "$2" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 up=$here/../../packaging/backup-upload.sh
 W=$(mktemp -d /tmp/ov-restore.XXXXXX)
@@ -28,6 +34,7 @@ stop_vault() {
         pgrep -f "vaultd (serve|role [a-z]+) -d $W/" >/dev/null || return 0
         sleep 0.5
     done
+    V=$B
 }
 cleanup() {
     rc=$?
@@ -43,24 +50,24 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 start_vault() { # DATA [flags]
     d=$1; shift
-    $SUDO sh -c "nohup $B/vaultd serve -d $W/$d -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT $* >> $W/serve.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $V/vaultd serve -d $W/$d -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT $* >> $W/serve.log 2>&1 < /dev/null &"
     sleep 2
 }
 share() { grep '^share' init.out | sed -n "${1}p" | sed 's/^share [0-9]*: //'; }
 unseal() { # KEEPER SHARE...
     k=$1; shift
-    for i in "$@"; do share "$i" | "$B/vaultctl" -P "$k" unseal >/dev/null || return 1; done
+    for i in "$@"; do share "$i" | "$V/vaultctl" -P "$k" unseal >/dev/null || return 1; done
 }
 
 echo "== the vault as on the day: 3 of 5, dan and jared, a collector"
-"$B/vaultctl" keygen dan >/dev/null; "$B/vaultctl" keygen jared >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 3 -n 5 -s localhost -a dan=dan.spki -a jared=jared.spki \
+"$V/vaultctl" keygen dan >/dev/null; "$V/vaultctl" keygen jared >/dev/null
+$SUDO "$V/vaultd" init -d "$W/data" -k 3 -n 5 -s localhost -a dan=dan.spki -a jared=jared.spki \
     -o "$W/out" -C 127.0.0.1 > init.out
 $SUDO chown -R "$(id -u)" out init.out
 [ "$(grep -c '^share' init.out)" = 5 ] || fail "not 5 shares"
 mkdir coll; cp out/ca.crt out/collect.crt out/collect.key coll/
 $SUDO chown -R "$VU" coll; $SUDO chmod 0700 coll
-$SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU >> $W/collect.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $V/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU >> $W/collect.log 2>&1 < /dev/null &"
 sleep 1
 start_vault data
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
@@ -70,10 +77,10 @@ umask 077
 for n in db/password api/token smtp/password; do
     v=$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
     printf '%s' "$v" > "want.$(echo $n | tr / _)"
-    printf '%s' "$v" | "$B/vaultctl" put "$n"
+    printf '%s' "$v" | "$V/vaultctl" put "$n"
 done
-"$B/vaultctl" backup now
-"$B/vaultctl" backup verify
+"$V/vaultctl" backup now
+"$V/vaultctl" backup verify
 
 echo "== the nightly upload sends it off the host"
 mkdir bucket
