@@ -140,5 +140,7 @@ while [ "$r" -lt "$ROUNDS" ]; do
     [ "$killboth" = 1 ] && extra="$extra, standby killed too"
     echo "   round $r: killed at version $last, reopened at $got$extra"
 done
+caught=$(grep -c "committed but not logged" primary.log || true)
 echo "== $ROUNDS kills ($both with the standby), every acknowledged write kept, audit chain intact"
+echo "== $caught kill(s) landed between a commit and its audit entry; the next keeper logged the root (N79)"
 echo "crash-drill: PASS"
