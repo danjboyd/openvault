@@ -1575,3 +1575,8 @@ behind its seam until the owner decides otherwise.
   choose: 19 MiB to 4 GiB, 1 to 16 passes, 1 to 16 lanes, a salt of 16 to 64
   bytes and an output of 16 to 64 bytes. The working memory is too large to
   lock. It is wiped after use, but could reach swap in between.
+- **N77. Locked memory on iPhone.** `memlock` failed closed on iOS, so an
+  app built on `crypto` couldn't hold a key there. It now does what N72
+  does on macOS: `mlock` and `minherit(VM_INHERIT_NONE)`. An iPhone app
+  can't fork, and iOS writes no core dumps for apps, so there is nothing
+  more to switch off. Nothing of the vault itself runs on iOS.

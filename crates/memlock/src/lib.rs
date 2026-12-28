@@ -253,14 +253,15 @@ mod sys {
             Ok(())
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         fn advise(&self) -> Result<(), Error> {
             // macOS has neither wipe-on-fork nor a per-range core-dump
             // exclusion (DECISIONS N72). VM_INHERIT_NONE leaves a forked
             // child no mapping here at all: reading it faults instead of
             // reading zeros, so the secret still never reaches the child.
             // Core dumps are off for the whole process instead
-            // (`sandbox::harden`, RLIMIT_CORE 0).
+            // (`sandbox::harden`, RLIMIT_CORE 0). An iPhone app can't fork,
+            // and iOS writes no core dumps (DECISIONS N77).
             // SAFETY: the range is exactly our own mapping.
             let rc = unsafe {
                 libc::minherit(
@@ -279,7 +280,8 @@ mod sys {
             target_os = "linux",
             target_os = "android",
             target_os = "openbsd",
-            target_os = "macos"
+            target_os = "macos",
+            target_os = "ios"
         )))]
         #[allow(clippy::unused_self)]
         fn advise(&self) -> Result<(), Error> {
