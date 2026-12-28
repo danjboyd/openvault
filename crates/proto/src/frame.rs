@@ -28,7 +28,7 @@ pub enum Protocol {
 /// | --- | --- |
 /// | `0x01`–`0x3f` | Vault protocol, agent traffic |
 /// | `0x40`–`0x5f` | Vault protocol, admin requests (vaultctl) |
-/// | `0x60`–`0x7f` | Vault protocol, admin responses |
+/// | `0x60`–`0x7f` | Vault protocol, admin responses (and, from `0x6b`, later requests: replication state, `AdminCancelOp`) |
 /// | `0x80`–`0x8f` | Local protocol |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -93,6 +93,10 @@ pub enum MsgType {
     AdminOpRecord = 0x6a,
     /// Replication, the standby's answer.
     ReplState = 0x6b,
+    /// The requesting admin withdraws their own pending operation. (The
+    /// admin request range is full; requests added later take free codes
+    /// here.)
+    AdminCancelOp = 0x6c,
 
     LocalFetch = 0x80,
     LocalPing = 0x81,
@@ -102,7 +106,7 @@ pub enum MsgType {
 
 impl MsgType {
     /// Every defined type, in code order.
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 59] = [
         Self::Hello,
         Self::AttestChallenge,
         Self::AttestResponse,
@@ -157,6 +161,7 @@ impl MsgType {
         Self::AdminAdmins,
         Self::AdminOpRecord,
         Self::ReplState,
+        Self::AdminCancelOp,
         Self::LocalFetch,
         Self::LocalPing,
         Self::LocalOk,

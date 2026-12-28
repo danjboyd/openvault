@@ -886,8 +886,9 @@ impl Agents {
     /// policy push; every certificate in it must parse.
     ///
     /// # Errors
-    /// [`ServiceError::Policy`] for a bad bundle or issue time;
-    /// [`ServiceError::AdminAuth`]; vault errors.
+    /// [`ServiceError::Policy`] for a bad bundle; [`ServiceError::Stale`]
+    /// for an issue time outside the window or not newer than the stored
+    /// one; [`ServiceError::AdminAuth`]; vault errors.
     pub fn push_ekca<S: Storage>(
         v: &mut Vault<S>,
         bundle: &[u8],
@@ -925,7 +926,7 @@ impl Agents {
             || issued_at > now.saturating_add(POLICY_CLOCK_SKEW)
             || issued_at < now.saturating_sub(POLICY_CLOCK_SKEW)
         {
-            return Err(ServiceError::Policy);
+            return Err(ServiceError::Stale);
         }
         let mut rec = issued_at.to_be_bytes().to_vec();
         rec.extend_from_slice(bundle);
@@ -962,7 +963,7 @@ impl Agents {
         if issued_at > now.saturating_add(POLICY_CLOCK_SKEW)
             || issued_at < now.saturating_sub(POLICY_CLOCK_SKEW)
         {
-            return Err(ServiceError::Policy);
+            return Err(ServiceError::Stale);
         }
         self.after_stored(v, issued_at)?;
         let changed = self.authz.check(text).map_err(|e| {
@@ -981,7 +982,8 @@ impl Agents {
     /// them.
     ///
     /// # Errors
-    /// [`ServiceError::Policy`] for a stale or bad policy; vault errors.
+    /// [`ServiceError::Stale`] for a policy not newer than the stored one;
+    /// [`ServiceError::Policy`] for a bad one; vault errors.
     pub fn apply_policy<S: Storage>(
         &mut self,
         v: &mut Vault<S>,
@@ -1017,7 +1019,7 @@ impl Agents {
             Some(ver) => {
                 let (last, old) = stored_policy(v, &name, ver)?;
                 if issued_at <= last {
-                    return Err(ServiceError::Policy);
+                    return Err(ServiceError::Stale);
                 }
                 self.sync_to(Some(ver), &old)?;
             }

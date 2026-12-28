@@ -40,7 +40,14 @@ vaultctl promote                 # bob
 ```
 
 Every write the old primary confirmed is on the new one. Point clients
-at vault2 (DNS). It now runs without a standby: it takes writes on its
+at vault2 **by vault2's name**: each agent's `-H` and `-N` (or
+`OPENVAULT_ADDR` and `OPENVAULT_NAME`), then restart it. Moving a DNS name
+alone isn't enough: the agent checks the server certificate against `-N`,
+and vault2's certificate carries only its own names (from `init -S`). The
+enrollment needs nothing: the same client certificate works on vault2.
+Until an agent is repointed it keeps serving what it has cached, for the
+lease (by default an hour, at most a day), and nothing new.
+`tools/failover-agent` drills this. It now runs without a standby: it takes writes on its
 own, with no second copy until you re-seed, so re-seed next. (Its
 `vaultd serve` flags still say `--standby`, which a promoted vault
 ignores; give it `-R` when you re-seed.)

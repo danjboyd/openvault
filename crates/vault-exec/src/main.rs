@@ -13,9 +13,12 @@
 //!   125 for bad usage) and nothing is started.
 //! - A value must be UTF-8 without NUL, as an environment variable must; one
 //!   trailing line break (`vaultctl put` from a terminal keeps it) is dropped.
-//! - Nothing secret is printed. `--check` fetches each name, discards it and
-//!   prints nothing on success: a check is a real read (audited by the vault
-//!   unless the agent served it from its cache).
+//! - A value that is empty once the line break is dropped is refused too:
+//!   the program would start with no credential.
+//! - Nothing secret is printed. `--check` fetches each name and applies the
+//!   same checks as a launch, discards it and prints nothing on success, so
+//!   a passing check means a launch gets a usable value. A check is a real
+//!   read (audited by the vault unless the agent served it from its cache).
 //! - On Unix the program replaces vault-exec (exec), so the agent sees
 //!   vault-exec as the caller and the program keeps vault-exec's process.
 //!   On Windows it runs as a child and vault-exec exits with its status.
@@ -112,6 +115,11 @@ fn status(e: &vault_client::Error) -> u8 {
 fn env_text(b: &[u8]) -> Result<Zeroizing<String>, &'static str> {
     let b = b.strip_suffix(b"\n").unwrap_or(b);
     let b = b.strip_suffix(b"\r").unwrap_or(b);
+    // An empty variable would start the program with no credential at all
+    // (a value that was only a line break, say).
+    if b.is_empty() {
+        return Err("is empty");
+    }
     if b.contains(&0) {
         return Err("contains a NUL byte");
     }
@@ -131,11 +139,13 @@ fn value(name: &str) -> Result<Zeroizing<String>, (u8, String)> {
     })
 }
 
+/// The same read and the same checks as a launch, so a passing check means
+/// the launch gets a usable value (not empty, not NUL, UTF-8).
 fn check(names: &[String]) -> ExitCode {
     for n in names {
-        if let Err(e) = vault_client::fetch(n) {
-            eprintln!("vault-exec: {n}: {e}");
-            return ExitCode::from(status(&e));
+        if let Err((code, msg)) = value(n) {
+            eprintln!("vault-exec: {msg}");
+            return ExitCode::from(code);
         }
     }
     ExitCode::SUCCESS
@@ -220,8 +230,7 @@ mod tests {
             (b"tok\r", "tok"),
             (b"tok\n\n", "tok\n"),
             (b" tok \n", " tok "),
-            (b"\n", ""),
-            (b"", ""),
+            (b" ", " "),
             ("é€".as_bytes(), "é€"),
         ] {
             assert_eq!(
@@ -240,6 +249,11 @@ mod tests {
             b"tok\0\n",
             b"\xff\xfeSEKRIT",
             b"SEKRIT\xc3",
+            // Nothing left: the program would start with no credential.
+            b"",
+            b"\n",
+            b"\r\n",
+            b"\r",
         ] {
             let e = env_text(raw).unwrap_err();
             assert!(!e.contains("SEKRIT") && !e.contains("tok"), "{e}");
