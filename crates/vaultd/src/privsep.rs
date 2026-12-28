@@ -36,7 +36,7 @@ use crate::admin::State;
 use crate::agents::Agents;
 use crate::ipc::{Channel, KeeperClient, StoreClient, serve_keeper, serve_store};
 use crate::service::{CA_CERT, ROOT_PUB, SealedVault, TLS_CERT, TLS_KEY};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::tls;
 use crypto::sign::DualPublicKey;
 use std::io::Write as _;
@@ -332,6 +332,12 @@ fn stdout_fd() -> Result<OwnedFd, String> {
 
 /// The store child.
 ///
+/// What an operator does about a damaged database or audit log, said
+/// where vaultd refuses one (the damage drill checks it is there).
+const DAMAGED: &str = "it was left as it is and the vault will not serve from it. \
+Copy the data directory aside, then take over on the standby, or restore \
+from a backup (docs/runbooks/restore.md, \"A damaged database or audit log\")";
+
 /// # Errors
 /// Startup, sandbox or channel failures.
 pub fn run_store(dir: &Path, dev: bool) -> Res {
@@ -341,7 +347,10 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
     die_with_parent("store")?;
     let pk = std::fs::read(dir.join(ROOT_PUB)).map_err(|e| format!("{ROOT_PUB}: {e}"))?;
     let pk = DualPublicKey::decode(&pk).map_err(|_| "root.pub is malformed")?;
-    let mut store = Store::open(dir, &pk).map_err(|e| format!("store: {e}"))?;
+    let mut store = Store::open(dir, &pk).map_err(|e| match e {
+        StoreError::Corrupt => format!("store: {e}: {DAMAGED}"),
+        _ => format!("store: {e}"),
+    })?;
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     serve_store(&mut chan, &mut store).map_err(|e| format!("store channel: {e}"))
 }
@@ -371,7 +380,10 @@ pub fn run_logger(dir: &Path, dev: bool, collector: Option<&str>) -> Res {
     restrict("logger", dev, confine(role, path))?;
     die_with_parent("logger")?;
     let log = Arc::new(crate::audit::ship::SharedLog::new(
-        crate::audit::file::AuditFile::open(dir).map_err(|e| e.to_string())?,
+        crate::audit::file::AuditFile::open(dir).map_err(|e| match e {
+            crate::audit::file::FileError::Corrupt(_) => format!("{e}: {DAMAGED}"),
+            _ => e.to_string(),
+        })?,
     ));
     let ship = ship.map(Arc::new);
     if let Some(t) = ship.clone() {
