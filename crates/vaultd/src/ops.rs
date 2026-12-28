@@ -34,6 +34,12 @@ use proto::{Reader, SecretName};
 pub const PENDING_PREFIX: &str = "sys/pending/";
 /// A pending operation lapses after this (spec: 24 hours).
 pub const OP_SECS: u64 = 24 * 3600;
+
+/// Whether an operation has lapsed: its 24 hours are up, or the clock
+/// went back since it was made ([`crate::clock`], N81).
+const fn lapsed(p: &Pending, now: u64) -> bool {
+    crate::clock::lapsed(p.expires_at, now, OP_SECS)
+}
 /// Label for the first admin's signature on an operation.
 pub const OP_LABEL: &str = "admin-op";
 /// Label for the second admin's approval.
@@ -343,7 +349,7 @@ pub fn request<S: Storage>(
     }
     let mine = load_all(v)?
         .iter()
-        .filter(|(_, p)| p.requester_key == who.key && p.expires_at > now)
+        .filter(|(_, p)| p.requester_key == who.key && !lapsed(p, now))
         .count();
     if mine >= MAX_PENDING_PER_ADMIN {
         return Err(ServiceError::TooManyPending);
@@ -414,7 +420,7 @@ pub fn pending<S: Storage>(
 ) -> Result<Vec<PendingOp>, ServiceError> {
     let mut out = Vec::new();
     for (name, p) in load_all(v)? {
-        if p.expires_at <= now {
+        if lapsed(&p, now) {
             v.delete(&name, now)?;
             continue;
         }
@@ -459,7 +465,7 @@ pub fn record<S: Storage>(
     now: u64,
 ) -> Result<(Vec<u8>, String), ServiceError> {
     let p = Pending::decode(v.get(&record_name(op_id)?, None)?.value.as_slice())?;
-    if p.expires_at <= now {
+    if lapsed(&p, now) {
         return Err(ServiceError::NotFound);
     }
     let summary = truncate(summarize(a, v, &p), MAX_SUMMARY);
@@ -550,7 +556,7 @@ pub fn approve<S: Storage>(
     let name = record_name(op_id)?;
     let p = Pending::decode(v.get(&name, None)?.value.as_slice())?;
     // Gone, lapsed, or a read already approved.
-    if p.expires_at <= now || p.approved_by.is_some() {
+    if lapsed(&p, now) || p.approved_by.is_some() {
         return Err(ServiceError::NotFound);
     }
     let approver = v.verify_admin_id(
@@ -616,7 +622,7 @@ pub fn cancel<S: Storage>(
 ) -> Result<(), ServiceError> {
     let name = record_name(op_id)?;
     let p = Pending::decode(v.get(&name, None)?.value.as_slice())?;
-    if p.expires_at <= now {
+    if lapsed(&p, now) {
         return Err(ServiceError::NotFound);
     }
     let who = v.verify_admin_id(auth, CANCEL_OP_LABEL, &cancel_op_message(op_id), now)?;
@@ -666,7 +672,7 @@ pub fn collect<S: Storage>(
     else {
         return Err(ServiceError::NotFound);
     };
-    if p.expires_at <= now || p.approved_by.is_none() || want != name {
+    if lapsed(&p, now) || p.approved_by.is_none() || want != name {
         return Err(ServiceError::NotFound);
     }
     if who.cert != p.requester_cert || who.name != p.requested_by {

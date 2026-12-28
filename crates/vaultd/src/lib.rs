@@ -13,6 +13,7 @@ pub mod agents;
 pub mod audit;
 pub mod authz;
 pub mod backup;
+pub mod clock;
 #[cfg(test)]
 mod crashtest;
 pub mod guard;

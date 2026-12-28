@@ -124,6 +124,49 @@ fn delete_needs_a_second_different_admin_once() {
 }
 
 #[test]
+fn an_op_lapses_if_the_clock_goes_back_but_not_for_an_ntp_step() {
+    let (dir, mut v) = vault();
+    let mut a = Agents::new();
+    let alice = Admin::new(&mut v, "alice");
+    v.put(&n("db/pw"), b"hunter2", [0; 32], NOW).unwrap();
+    alice.delete(&mut a, &mut v, "db/pw", NOW).unwrap();
+    // A step back of a minute (NTP): still pending.
+    assert_eq!(pending(&mut a, &mut v, NOW - 60).unwrap().len(), 1);
+    // The clock went back a week: an op made "next week" can't still be
+    // live for 8 days, so it has lapsed and is cleared (N81).
+    assert!(
+        pending(&mut a, &mut v, NOW - 7 * 86_400)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pending(&mut a, &mut v, NOW).unwrap().is_empty());
+    assert!(v.get(&n("db/pw"), None).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_nightly_backup_still_runs_after_the_clock_goes_back() {
+    let (dir, mut v) = vault();
+    let bundles =
+        || std::fs::read_dir(dir.join(crate::backup::BACKUP_DIR)).map_or(0, Iterator::count);
+    v.put(&n("db/pw"), b"one", [0; 32], NOW).unwrap();
+    v.backups_if_due(NOW);
+    assert_eq!(bundles(), 1);
+    v.put(&n("db/pw"), b"two", [0; 32], NOW + 60).unwrap();
+    // Not due an hour later...
+    v.backups_if_due(NOW + 3600);
+    assert_eq!(bundles(), 1);
+    // ...nor after an NTP step back...
+    v.backups_if_due(NOW - 60);
+    assert_eq!(bundles(), 1);
+    // ...but a clock a week behind the last backup must not hold off the
+    // next one for a week (N81).
+    v.backups_if_due(NOW - 7 * 86_400);
+    assert_eq!(bundles(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn bad_requests_and_approvals_are_refused() {
     let (dir, mut v) = vault();
     let mut a = Agents::new();

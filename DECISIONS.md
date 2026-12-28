@@ -1618,3 +1618,17 @@ behind its seam until the owner decides otherwise.
   one root behind, root still here) is unchanged. A 0.0.1 verifier
   refuses a log holding a `roots-elsewhere` entry, so downgrading after
   a takeover leaves `audit verify` failing on the old binary.
+- **N81. Deadlines survive the clock jumping back.** vaultd compared
+  deadlines with the wall clock as `deadline > now` and schedules as
+  `now - last >= every`. Set back (an operator, a restored VM snapshot,
+  a bad NTP source), that kept a pending admin op alive past its 24
+  hours, kept an attestation nonce and an enrollment code alive past
+  their minutes, held a standby's promotion vote open, and held off the
+  nightly backup, the weekly backup check, the scrub, the witness
+  recheck and the HSM vault's daily restart for as long as the clock
+  went back. Now (`src/clock.rs`) a deadline further ahead than it could
+  ever have been set counts as passed, a last run in the future counts
+  as due, and a vote from the future doesn't count. Backward steps of up
+  to 5 minutes (ordinary NTP corrections) change nothing. A clock moved
+  forward was already safe: deadlines pass early. 0.0.1 has the old
+  behaviour; the damage is bounded by how far the clock goes back.
