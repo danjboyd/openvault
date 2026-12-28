@@ -1,9 +1,9 @@
 name: drills
 on:
   push:
-    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/crash-drill/**', 'tools/m2-smoke/fetch.c', 'tools/m3-tpm/**', 'tools/tpm-check/**', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
+    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/crash-drill/**', 'tools/repl-drill/**', 'tools/soak-drill/**', 'tools/upgrade-drill/**', 'tools/m2-smoke/fetch.c', 'tools/m3-tpm/**', 'tools/tpm-check/**', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
   pull_request:
-    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/crash-drill/**', 'tools/m2-smoke/fetch.c', 'tools/m3-tpm/**', 'tools/tpm-check/**', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
+    paths: ['crates/**', 'tools/fleet-drill/**', 'tools/restore-drill/**', 'tools/failover-agent/**', 'tools/crash-drill/**', 'tools/repl-drill/**', 'tools/soak-drill/**', 'tools/upgrade-drill/**', 'tools/m2-smoke/fetch.c', 'tools/m3-tpm/**', 'tools/tpm-check/**', 'packaging/backup-upload.sh', 'Cargo.lock', '.github/workflows/drills.yml']
 permissions:
   contents: read
 jobs:
@@ -30,6 +30,29 @@ jobs:
         run: sh tools/failover-agent/run.sh target/release
       - name: Crash drill (vaultd killed mid-write, 30 times)
         run: sh tools/crash-drill/run.sh target/release 30
+      - name: Replication drill (10 link cuts, a 500-write catch-up cut, 3 takeovers)
+        run: sh tools/repl-drill/run.sh target/release 10 500 3
+      - name: Soak drill (7 minutes of steady load; memory, open files, failures)
+        run: sh tools/soak-drill/run.sh target/release 420 soak-out
+  upgrade-drill:
+    # The released 0.0.1 (f745ce5) against this tree: upgrade, downgrade and
+    # upgrade again on a vault with data, interrupted on purpose.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build this tree's vaultd and vaultctl
+        run: cargo build --locked --release --bin vaultd --bin vaultctl
+      - name: Build 0.0.1's vaultd and vaultctl
+        run: |
+          git worktree add ../old-0.0.1 f745ce5
+          cd ../old-0.0.1 && cargo build --locked --release --bin vaultd --bin vaultctl
+      - name: Upgrade drill (0.0.1 -> this tree -> 0.0.1 -> this tree, with kills)
+        run: sh tools/upgrade-drill/run.sh ../old-0.0.1/target/release target/release
   tpm-drills:
     # TPM enrollment, credential activation, renewal and the suspend after a
     # PCR change, on swtpm: the paths the unit tests can't reach.
