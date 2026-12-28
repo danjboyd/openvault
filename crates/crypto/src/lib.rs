@@ -13,6 +13,7 @@
 //! | [`kdf`] | HKDF-SHA-512 | provider |
 //! | [`kcv`] | key check values | [`kdf`] |
 //! | [`shamir`] | GF(256) Shamir, with per-share checksum | `vsss-rs` |
+//! | `passphrase` | Argon2id (feature `passphrase`, off by default) | `argon2` |
 //! | [`rng`] | OS CSPRNG only | `getrandom` |
 //! | [`tpm`] | TPM2 `MakeCredential` (`KDFa`, `KDFe`, RSA-OAEP, AES-CFB, HMAC) | provider |
 //!
@@ -41,6 +42,8 @@ pub mod ident;
 pub mod kcv;
 pub mod kdf;
 pub mod keys;
+#[cfg(feature = "passphrase")]
+pub mod passphrase;
 pub mod record;
 pub mod rng;
 pub mod shamir;

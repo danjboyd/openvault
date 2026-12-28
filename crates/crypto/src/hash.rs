@@ -91,6 +91,28 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// HMAC-SHA-512, as in the other provider.
+#[cfg(all(feature = "passphrase", not(feature = "provider-aws-lc")))]
+#[must_use]
+pub fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+    crate::client::hmac_sha512(key, parts)
+}
+
+/// HMAC-SHA-512 (RFC 2104) of the parts, one after another. Only with the
+/// `passphrase` feature: nothing in the vault uses it.
+#[cfg(all(feature = "passphrase", feature = "provider-aws-lc"))]
+#[must_use]
+pub fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+    use aws_lc_rs::hmac;
+    let mut ctx = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA512, key));
+    for p in parts {
+        ctx.update(p);
+    }
+    let mut out = [0u8; 64];
+    out.copy_from_slice(ctx.sign().as_ref());
+    out
+}
+
 /// RFC 6962 leaf hash: `H(0x00 || data)`.
 #[must_use]
 pub fn leaf_hash(data: &[u8]) -> Hash {
