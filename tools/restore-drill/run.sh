@@ -8,7 +8,7 @@
 # `vaultd recover` with 3 shares and the collector's log; unseal with 3
 # other shares; every secret is read back by break-glass (dan asks,
 # jared approves) and must match what was put.
-#   sh tools/restore-drill/run.sh target/release [OLD]
+#   [OV_EXTRA=N] sh tools/restore-drill/run.sh target/release [OLD]
 # With OLD (a directory holding an earlier release's vaultd, vaultctl and
 # vault-collect), the vault, its collector and its backup are made by the
 # earlier release, and the recovery is done by this one: a bundle and a
@@ -79,6 +79,12 @@ for n in db/password api/token smtp/password; do
     printf '%s' "$v" > "want.$(echo $n | tr / _)"
     printf '%s' "$v" | "$V/vaultctl" put "$n"
 done
+# OV_EXTRA=N more made-up secrets, for a bundle of a realistic size.
+i=0
+while [ "$i" -lt "${OV_EXTRA:-0}" ]; do
+    i=$((i + 1))
+    printf 'made-up-%s' "$i" | "$V/vaultctl" put "load/s$i"
+done
 "$V/vaultctl" backup now
 "$V/vaultctl" backup verify
 
@@ -109,10 +115,29 @@ obj=$(find bucket/vault1 -name '*.ovb' | awk -F- '{c=$NF; sub(/\.ovb$/, "", c); 
     | sort -n | tail -1 | cut -d' ' -f2-)
 [ -n "$obj" ] || fail "no bundle in the bucket"
 cp "$obj" bundle.ovb
+# A damaged copy (a flipped byte, or cut short) is refused, and leaves no
+# half-made data directory behind.
+bs=$(wc -c < bundle.ovb)
+cp bundle.ovb bad-flip.ovb
+printf 'X' | dd of=bad-flip.ovb bs=1 seek=$((bs / 2)) conv=notrunc 2>/dev/null
+head -c $((bs - 100)) bundle.ovb > bad-short.ovb
+for bad in bad-flip bad-short; do
+    if printf '%s\n%s\n%s\n' "$(share 2)" "$(share 4)" "$(share 5)" \
+        | $SUDO "$B/vaultd" recover -d "$W/data" -b "$W/$bad.ovb" -s localhost -A "$W/coll.log" -o "$W/out-$bad" \
+        > "$bad.out" 2>&1; then
+        fail "$bad: a damaged bundle was recovered"
+    fi
+    echo "   $bad: $(tail -1 "$bad.out")"
+    [ ! -e "$W/data/root" ] || fail "$bad: a refused recovery left a database behind"
+    $SUDO rm -rf "$W/data" "$W/out-$bad"
+done
+t0=$(date +%s.%N)
 printf '%s\n%s\n%s\n' "$(share 2)" "$(share 4)" "$(share 5)" \
     | $SUDO "$B/vaultd" recover -d "$W/data" -b "$W/bundle.ovb" -s localhost -A "$W/coll.log" -o "$W/out2" \
     > recover.out
+t1=$(date +%s.%N)
 cat recover.out
+echo "   recover took $(awk "BEGIN{printf \"%.1f\", $t1 - $t0}") s for a $bs-byte bundle"
 grep -q "audit chain continues" recover.out || fail "chain not carried over"
 $SUDO chown -R "$(id -u)" out2
 cmp -s out/ca.crt out2/ca.crt || fail "the CA changed"
@@ -136,4 +161,8 @@ for n in db/password api/token smtp/password; do
     echo "$n: matches"
 done
 "$B/vaultctl" -P "$W/out2/keeper.pub" audit verify
+got=$("$B/vaultctl" -P "$W/out2/keeper.pub" list | grep -c '^load/' || true)
+[ "$got" = "${OV_EXTRA:-0}" ] || fail "$got of ${OV_EXTRA:-0} extra secrets came back"
+t2=$(date +%s.%N)
+echo "   from the start of recover to every secret checked: $(awk "BEGIN{printf \"%.1f\", $t2 - $t0}") s (shares typed by a script)"
 echo "restore-drill: PASS"

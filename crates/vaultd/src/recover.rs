@@ -69,6 +69,26 @@ fn io(e: std::io::Error) -> ServiceError {
     ServiceError::Store(StoreError::from(e))
 }
 
+/// Check a bundle on its own, before anyone types a share: it parses,
+/// its root is signed by the root key it carries, and its records make
+/// that root's tree. (Whether the shares open it, and whether it is
+/// *this* vault's, needs the shares: [`recover`].)
+///
+/// # Errors
+/// `Corrupt` for a damaged or cut-short bundle.
+pub fn check_bundle(bundle: &[u8]) -> Result<()> {
+    let b = Bundle::decode(bundle)?;
+    let root_pk = b
+        .files
+        .iter()
+        .find(|(x, _)| *x == KeyFile::RootPub)
+        .and_then(|(_, v)| DualPublicKey::decode(v).ok())
+        .ok_or_else(corrupt)?;
+    b.root.verify(&root_pk).map_err(|_| corrupt())?;
+    crate::backup::tree_matches(&b.records, &b.root)?;
+    Ok(())
+}
+
 /// Recover `bundle` into `dir` (new, or empty of vault files) with the
 /// shares `sealed` holds (at the threshold). `audit_log` is a copy of the
 /// collector's log file, if there is one. Issues the TLS certificate for

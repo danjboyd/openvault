@@ -261,3 +261,18 @@ fn wrong_shares_a_stale_or_foreign_log_and_a_used_dir_are_refused() {
     assert!(recover(&dst.0, &bad, None, &mut s, NOW, &names()).is_err());
     assert!(!dst.0.exists());
 }
+
+#[test]
+fn a_damaged_bundle_is_caught_before_any_share_is_typed() {
+    let src = source();
+    assert!(check_bundle(&src.bundle).is_ok());
+    let mut flipped = src.bundle.clone();
+    let mid = flipped.len() / 2;
+    if let Some(b) = flipped.get_mut(mid) {
+        *b ^= 0x5a;
+    }
+    assert!(check_bundle(&flipped).is_err());
+    let short = src.bundle.get(..src.bundle.len() - 100).unwrap();
+    assert!(check_bundle(short).is_err());
+    assert!(check_bundle(&[]).is_err());
+}
