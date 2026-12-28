@@ -1550,6 +1550,36 @@ behind its seam until the owner decides otherwise.
   start a new helper, so if the helper exits the agent stops and launchd
   (`KeepAlive`) restarts the whole job. `-u` names the account (the
   test Mac, where no user can be created, uses `nobody`).
+- **N75. A second, client-only crypto provider (`provider-client`).**
+  The password-manager page runs in a browser (wasm32-unknown-unknown),
+  where aws-lc-rs doesn't build. `openvault-crypto` gains an off-by-default
+  feature that takes SHA-512/256, SHA-256, HMAC-SHA-256 and HKDF-SHA-512
+  from RustCrypto's `sha2`, `hmac` and `hkdf`. If both providers are built,
+  aws-lc-rs is used. Without aws-lc there are no `sign`, `tpm` or `ident`
+  modules, so no vault host or agent can be built on it alone. A test
+  compares every function with aws-lc-rs around the block sizes; the
+  Wycheproof and FIPS vectors run under both. This isn't decision #2's
+  fallback (F3): our own programs still build only aws-lc-rs.
+  `openvault-memlock` gets `unlocked-browser`, off by default and only for
+  wasm32 with `target_os = "unknown"`. There, buffers are ordinary memory,
+  still wiped on drop, because a browser page can't lock memory. WASI
+  and every other target still fail closed (`Unsupported`). A crate that
+  gives locking up has to name the feature. Contributed by the
+  password-manager agent, and reviewed here.
+- **N76. Argon2id and HMAC-SHA-512 for another project, off by default.**
+  danjboyd/PasswordManager uses this crate and needs both. They live here,
+  behind the `passphrase` feature, so that it doesn't wrap primitives of its
+  own. The vault doesn't use them. The caller gives every Argon2 parameter:
+  there are no defaults. The crate refuses what is too weak or would use up
+  the machine, because parameters read from a file are an attacker's to
+  choose: 19 MiB to 4 GiB, 1 to 16 passes, 1 to 16 lanes, a salt of 16 to 64
+  bytes and an output of 16 to 64 bytes. The working memory is too large to
+  lock. It is wiped after use, but could reach swap in between.
+- **N77. Locked memory on iPhone.** `memlock` failed closed on iOS, so an
+  app built on `crypto` couldn't hold a key there. It now does what N72
+  does on macOS: `mlock` and `minherit(VM_INHERIT_NONE)`. An iPhone app
+  can't fork, and iOS writes no core dumps for apps, so there is nothing
+  more to switch off. Nothing of the vault itself runs on iOS.
 - **N79. A root committed but not logged is logged by the next keeper.**
   The keeper logs each request, with the root it committed, before it
   answers. A crash between the commit and that log entry (found by
