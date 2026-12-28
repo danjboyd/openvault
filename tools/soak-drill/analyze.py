@@ -10,6 +10,12 @@ than 3. Operations fail the run above 0.1% failures. Storage growth is
 reported per acknowledged write (it is expected: the store and the audit
 log only append).
 
+The store and the keeper are judged per write instead: the store holds
+every record in memory and the keeper a guarded leaf hash per record
+(src/ledger.rs), so both grow with each write by design. They are flagged
+only when their memory grows by more than PER_WRITE bytes per write
+acknowledged between the first and last thirds.
+
     analyze.py OUTDIR
 """
 import statistics
@@ -35,6 +41,20 @@ def slope(pts):
     return 0.0 if den == 0 else sum((t - mt) * (y - my) for t, y in pts) / den * 3600
 
 
+# Memory each write may add, by role (measured over 6 h: about 585 B in the store,
+# about 240 B in the keeper; the budget leaves room for allocator slack).
+PER_WRITE = {"store": 1024, "keeper": 512}
+
+writes_at = []
+for t, name, okc, _ in rows("ops.tsv"):
+    if name in ("write", "rotate"):
+        writes_at.append((int(t), int(okc)))
+
+
+def writes_between(t0, t1):
+    return sum(n for t, n in writes_at if t0 < t <= t1)
+
+
 procs = defaultdict(list)
 for t, p, rss, fds in rows("procs.tsv"):
     procs[p].append((int(t), int(rss or 0), int(fds or 0)))
@@ -54,7 +74,16 @@ for p in sorted(procs):
     f0 = max(f for _, _, f in a)
     f1 = max(f for _, _, f in z)
     print(f"{p:<20} {n:>7} {r0/1024:>8.1f}MB {r1/1024:>8.1f}MB {sl/1024:>13.2f}MB/h {f0:>9} {f1:>8}")
-    if r1 > r0 * 1.10 and r1 - r0 > 4096 and sl > 0:
+    role = p.rsplit(":", 1)[-1]
+    if role in PER_WRITE:
+        tm0 = statistics.median(t for t, _, _ in a)
+        tm1 = statistics.median(t for t, _, _ in z)
+        w = writes_between(tm0, tm1)
+        per = (r1 - r0) * 1024 / w if w else 0.0
+        print(f"{'':<20} grew {per:.0f} B per write over {w} writes (budget {PER_WRITE[role]} B)")
+        if per > PER_WRITE[role] or (w == 0 and r1 - r0 > 4096):
+            problems.append(f"{p}: memory grew {per:.0f} B per write, over the {PER_WRITE[role]} B budget")
+    elif r1 > r0 * 1.10 and r1 - r0 > 4096 and sl > 0:
         problems.append(f"{p}: memory grew from {r0/1024:.1f} MB to {r1/1024:.1f} MB and is still rising ({sl/1024:.2f} MB/h)")
     if f1 > f0 + 3:
         problems.append(f"{p}: open files grew from {f0} to {f1}")
