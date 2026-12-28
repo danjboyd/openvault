@@ -240,6 +240,13 @@ while [ "$t" -lt "$TAKEOVERS" ]; do
     grep -q '^ok' verify.out || fail "takeover $t: audit verify: $(cat verify.out)"
     killed_at=$last promoted_at=$got
     elsewhere=$(sed -n 's/.*; \([0-9]*\) root(s) committed while a standby.*/\1/p' verify.out)
+    # The new primary writes on its own first, so the copy it is re-seeded
+    # from holds roots in its audit log, as a real standby's does: the
+    # next takeover then promotes a log that is behind its store (N80).
+    printf 'alone-t%s' "$t" | ctl $S put repl/k >/dev/null || fail "takeover $t: write on the new primary alone"
+    if [ "$t" -ge 2 ] && [ "${elsewhere:-0}" -eq 0 ]; then
+        fail "takeover $t: the promoted log noted no roots from its standby time"
+    fi
     # Re-seed the old primary as the new one's standby (docs/runbooks/standby.md).
     kill_node $S
     if [ "$S" = b ]; then
@@ -262,7 +269,7 @@ while [ "$t" -lt "$TAKEOVERS" ]; do
     printf 'after-t%s' "$t" | ctl $S put repl/k >/dev/null || fail "takeover $t: write on the new primary"
     current $S || fail "takeover $t: re-seeded standby not current: $(ctl $S status 2>&1)"
     version $S > acked
-    echo "   takeover $t: $P killed at version $killed_at, $S promoted at $promoted_at (audit log: ${elsewhere:-0} roots noted as logged on the other node, all takeovers so far); $P re-seeded, standby current"
+    echo "   takeover $t: $P killed at version $killed_at, $S promoted at $promoted_at (its audit log notes ${elsewhere:-0} roots, from all takeovers so far, as logged on the other node); $P re-seeded, standby current"
     tmp=$P; P=$S; S=$tmp
 done
 ctl $P audit verify >/dev/null || fail "final audit chain"
