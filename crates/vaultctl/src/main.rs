@@ -580,13 +580,21 @@ fn audit_check(c: &Conn, log: &str) -> Result<(), String> {
     let (r, torn) = vaultd::audit::verify_file(&bytes, &audit, &root)
         .map_err(|e| format!("{log}: FAIL: {e}"))?;
     println!(
-        "ok: {} entries, {} signed, {} not yet covered by a signature, {} roots, last root {}{}",
+        "ok: {} entries, {} signed, {} not yet covered by a signature, {} roots, last root {}{}{}",
         r.entries,
         r.signed,
         r.unanchored,
         r.roots,
         r.last_root
             .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+        if r.elsewhere > 0 {
+            format!(
+                "; {} root(s) committed while a standby, logged on the old primary",
+                r.elsewhere
+            )
+        } else {
+            String::new()
+        },
         if torn {
             "; ends in a torn entry (a crash mid-write)"
         } else {

@@ -1566,3 +1566,25 @@ behind its seam until the owner decides otherwise.
   one root, so a crash can't leave more than one unlogged. Any other gap
   is left for `audit verify` to report, as before. The log format and
   the verifier are unchanged.
+- **N80. A promoted standby notes the roots it never logged.** A standby
+  writes none of the roots it receives into its own audit log (a
+  catch-up skips the roots between anyway, so it couldn't). If its log
+  already held roots, from the copy it was seeded with, then once it is
+  promoted, its first new root jumps past the log's last one. Because
+  root entries must count up by one, `audit verify` then failed for
+  good, and rotation and recovery would refuse (found by
+  `tools/repl-drill`, at the third takeover). Now the keeper, each time
+  it starts acting as primary (its first entry while unsealed, or the
+  request that promotes it), compares the store's root with the log's
+  last root. If roots are missing and only the newest is still on this
+  node, it logs a `roots-elsewhere` entry (who `vaultd`, version = the
+  first missing counter, detail = the last, 8 bytes big-endian), then
+  the store's root, or the request's own new roots. The verifier accepts
+  a jump in root counters only straight after such an entry, which must
+  start right after the last root, and `audit verify` reports how many
+  roots it covers. The missing roots are in the old primary's log. The
+  entry is signed with the audit key, like every entry; it can't stand in
+  for a root signature, and roots still need the root key. N79 (exactly
+  one root behind, root still here) is unchanged. A 0.0.1 verifier
+  refuses a log holding a `roots-elsewhere` entry, so downgrading after
+  a takeover leaves `audit verify` failing on the old binary.
