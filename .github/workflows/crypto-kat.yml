@@ -19,3 +19,23 @@ jobs:
         run: cargo fmt --check -p openvault-crypto
       - name: crypto tests and known-answer vectors
         run: cargo test --locked -p openvault-crypto
+      - name: client provider alone, and both providers (aws-lc-rs used)
+        run: |
+          cargo test --locked -p openvault-crypto --no-default-features --features provider-client
+          cargo test --locked -p openvault-crypto --features provider-client
+  browser-build:
+    # provider-client and memlock's unlocked-browser build for a browser page.
+    # A library build only: the page supplies getrandom's custom back end.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (from rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+      - name: crypto for wasm32-unknown-unknown
+        env:
+          RUSTFLAGS: --cfg getrandom_backend="custom"
+        run: >-
+          cargo build --locked --lib --target wasm32-unknown-unknown
+          -p openvault-crypto --no-default-features --features provider-client,openvault-memlock/unlocked-browser

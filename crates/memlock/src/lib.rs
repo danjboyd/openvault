@@ -482,7 +482,45 @@ mod sys {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+/// A page in a browser has no way to lock memory, no core dumps of its own and
+/// no fork. With `unlocked-browser`, buffers there are ordinary memory, wiped
+/// like all others when dropped. That's only for clients that show a secret on
+/// a screen anyway.
+#[cfg(all(
+    feature = "unlocked-browser",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+mod sys {
+    use super::Error;
+
+    pub(super) struct Mapping(Box<[u8]>);
+
+    impl Mapping {
+        pub(super) fn new(len: usize) -> Result<Self, Error> {
+            Ok(Self(vec![0; len].into_boxed_slice()))
+        }
+        pub(super) fn slice(&self, len: usize) -> &[u8] {
+            self.0.get(..len).unwrap_or_default()
+        }
+        pub(super) fn slice_mut(&mut self, len: usize) -> &mut [u8] {
+            self.0.get_mut(..len).unwrap_or_default()
+        }
+        pub(super) fn whole_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+}
+
+#[cfg(not(any(
+    unix,
+    windows,
+    all(
+        feature = "unlocked-browser",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+)))]
 mod sys {
     use super::Error;
 
