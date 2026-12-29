@@ -44,6 +44,9 @@ def slope(pts):
 # Memory each write may add, by role (measured over 6 h: about 585 B in the store,
 # about 240 B in the keeper; the budget leaves room for allocator slack).
 PER_WRITE = {"store": 1024, "keeper": 512}
+# Allocator steps: RSS moves in pages and arenas, so a short run with few
+# writes can show a few hundred KB of growth that is not per write.
+SLACK = 1 << 20
 
 writes_at = []
 for t, name, okc, _ in rows("ops.tsv"):
@@ -81,7 +84,8 @@ for p in sorted(procs):
         w = writes_between(tm0, tm1)
         per = (r1 - r0) * 1024 / w if w else 0.0
         print(f"{'':<20} grew {per:.0f} B per write over {w} writes (budget {PER_WRITE[role]} B)")
-        if per > PER_WRITE[role] or (w == 0 and r1 - r0 > 4096):
+        grown = (r1 - r0) * 1024
+        if grown > w * PER_WRITE[role] + SLACK:
             problems.append(f"{p}: memory grew {per:.0f} B per write, over the {PER_WRITE[role]} B budget")
     elif r1 > r0 * 1.10 and r1 - r0 > 4096 and sl > 0:
         problems.append(f"{p}: memory grew from {r0/1024:.1f} MB to {r1/1024:.1f} MB and is still rising ({sl/1024:.2f} MB/h)")
