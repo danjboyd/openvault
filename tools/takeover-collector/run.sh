@@ -12,11 +12,14 @@
 # the collector, move its copy aside, start it again empty. The new
 # primary's next retry ships its whole log; later writes follow, and the
 # copy verifies. The old copy stays readable as the old history.
-#   sh tools/takeover-collector/run.sh target/release
+#   sh tools/takeover-collector/run.sh target/release [collector-dir]
+# collector-dir: where vault-collect comes from, if not target/release
+# (a 0.0.2 collector with 0.0.3 vaults, or the other way round).
 # Needs root (doas or sudo) for memory locking. SMOKE_DEV=1 adds -D.
 set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
+CB=$(cd "${2:-$B}" && pwd)
 W=$(mktemp -d /tmp/ov-tocoll.XXXXXX)
 VU=${OV_USER:-nobody}
 chmod 0711 "$W"
@@ -57,7 +60,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_collector() {
-    $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU $DEV >> $W/collect.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $CB/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU $DEV >> $W/collect.log 2>&1 < /dev/null &"
     sleep 1
 }
 start_primary() {
