@@ -26,6 +26,8 @@ jobs:
         run: MODE=restore sh tools/fleet-drill/run.sh target/release
       - name: Restore drill (bundle, upload, host lost, recover, unseal)
         run: sh tools/restore-drill/run.sh target/release
+      - name: Damage drill (torn tails dropped; flipped bytes and short records refused, with what to do)
+        run: sh tools/damage-drill/run.sh target/release
       - name: Failover seen from a host (cache, repoint by name, same enrollment)
         run: sh tools/failover-agent/run.sh target/release
       - name: Crash drill (vaultd killed mid-write, 30 times)
@@ -53,6 +55,8 @@ jobs:
           cd ../old-0.0.1 && cargo build --locked --release --bin vaultd --bin vaultctl
       - name: Upgrade drill (0.0.1 -> this tree -> 0.0.1 -> this tree, with kills)
         run: sh tools/upgrade-drill/run.sh ../old-0.0.1/target/release target/release
+      - name: Disk drill (a 0.0.1 vault on a full, then read-only, disk)
+        run: sh tools/disk-drill/run.sh ../old-0.0.1/target/release target/release
   tpm-drills:
     # TPM enrollment, credential activation, renewal and the suspend after a
     # PCR change, on swtpm: the paths the unit tests can't reach.
