@@ -1,6 +1,7 @@
 # Plan: the collector keeps more than one chain (0.0.3)
 
-Status: plan only, nothing built. Follows docs/collector-after-takeover.md
+Status: Daniel chose B (branches) on 12-29 (ask 14495); being built on
+rc-0.0.3. Follows docs/collector-after-takeover.md
 (option 2, chosen by Daniel on 12-29). Goal: after a standby takeover the
 new primary ships to the collector with no operator step, and the
 collector stays a rollback witness for both histories.
@@ -46,7 +47,7 @@ could make branches, so they need a cap.
 **Recommendation: B.** It removes the operator step without touching
 certificates or the live deployment, and the witness rule ("newest root
 across everything stored") is simple to check. Because this changes the
-mechanism Daniel approved, I'll confirm with him before building it.
+mechanism Daniel approved, I asked him first: he chose B.
 
 ## B in detail
 
