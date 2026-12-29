@@ -2,6 +2,11 @@
 
 Drill: `tools/m2-smoke`, `tools/m6-replicate` (with a standby).
 
+Size each node (primary and standby) for every version ever stored: vaultd
+keeps them all in memory, about 1 KiB per version, plus the size of the
+log while it starts. 100,000 versions take about 135 MiB, 500,000 about
+650 MiB at start. See [../memory-plan.md](../memory-plan.md).
+
 1. Each admin, on their own machine, makes a key and sends only the
    `.spki` file to the ceremony:
 
