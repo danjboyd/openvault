@@ -1,5 +1,12 @@
 # The audit collector after a takeover: the problem and a proposal
 
+**Decided 12-29 (Daniel):** the proposal below. The 0.0.2 procedure is in
+docs/runbooks/standby.md, "The collector after a takeover", drilled by
+`tools/takeover-collector`; it resets the collector's copy rather than
+running a second instance, since the shipper keeps retrying and no vault
+flag needs to change. For 0.0.3: a collector=current/diverged field in
+status and root-metrics, then one chain per node at the collector.
+
 ## What happens today
 
 - **Before:** the primary ships its audit log to the collector
