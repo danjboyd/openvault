@@ -994,10 +994,15 @@ fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
     let seed = extend(&[], &k, 1, 2);
     let primary = extend(&seed, &k, 3, 2);
     let standby = took_over(&seed, &k);
+    // Every directory under one, removed at the end.
+    let base = tmpdir("ship-b");
+    let sub = |name: &str| {
+        let d = base.join(name);
+        std::fs::create_dir(&d).unwrap();
+        d
+    };
     let shared = |entries: &[Stored], name: &str| {
-        let l = Arc::new(SharedLog::new(
-            file::AuditFile::open(&tmpdir(name)).unwrap(),
-        ));
+        let l = Arc::new(SharedLog::new(file::AuditFile::open(&sub(name)).unwrap()));
         for s in entries {
             l.append(s).unwrap();
         }
@@ -1056,7 +1061,7 @@ fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
         reports.lock().unwrap().clone()
     };
 
-    let coll = Arc::new(Mutex::new(Collector::open(&tmpdir("ship-b-c")).unwrap()));
+    let coll = Arc::new(Mutex::new(Collector::open(&sub("c")).unwrap()));
     let r = ship_until(shared(&primary, "ship-b-p"), &coll, false, &|t, _| {
         t == (1, 8)
     });
@@ -1078,10 +1083,11 @@ fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
     assert_eq!(total(&coll), (2, 19));
 
     // A 0.0.2 collector: shipped to its one chain, said once.
-    let old = Arc::new(Mutex::new(Collector::open(&tmpdir("ship-b-o")).unwrap()));
+    let old = Arc::new(Mutex::new(Collector::open(&sub("o")).unwrap()));
     let r = ship_until(shared(&primary, "ship-b-po"), &old, true, &|t, _| {
         t == (1, 8)
     });
     assert_eq!(r.len(), 1, "{r:?}");
     assert!(r[0].contains("0.0.2"), "{r:?}");
+    std::fs::remove_dir_all(base).unwrap();
 }
