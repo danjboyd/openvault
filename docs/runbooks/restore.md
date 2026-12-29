@@ -62,8 +62,9 @@ behind; everything acknowledged before it is still there. vaultd logs
   vaultd refuses to start and changes nothing. Check the system log and
   the disk's health first: if the disk is failing, take over on the
   standby ([standby.md](standby.md), "Taking over") rather than remount
-  it. Otherwise make it writable (`mount -o remount,rw` on the data
-  directory's filesystem), start vaultd and unseal; then
+  it. Otherwise make it writable (`mount -uw /var` on OpenBSD,
+  `mount -o remount,rw /var` on Linux, for the data directory's
+  filesystem), start vaultd and unseal; then
   `vaultctl audit verify`.
 
 ## A damaged database or audit log
