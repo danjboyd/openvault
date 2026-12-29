@@ -46,6 +46,20 @@ store, one process, store and ledger together:
 | scrub | 2.0 s | 1.1 s |
 
 The ledger measures 255 B/version here (122 MiB), as the soak said.
+
+## Option 3 done (12-29, rc-0.0.3)
+
+The keeper keeps each secret's leaf hashes in chunks of 64 versions,
+one MAC per chunk. Same store:
+
+| | before | after |
+|---|---|---|
+| keeper's ledger | 122 MiB (255 B/version) | 17 MiB (36 B/version) |
+| peak at open, store and ledger | 336 MiB | 288 MiB |
+| ledger rebuild | 6.0 s | 6.7 s (each append re-MACs its chunk) |
+
+Since 12-28, a node at 500,000 versions has gone from 747 MiB at its
+worst moment (a scrub) to 288 MiB.
 Scrub runs on a schedule on a live vault, so its old peak (log plus a
 second copy of every record) was the real ceiling, not the open.
 
@@ -83,8 +97,7 @@ second copy of every record) was the real ceiling, not the open.
 - **For 0.0.2:** no code change. The sizing line goes in the install
   runbook.
 - **For 0.0.3:** options 5, 1 and 3, all small and without format
-  changes. Together they bring a node's peak at 500,000 versions from
-  about 650 MiB (store and keeper) to about 350 MiB.
+  changes. Options 1 and 3 are done (above); option 5 is next.
 - **Later:** option 2 only if the measured count heads past 1 million.
   Option 4 only if disk or backup size becomes the problem, and only
   after deciding what auditors are promised.
