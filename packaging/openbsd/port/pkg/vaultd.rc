@@ -11,6 +11,10 @@
 daemon="${TRUEPREFIX}/sbin/vaultd serve"
 daemon_flags="-d /var/openvault -l 0.0.0.0:7443"
 
+# stderr goes to syslog (/var/log/daemon), where the operator looks;
+# without it, vaultd's messages are not kept in any log file.
+daemon_logger="daemon.info"
+
 . /etc/rc.d/rc.subr
 
 # vaultd stays in the foreground and logs to stderr; rc.subr backgrounds it.
