@@ -78,7 +78,8 @@ fuzz_target!(|data: &[u8]| {
                     version,
                     policy_hash: &[1u8; 32],
                 };
-                let sealed = crypto::record::seal(&mk, &aad, pt).unwrap();
+                // Empty or oversized secrets are refused by design.
+                let Ok(sealed) = crypto::record::seal(&mk, &aad, pt) else { continue };
                 Record::value(name, version, [1u8; 32], 1_800_000_000, &sealed).unwrap()
             };
             if s.append(&rec).is_ok() {
