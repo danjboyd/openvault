@@ -73,6 +73,72 @@ ignores; give it `-R` when you re-seed.)
 If the old primary comes back, it can no longer write (its standby
 won't confirm), and a promoted vault ignores `--standby`.
 
+### The collector after a takeover
+
+Do this on the day of the takeover. Until you do, nothing the new
+primary logs leaves its host, and the collector, which is also the
+rollback witness, stays at the old primary's last root.
+
+**Why:** the new primary's audit log is the copy it was seeded with,
+then its own entries. The collector holds the old primary's longer
+chain. The two part where the standby was seeded, so the new primary's
+log says, every minute:
+
+```
+vaultd logger: shipping to ...: collector's chain differs from this log at entry N: this log was rolled back or replaced
+```
+
+(or `collector holds N entries, this log M: ...`). Retrying won't help.
+A standby started with `-L` says the second line all along, which is
+expected: a standby writes no entries of its own.
+
+**The step:** give the collector a fresh copy, and keep the old one as
+the record of the old primary's history.
+
+1. Check the counters. If the new primary is behind the collector, stop
+   here: the collector has seen roots the new primary doesn't hold, so
+   find out why (restore.md, "A disk that was rolled back") before
+   touching anything.
+
+   Run these where you run vaultctl (`audit check` uses the vault's
+   public keys next to your `ca.crt`); `loghost` is the collector's host:
+
+   ```sh
+   ssh loghost doas cat /var/openvault-collect/audit/log > collector-log
+   vaultctl audit check collector-log         # "... last root N"
+   vaultctl status                            # "counter=M": M must be N or more
+   ```
+
+2. On the log host, move the copy aside and start the collector again:
+
+   ```sh
+   rcctl stop vault_collect
+   mv /var/openvault-collect/audit /var/openvault-collect-before-takeover-$(date +%F)
+   rcctl start vault_collect                  # its log line says "0 entries"
+   ```
+
+   The new directory sits outside the collector's own (it can only reach
+   `/var/openvault-collect/audit`), so nothing writes to the old copy.
+
+3. Within a minute the new primary's next retry ships its whole log,
+   roots included, and later entries follow. Check:
+
+   ```sh
+   ssh loghost doas cat /var/openvault-collect/audit/log > collector-log
+   vaultctl audit check collector-log         # last root = the new primary's counter
+   ```
+
+The vault doesn't restart, and its flags don't change. Until step 3
+completes, an unseal of the new primary would find a collector that has
+seen no root yet and accept any; step 1 is what stands in for that
+check. `vaultctl audit check` on the moved copy still verifies, through
+the old primary's last root. `tools/takeover-collector` drills all of
+it. (0.0.3 is to make this automatic: one chain per node at the
+collector.)
+
+When you re-seed the old primary as the new standby (below), start it
+with `-L` too: the collector is its rollback witness at unseal.
+
 ## Re-seeding: the old primary becomes the new standby
 
 On vault2 (the new primary), stop it and restart it replicating:
