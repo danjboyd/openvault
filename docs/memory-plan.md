@@ -79,6 +79,35 @@ new fields.
 Scrub runs on a schedule on a live vault, so its old peak (log plus a
 second copy of every record) was the real ceiling, not the open.
 
+## Option 2 measured (12-29, prototype only)
+
+A measurement on branch `proto-option2`, not wired into the store and
+not for merge. It holds each secret's latest record; for each older one,
+an offset into the log, a length and its leaf hash (32 B). A read uses
+`pread`, then checks the hash, so a changed byte on disk is caught.
+Same 500,000 versions as above (1,000 secrets, 64-byte values), in RAM:
+
+| Store | Held (today) | Old versions on disk |
+|---|---|---|
+| memory, running | 209 MiB (438 B/version) | 37 MiB (79 B/version) |
+| peak while starting | 289 MiB | 44 MiB |
+| reading an old version | 0.5 µs | 3 µs |
+
+- **Read time:** the 3 µs is from the page cache. On a cold disk, an old
+  version could take a disk seek, around 0.1 ms on an SSD. Old versions
+  are read rarely: an explicit `get --version`, a standby's catch-up
+  (sequential), the ledger's rebuild at unseal (sequential).
+- **With option 3:** a node at 500,000 versions would need about
+  37 + 17 = 54 MiB for the store and the keeper, against 225 MiB now.
+- **What a real change would also need:** compaction would have to
+  stream into the snapshot and re-map offsets, and the snapshot would
+  need streaming reads the way the log has them. Nothing in production
+  compacts today, so live nodes have only a log. Scrub would re-hash the
+  log against the held hashes instead of comparing copies. A read error
+  on an old record becomes a read failure, where today it's served from
+  memory. No format change, and the store child's sandbox already allows
+  the reads. About two days with tests and drills.
+
 ## Options
 
 1. **Read the log in pieces at open** (no format change, small). The
@@ -114,6 +143,8 @@ second copy of every record) was the real ceiling, not the open.
   runbook.
 - **For 0.0.3:** options 5, 1 and 3, all small and without format
   changes. All three are done (above).
-- **Later:** option 2 only if the measured count heads past 1 million.
+- **Later:** option 2 only if the measured count heads past 1 million;
+  the prototype (above) says it would cut the store's memory by about
+  five sixths.
   Option 4 only if disk or backup size becomes the problem, and only
   after deciding what auditors are promised.
