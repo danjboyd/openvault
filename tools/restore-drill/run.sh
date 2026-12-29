@@ -117,7 +117,7 @@ obj=$(find bucket/vault1 -name '*.ovb' | awk -F- '{c=$NF; sub(/\.ovb$/, "", c); 
 cp "$obj" bundle.ovb
 # A damaged copy (a flipped byte, or cut short) is refused, and leaves no
 # half-made data directory behind.
-bs=$(wc -c < bundle.ovb)
+bs=$(wc -c < bundle.ovb | tr -d ' ')
 cp bundle.ovb bad-flip.ovb
 printf 'X' | dd of=bad-flip.ovb bs=1 seek=$((bs / 2)) conv=notrunc 2>/dev/null
 dd if=bundle.ovb of=bad-short.ovb bs=$((bs - 100)) count=1 2>/dev/null  # no head -c on OpenBSD
@@ -131,11 +131,13 @@ for bad in bad-flip bad-short; do
     [ ! -e "$W/data/root" ] || fail "$bad: a refused recovery left a database behind"
     $SUDO rm -rf "$W/data" "$W/out-$bad"
 done
-t0=$(date +%s.%N)
+# Seconds, with fractions where date(1) has %N (not on OpenBSD).
+now() { t=$(date +%s.%N); case $t in *N*) date +%s ;; *) echo "$t" ;; esac; }
+t0=$(now)
 printf '%s\n%s\n%s\n' "$(share 2)" "$(share 4)" "$(share 5)" \
     | $SUDO "$B/vaultd" recover -d "$W/data" -b "$W/bundle.ovb" -s localhost -A "$W/coll.log" -o "$W/out2" \
     > recover.out
-t1=$(date +%s.%N)
+t1=$(now)
 cat recover.out
 echo "   recover took $(awk "BEGIN{printf \"%.1f\", $t1 - $t0}") s for a $bs-byte bundle"
 grep -q "audit chain continues" recover.out || fail "chain not carried over"
@@ -163,6 +165,6 @@ done
 "$B/vaultctl" -P "$W/out2/keeper.pub" audit verify
 got=$("$B/vaultctl" -P "$W/out2/keeper.pub" list | grep -c '^load/' || true)
 [ "$got" = "${OV_EXTRA:-0}" ] || fail "$got of ${OV_EXTRA:-0} extra secrets came back"
-t2=$(date +%s.%N)
+t2=$(now)
 echo "   from the start of recover to every secret checked: $(awk "BEGIN{printf \"%.1f\", $t2 - $t0}") s (shares typed by a script)"
 echo "restore-drill: PASS"
