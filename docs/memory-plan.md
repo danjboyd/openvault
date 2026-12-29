@@ -31,6 +31,24 @@ version (about 240 B: one MAC-guarded leaf hash per version).
   adds about 105,000 versions a year by itself. So the limit matters
   only for heavy rotation.
 
+## Option 1 done (12-29, rc-0.0.3)
+
+The store now reads its log one entry at a time, at open and in scrub,
+and moves records instead of copying them. On the same 500,000-version
+store, one process, store and ledger together:
+
+| | before | after |
+|---|---|---|
+| store, steady | 308 MiB (646 B/version) | 208 MiB (438 B/version) |
+| peak at open, store and ledger | 538 MiB | 336 MiB |
+| peak during a scrub | 747 MiB | 336 MiB (nothing added) |
+| open + ledger rebuild | 7.9 s | 7.5 s |
+| scrub | 2.0 s | 1.1 s |
+
+The ledger measures 255 B/version here (122 MiB), as the soak said.
+Scrub runs on a schedule on a live vault, so its old peak (log plus a
+second copy of every record) was the real ceiling, not the open.
+
 ## Options
 
 1. **Read the log in pieces at open** (no format change, small). The
