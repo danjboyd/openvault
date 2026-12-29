@@ -116,6 +116,10 @@ check() { # STEP CTLDIR
     "$2/vaultctl" status | grep -q "standby=current" || fail "$1: standby not current: $("$2/vaultctl" status 2>&1)"
     names "$2" > got.list
     cmp -s want.list got.list || { diff want.list got.list | head; fail "$1: names or versions differ"; }
+    # The same request in the same second is a replay (an op's id is the
+    # admin, the second and the request), and each check reads the same
+    # names: wait out the second the last check ended in.
+    sleep 1
     for s in 0 7 42 150 299; do
         got=$(read_value "$2" "data/k$s") || fail "$1: break-glass read of data/k$s"
         [ "$got" = "$(cat "want.k$s")" ] || fail "$1: data/k$s reads '$got', want '$(cat "want.k$s")'"
