@@ -783,6 +783,24 @@ pub fn take_fd(fd: i32) -> Result<std::os::fd::OwnedFd, Error> {
 mod tests {
     use super::*;
 
+    /// The data limit as the shell's `ulimit -d` gives it (KiB, soft),
+    /// so the units agree on every system (run under a low `ulimit -d`
+    /// to see a real number).
+    #[test]
+    #[cfg(unix)]
+    fn data_limit_agrees_with_the_shell() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", "ulimit -d"])
+            .output()
+            .unwrap();
+        let shell = String::from_utf8(out.stdout).unwrap();
+        let want = match shell.trim() {
+            "unlimited" => None,
+            k => Some(k.parse::<u64>().unwrap() * 1024),
+        };
+        assert_eq!(data_limit(), want, "ulimit -d says {shell:?}");
+    }
+
     #[test]
     #[cfg(unix)]
     fn core_dumps_can_be_disabled() {
