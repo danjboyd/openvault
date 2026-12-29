@@ -28,12 +28,12 @@
 #   openvault_collector_state{state="current"}  1 for the shipper's last
 #                                     state (current, unreachable, ahead,
 #                                     diverged), 0 for the others; absent
-#                                     without -L. Alert on a primary when
-#                                     it isn't current for long: diverged
-#                                     after a takeover means the
-#                                     collector needs a fresh copy
-#                                     (runbooks/standby.md); ahead is
-#                                     normal on a standby.
+#                                     without -L. Alert when it isn't
+#                                     current for long. With a 0.0.2
+#                                     collector: diverged after a
+#                                     takeover means it needs a fresh
+#                                     copy (runbooks/standby.md), and
+#                                     ahead is normal on a standby.
 #   openvault_collector_state_since_seconds  when that state began
 #   openvault_process_resident_bytes{role="store"}  each vaultd child's
 #                                     resident memory (store, keeper, ...;

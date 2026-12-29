@@ -196,6 +196,9 @@ pub enum ShipError {
     Collect(CollectError),
     /// Our own log failed.
     Log(FileError),
+    /// The collector doesn't know `C_VERSION` (0.0.2): reconnect and ship
+    /// to its one chain, as 0.0.2 did.
+    OldCollector,
     /// Asked to stop.
     Stopped,
 }
@@ -222,6 +225,7 @@ impl core::fmt::Display for ShipError {
             ),
             Self::Collect(e) => e.fmt(f),
             Self::Log(e) => write!(f, "audit log: {e}"),
+            Self::OldCollector => f.write_str("the collector keeps one chain only (0.0.2)"),
             Self::Stopped => f.write_str("stopped"),
         }
     }
@@ -276,11 +280,121 @@ pub fn ship<T: Read + Write>(
     connected: &mut bool,
     status: &ShipStatus,
 ) -> ShipError {
+    ship_with(log, c, idle, stop, connected, status, false)
+}
+
+/// Our entry `seq`'s hash.
+fn our_hash(log: &SharedLog, seq: u64) -> Result<[u8; crypto::hash::HASH_LEN], ShipError> {
+    let e = log.read(seq, 1, BATCH_BYTES)?;
+    let s = e.first().ok_or(ShipError::Diverged { at: seq })?;
+    Ok(entry_hash(&s.entry))
+}
+
+/// Where to ship, on a collector with chains: the chain whose head is a
+/// point on our log (the longest, if several) and that point; else, if
+/// no chain is and our log is a prefix of one, `Ahead`; else the chain
+/// that agrees with us longest, and where we part (a branch starts
+/// there).
+fn place<T: Read + Write>(
+    log: &SharedLog,
+    c: &mut CollectClient<T>,
+) -> Result<(u32, u64, bool), ShipError> {
+    let ours = log.head()?.next_seq;
+    let heads = c.chains()?;
+    let mut best: Option<(u32, u64)> = None;
+    for (i, h) in (0u32..).zip(&heads) {
+        if h.next_seq > ours || best.is_some_and(|(_, n)| n >= h.next_seq) {
+            continue;
+        }
+        let expect = match h.next_seq.checked_sub(1) {
+            None => GENESIS,
+            Some(last) => our_hash(log, last)?,
+        };
+        if h.prev == expect {
+            best = Some((i, h.next_seq));
+        }
+    }
+    if let Some((i, n)) = best {
+        return Ok((i, n, false));
+    }
+    let mine = match ours.checked_sub(1) {
+        None => None,
+        Some(last) => Some(our_hash(log, last)?),
+    };
+    for (i, h) in (0u32..).zip(&heads) {
+        if h.next_seq > ours
+            && match ours.checked_sub(1) {
+                None => true,
+                Some(last) => c.entry_hash(i, last)? == mine,
+            }
+        {
+            return Err(ShipError::Ahead {
+                theirs: h.next_seq,
+                ours,
+            });
+        }
+    }
+    // Every chain parts from ours: find where, for each (the first `n`
+    // entries agree, and agreement only shrinks along a hash chain).
+    let mut fork: Option<(u32, u64)> = None;
+    for (i, h) in (0u32..).zip(&heads) {
+        let (mut lo, mut hi) = (0u64, h.next_seq.min(ours));
+        while lo < hi {
+            // lo < mid <= hi, so mid - 1 can't wrap.
+            let mid = lo.saturating_add(hi.saturating_sub(lo).div_ceil(2));
+            let last = mid.saturating_sub(1);
+            if c.entry_hash(i, last)? == Some(our_hash(log, last)?) {
+                lo = mid;
+            } else {
+                hi = last;
+            }
+        }
+        if fork.is_none_or(|(_, n)| lo > n) {
+            fork = Some((i, lo));
+        }
+    }
+    let (i, n) = fork.ok_or(ShipError::Diverged { at: 0 })?;
+    Ok((i, n, true))
+}
+
+/// [`ship`], to a collector with chains unless `old` (a 0.0.2 one).
+fn ship_with<T: Read + Write>(
+    log: &SharedLog,
+    c: &mut CollectClient<T>,
+    idle: Duration,
+    stop: &AtomicBool,
+    connected: &mut bool,
+    status: &ShipStatus,
+    old: bool,
+) -> ShipError {
     let mut run = || -> Result<(), ShipError> {
-        let theirs = c.head()?;
-        check_head(log, theirs)?;
+        let mut chain = None;
+        let mut at = if old {
+            let theirs = c.head()?;
+            check_head(log, theirs)?;
+            theirs.next_seq
+        } else {
+            match c.version() {
+                Err(CollectError::Channel(_)) => return Err(ShipError::OldCollector),
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+            let (i, n, branch) = place(log, c)?;
+            if branch {
+                let batch = log.read(n, MAX_BATCH as usize, BATCH_BYTES)?;
+                let k = c.branch(i, n, &batch)?;
+                eprintln!(
+                    "vaultd logger: the collector's chain {i} parts from this log at entry {n} \
+                     (a takeover, or a replaced log): shipping from there as its chain {k}"
+                );
+                chain = Some(k);
+                n.saturating_add(batch.len() as u64)
+            } else {
+                chain = Some(i);
+                n
+            }
+        };
         *connected = true;
-        let mut at = theirs.next_seq;
         let mut quiet = Duration::ZERO;
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -294,14 +408,29 @@ pub fn ship<T: Read + Write>(
                 if quiet >= HEARTBEAT {
                     quiet = Duration::ZERO;
                     // Only the logger writes there: its head is ours.
-                    if c.head()?.next_seq != at {
+                    let theirs = match chain {
+                        None => c.head()?.next_seq,
+                        Some(k) => c
+                            .chains()?
+                            .get(usize::try_from(k).unwrap_or(usize::MAX))
+                            .map_or(u64::MAX, |h| h.next_seq),
+                    };
+                    if theirs != at {
+                        // Say why: on a collector with chains, ahead of
+                        // us (a standby's seed) or parted.
+                        if chain.is_some() {
+                            place(log, c)?;
+                        }
                         return Err(ShipError::Diverged { at });
                     }
                 }
                 continue;
             }
             quiet = Duration::ZERO;
-            c.append(&batch)?;
+            match chain {
+                None => c.append(&batch)?,
+                Some(k) => c.append_at(k, at, &batch)?,
+            }
             at = at.saturating_add(batch.len() as u64);
         }
     };
@@ -325,22 +454,37 @@ pub fn run<T: Read + Write>(
     let idle = Duration::from_millis(500).min(max_backoff);
     let first = Duration::from_millis(100).min(max_backoff);
     let mut backoff = first;
+    // A 0.0.2 collector: ship as 0.0.2 did, until the connection fails
+    // (it may come back upgraded).
+    let mut old = false;
     while !stop.load(Ordering::Relaxed) {
         let mut connected = false;
         let e = match connect() {
-            Ok(io) => ship(
+            Ok(io) => ship_with(
                 log,
                 &mut CollectClient::new(io),
                 idle,
                 stop,
                 &mut connected,
                 status,
+                old,
             ),
             Err(_) => ShipError::Collect(CollectError::Channel(crate::ipc::IpcError::Io)),
         };
         if matches!(e, ShipError::Stopped) {
             return;
         }
+        old = match e {
+            ShipError::OldCollector => {
+                if !old {
+                    report(&e);
+                }
+                old = true;
+                continue;
+            }
+            ShipError::Collect(CollectError::Channel(_)) => false,
+            _ => old,
+        };
         status.set(match e {
             ShipError::Ahead { .. } => ShipState::Ahead,
             ShipError::Diverged { .. } => ShipState::Diverged,

@@ -1653,3 +1653,25 @@ behind its seam until the owner decides otherwise.
   `tools/takeover-collector` checks every state through a takeover. One
   chain per node at the collector, which would remove the operator step,
   is still to come.
+- **N83. The collector keeps more than one chain.** After a standby
+  takeover, 0.0.2's collector couldn't take the new primary's log: it
+  parts from the primary's where the standby was seeded, and the
+  collector holds one chain. Daniel chose branches over a logger
+  certificate per node (12-29), since branches need no new
+  certificates and no step on the live deployment. The collector now
+  keeps up to 8 chains: `audit/log` and branches `audit/log.K`, each an
+  ordinary log file holding the shared prefix and then its own entries.
+  The shipper asks for every chain's head, appends to one whose head is
+  on its own log, reports `ahead` if its log is a prefix of one, and
+  otherwise bisects for the longest agreement and starts a branch there
+  (`C_BRANCH`, a request of its own, so a stale append is refused rather
+  than branched). The witness answers with the root with the highest
+  counter across every chain, so a rolled-back node still finds the
+  newer one. In practice the standby branches from its first shipment
+  (its log holds its own replication entries, so N80's "writes no
+  entries of its own" holds for vault entries, not replication ones),
+  and after a takeover it goes on shipping there with no operator step.
+  A 0.0.2 vault uses chain 0 as before; a 0.0.3 vault talking to a
+  0.0.2 collector (which drops the connection on `C_VERSION`) falls back
+  to the old requests. docs/collector-per-node-plan.md;
+  `tools/takeover-collector` drills it.

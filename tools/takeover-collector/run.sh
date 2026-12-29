@@ -2,7 +2,10 @@
 # The audit collector after a standby takeover (docs/collector-after-
 # takeover.md; docs/runbooks/standby.md, "The collector after a
 # takeover"). A primary and a standby both run with -L to the collector;
-# the primary dies; two admins promote the standby. Its shipper then
+# the primary dies; two admins promote the standby. From 0.0.3 (N83) the
+# collector keeps the standby's log as a branch, audit/log.1, from the
+# start, and the new primary goes on shipping there: nothing else is
+# needed. The rest of this note is 0.0.2. Its shipper then
 # finds the collector's chain differs from its own log (they part where
 # the standby was seeded) and stops sending. The runbook's step: check
 # the new primary's counter is at or past the collector's last root, stop
@@ -117,10 +120,20 @@ c=$(counter)
 wait_root coll/audit/log "$c" || fail "the collector didn't reach the primary's counter $c"
 echo "   the collector holds the primary's log through root $c"
 STATES=; [ -n "$($SUDO ls "$W/data/audit/ship-state" 2>/dev/null)" ] && STATES=1
+# 0.0.3 on (N83): the standby's log (the seed, then its own replication
+# entries) parts from the primary's, and the collector keeps it as a
+# branch, audit/log.1. 0.0.2: the standby can't ship ("ahead").
+branched() { $SUDO test -f coll/audit/log.1; }
+for _ in $(seq 1 20); do branched && break; sleep 1; done
 if [ -n "$STATES" ]; then
     want_state data current
-    want_state sdata ahead
-    echo "   ship-state: primary current, standby ahead (normal for a standby)"
+    if branched; then
+        want_state sdata current
+        echo "   ship-state: both current; the standby's own entries are the collector's chain 1"
+    else
+        want_state sdata ahead
+        echo "   ship-state: primary current, standby ahead (a 0.0.2 collector)"
+    fi
 else
     echo "   (this vaultd writes no ship-state: state checks skipped)"
 fi
@@ -136,12 +149,31 @@ printf 'after' | "$B/vaultctl" put app/after >/dev/null
 nc=$(counter)
 echo "   promoted; a write after the takeover, counter $nc"
 
-echo "== the new primary's shipper finds a different chain and stops (it retries every 60 s)"
+echo "== after the takeover: 0.0.3 ships on to the standby's chain; 0.0.2 stops"
 # As a standby it already said "collector holds N entries, this log M"
 # (it writes no entries of its own, N80); what counts is after promotion.
+# 0.0.3 on (N83): the new primary goes on shipping to its chain at the
+# collector, with no step. 0.0.2: the shipper stops (it retries every
+# 60 s) until the runbook step gives the collector a fresh copy.
 after_promote() { sed -n '/promoted to primary/,$p' standby.log | grep "rolled back or replaced"; }
+if branched; then
+    wait_root coll/audit/log.1 "$nc" || fail "the branch didn't reach the new primary's counter $nc"
+    printf 'later' | "$B/vaultctl" put app/later >/dev/null
+    lc=$(counter)
+    wait_root coll/audit/log.1 "$lc" || fail "a later write ($lc) didn't reach the branch"
+    audit_check coll/audit/log.1
+    echo "   its chain verifies and follows the new primary (root $lc), with no step"
+    audit_check coll/audit/log | grep -q "last root $c" \
+        || fail "chain 0 changed: $(audit_check coll/audit/log)"
+    echo "   chain 0 is still the old primary's history, through root $c"
+    want_state sdata current
+    [ -z "$STATES" ] || echo "   ship-state: current"
+    echo "takeover-collector: PASS"
+    exit 0
+fi
 for _ in $(seq 1 90); do after_promote >/dev/null && break; sleep 1; done
 after_promote >/dev/null || fail "no divergence reported in the new primary's log after promotion"
+echo "   (a 0.0.2 vault or collector: the shipper stops at the different chain)"
 after_promote | tail -1
 r=$(audit_check coll/audit/log | last_root)
 [ "$r" -lt "$nc" ] || fail "the collector's last root $r already covers the new primary's $nc"

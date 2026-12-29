@@ -1,7 +1,22 @@
 # Plan: the collector keeps more than one chain (0.0.3)
 
-Status: Daniel chose B (branches) on 12-29 (ask 14495); being built on
-rc-0.0.3. Follows docs/collector-after-takeover.md
+Status: Daniel chose B (branches) on 12-29 (ask 14495); built on
+rc-0.0.3 (DECISIONS N83). What changed from this plan while building:
+
+- **A branch is a full copy.** Each chain is an ordinary log file holding
+  the shared prefix too, so `vaultctl audit check` reads any chain as it
+  is and a branch needs no parent pointer. It costs the prefix again per
+  branch, at most 8 chains.
+- **Branching is its own request** (`C_BRANCH`), apart from
+  `C_APPEND_AT`: an append that finds its chain moved on is refused, and
+  the shipper locates again; it never makes a branch by accident.
+- **The standby branches from the start.** Its log holds replication
+  entries of its own, so it parts from the primary's at the seed point
+  and the collector keeps it as a branch as soon as it ships. After a
+  takeover the new primary just goes on shipping there; no `branched`
+  state was needed.
+- **A 0.0.2 collector** drops a connection on `C_VERSION`; the shipper
+  then uses the old requests until the connection fails. Follows docs/collector-after-takeover.md
 (option 2, chosen by Daniel on 12-29). Goal: after a standby takeover the
 new primary ships to the collector with no operator step, and the
 collector stays a rollback witness for both histories.

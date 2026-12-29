@@ -133,14 +133,29 @@ completes, an unseal of the new primary would find a collector that has
 seen no root yet and accept any; step 1 is what stands in for that
 check. `vaultctl audit check` on the moved copy still verifies, through
 the old primary's last root. `tools/takeover-collector` drills all of
-it. (0.0.3 is to make this automatic: one chain per node at the
-collector.)
+it.
 
 From 0.0.3, the vault also records the shipper's state in
 `/var/openvault/audit/ship-state`, and `openvault-root-metrics` exports
-it as `openvault_collector_state` (N82). Alert when a primary's state
-isn't `current` for more than a few minutes; `diverged` on a vault
-promoted from standby is this case. On a standby, `ahead` is normal.
+it as `openvault_collector_state` (N82). Alert when a node's state isn't
+`current` for more than a few minutes.
+
+**With a 0.0.3 collector none of the steps above is needed** (N83). The
+collector keeps more than one chain: the standby's log (the seed, then
+its own replication entries) parts from the primary's, so the collector
+keeps it as a branch, `audit/log.1` beside `audit/log`, from the moment
+the standby first ships. After a takeover the new primary simply goes
+on shipping to that chain, and the old primary's history stays in
+`audit/log`. The witness answers with the highest root across every
+chain, so a rolled-back node still finds the newer root. Each chain is
+an ordinary log: `vaultctl audit check` reads `audit/log.1` like
+`audit/log`. The collector keeps at most 8 chains; each re-seeded
+standby adds one. When it is full, shipping from a new standby is
+refused (`unreachable`, "collector refused the entries"): stop the
+collector, move `audit/` aside as above (keep it: it is the history),
+and start it again; every node ships its whole log within a minute.
+With a 0.0.2 collector, or a 0.0.2 vault, the steps above still apply,
+and a standby's state is `ahead`.
 
 When you re-seed the old primary as the new standby (below), start it
 with `-L` too: the collector is its rollback witness at unseal.

@@ -122,12 +122,21 @@ impl AuditFile {
     /// # Errors
     /// [`FileError::Io`], or [`FileError::Corrupt`] for a damaged log.
     pub fn open(dir: &Path) -> Result<Self, FileError> {
+        Self::open_named(dir, LOG_FILE)
+    }
+
+    /// Open (or create) `dir/audit/NAME`, as [`AuditFile::open`] does for
+    /// `log`: the collector keeps each branch in a file of its own.
+    ///
+    /// # Errors
+    /// As [`AuditFile::open`].
+    pub fn open_named(dir: &Path, name: &str) -> Result<Self, FileError> {
         let adir = dir.join(AUDIT_DIR);
         if !adir.exists() {
             create_private_dir(&adir)?;
             sync(dir)?;
         }
-        let path: PathBuf = adir.join(LOG_FILE);
+        let path: PathBuf = adir.join(name);
         let created = !path.exists();
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
@@ -202,6 +211,53 @@ impl AuditFile {
         self.head = next;
         crate::failpoint("audit.after_sync");
         Ok(())
+    }
+
+    /// Append every entry of `batch`, each of which must come next, and
+    /// `fsync` once at the end: for filling a new file, which isn't in
+    /// use until it is renamed into place. Refused entries leave nothing
+    /// of the batch's later entries written.
+    ///
+    /// # Errors
+    /// [`FileError::Refused`] or [`FileError::Io`]; the file is left at
+    /// the last entry that chained.
+    pub fn append_unsynced(&mut self, batch: &[Stored]) -> Result<(), FileError> {
+        let mut buf = Vec::new();
+        let mut next = self.head;
+        let mut offs = Vec::with_capacity(batch.len());
+        let mut end = self.end;
+        let mut fail = None;
+        for s in batch {
+            let mut h = next;
+            if let Err(e) = h.append(&s.entry) {
+                fail = Some(e);
+                break;
+            }
+            let bytes = s.encode().map_err(FileError::Refused)?;
+            offs.push(end);
+            end = end
+                .checked_add(u64::try_from(bytes.len()).map_err(|_| io_other("length"))?)
+                .ok_or_else(|| io_other("length"))?;
+            buf.extend_from_slice(&bytes);
+            next = h;
+        }
+        self.file.seek(SeekFrom::Start(self.end))?;
+        if let Err(e) = self.file.write_all(&buf) {
+            let _ = self.file.set_len(self.end);
+            return Err(FileError::Io(e));
+        }
+        self.offsets.extend(offs);
+        self.end = end;
+        self.head = next;
+        fail.map_or(Ok(()), |e| Err(FileError::Refused(e)))
+    }
+
+    /// `fsync` the file (after [`AuditFile::append_unsynced`]).
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn sync_file(&self) -> std::io::Result<()> {
+        self.file.sync_all()
     }
 
     /// Up to `max` entries from `from_seq`, stopping before `max_bytes`
@@ -293,7 +349,7 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir(dir)
 }
 
-fn sync(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync(dir: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
