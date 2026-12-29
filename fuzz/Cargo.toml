@@ -138,3 +138,10 @@ path = "fuzz_targets/store_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "collect_requests"
+path = "fuzz_targets/collect_requests.rs"
+test = false
+doc = false
+bench = false
