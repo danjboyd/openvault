@@ -33,13 +33,20 @@ struct Head {
     deleted: bool,
 }
 
-/// The leaf hash of one record (value or tombstone).
+/// The leaf hashes of up to [`CHUNK`] consecutive versions of one name,
+/// `first` onwards (versions run 1, 2, 3... with no gaps: [`Ledger::next`]).
+/// One MAC per chunk rather than per version: about 34 B a version instead
+/// of about 250 (docs/memory-plan.md, option 3), and a check hashes at most
+/// one chunk.
 #[derive(Debug, Clone)]
-struct Leaf {
+struct Leaves {
     name: SecretName,
-    version: u64,
-    hash: Hash,
+    first: u64,
+    hashes: Vec<Hash>,
 }
+
+/// Versions per [`Leaves`] chunk.
+const CHUNK: u64 = 64;
 
 fn put_name(out: &mut Vec<u8>, n: &SecretName) {
     let n = n.as_str().as_bytes();
@@ -55,20 +62,32 @@ impl Canon for Head {
     }
 }
 
-impl Canon for Leaf {
+impl Canon for Leaves {
     fn canon(&self, out: &mut Vec<u8>) {
         put_name(out, &self.name);
-        out.extend_from_slice(&self.version.to_be_bytes());
-        out.extend_from_slice(&self.hash);
+        out.extend_from_slice(&self.first.to_be_bytes());
+        out.extend_from_slice(&(self.hashes.len() as u64).to_be_bytes());
+        for h in &self.hashes {
+            out.extend_from_slice(h);
+        }
     }
 }
 
-/// One name: its head and its records' leaves, each guarded (one small
-/// MAC per use, whatever the number of versions).
+/// One name: its head and its records' leaves in chunks, each guarded (a
+/// check hashes the head or one chunk, whatever the number of versions).
 #[derive(Debug, Clone)]
 struct NameView {
     head: Guarded<Head>,
-    leaves: BTreeMap<u64, Guarded<Leaf>>,
+    leaves: Vec<Guarded<Leaves>>,
+}
+
+/// Where `version` sits: its chunk and its place in the chunk.
+fn slot(version: u64) -> Option<(usize, usize)> {
+    let i = version.checked_sub(1)?;
+    Some((
+        usize::try_from(i / CHUNK).ok()?,
+        usize::try_from(i % CHUNK).ok()?,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -262,11 +281,12 @@ impl Ledger {
 
     /// The leaf hash of `name` at `version`, checked likewise.
     fn leaf(&self, name: &SecretName, version: u64) -> Option<&Hash> {
-        let l = self.names.get(name)?.leaves.get(&version)?.get();
-        if l.name != *name || l.version != version {
+        let (c, i) = slot(version)?;
+        let l = self.names.get(name)?.leaves.get(c)?.get();
+        if l.name != *name || slot(l.first) != Some((c, 0)) {
             crate::guard::corrupted(LEAF);
         }
-        Some(&l.hash)
+        l.hashes.get(i)
     }
 
     fn apply_tree(&mut self, next: Next) {
@@ -275,17 +295,40 @@ impl Ledger {
             latest: next.version,
             deleted: next.tombstone,
         };
-        let leaf = Leaf {
-            name: next.name.clone(),
-            version: next.version,
-            hash: next.leaf,
-        };
+        let name = next.name.clone();
         let view = self.names.entry(next.name).or_insert_with(|| NameView {
             head: Guarded::new(HEAD, head.clone()),
-            leaves: BTreeMap::new(),
+            leaves: Vec::new(),
         });
         view.head = Guarded::new(HEAD, head);
-        view.leaves.insert(next.version, Guarded::new(LEAF, leaf));
+        // `next` checked that this is the version after the latest, so it
+        // goes at the end of the last chunk, or starts a new one.
+        let Some((c, i)) = slot(next.version) else {
+            crate::guard::corrupted(LEAF);
+        };
+        if c == view.leaves.len() && i == 0 {
+            view.leaves.push(Guarded::new(
+                LEAF,
+                Leaves {
+                    name,
+                    first: next.version,
+                    hashes: vec![next.leaf],
+                },
+            ));
+        } else {
+            let placed = view.leaves.get_mut(c).is_some_and(|g| {
+                g.update(|l| {
+                    let fits = l.name == name && l.hashes.len() == i;
+                    if fits {
+                        l.hashes.push(next.leaf);
+                    }
+                    fits
+                })
+            });
+            if !placed {
+                crate::guard::corrupted(LEAF);
+            }
+        }
         self.tree.update(|t| t.frontier = next.frontier);
     }
 
@@ -504,10 +547,53 @@ mod tests {
         assert!(view.head.intact());
         view.head.raw_mut().deleted = true;
         assert!(!view.head.intact());
-        let leaf = view.leaves.values_mut().next().unwrap();
+        let leaf = view.leaves.first_mut().unwrap();
         assert!(leaf.intact());
-        leaf.raw_mut().hash[0] ^= 1;
+        leaf.raw_mut().hashes[0][0] ^= 1;
         assert!(!leaf.intact());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Leaves go in chunks of 64 versions: every version across chunk
+    /// boundaries checks, a record from another version is refused, and a
+    /// flipped bit in a later chunk is caught.
+    #[test]
+    fn leaves_across_chunks() {
+        use crate::root::RootBody;
+        let key = crypto::sign::DualSigningKey::generate().unwrap();
+        let r: [u8; 8] = crypto::rng::array();
+        let dir = std::env::temp_dir().join(format!("ov-ledger-c-{}", u64::from_be_bytes(r)));
+        let mut st = Store::open(&dir, key.public()).unwrap();
+        let mut recs = Vec::new();
+        for v in 1..=150u64 {
+            let name = if v % 3 == 0 { "b" } else { "a" };
+            let rec = crate::store::tests::value(name, st.next_version(&n(name)), b"x");
+            st.append(&rec).unwrap();
+            let root = RootBody {
+                tree_size: st.tree_size(),
+                merkle_root: st.merkle_root(),
+                counter: st.next_counter(),
+                timestamp: 1,
+            }
+            .sign(&key)
+            .unwrap();
+            st.commit_root(&root).unwrap();
+            recs.push(rec);
+        }
+        let mut l = super::Ledger::rebuild(&mut st, key.public()).unwrap();
+        assert_eq!(l.latest(&n("a")), Some(100));
+        assert_eq!(l.latest(&n("b")), Some(50));
+        for rec in &recs {
+            l.verify(rec.name(), rec.version(), rec).unwrap();
+        }
+        assert!(!l.has(&n("a"), 0) && !l.has(&n("a"), 101) && l.has(&n("a"), 65));
+        let other = &recs[1];
+        assert!(l.verify(other.name(), 65, other).is_err());
+        let view = l.names.get_mut(&n("a")).unwrap();
+        assert_eq!(view.leaves.len(), 2);
+        assert_eq!(view.leaves[1].get().hashes.len(), 36);
+        view.leaves[1].raw_mut().hashes[3][0] ^= 1;
+        assert!(!view.leaves[1].intact());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
