@@ -77,39 +77,112 @@ fn push_entry(out: &mut Vec<u8>, rec: &[u8]) -> Result<(), StoreError> {
 
 /// Parse the log. Scanning stops at the first entry that is short, too long
 /// or fails to decode; everything from there on is reported as the tail.
+#[cfg(test)]
 pub(crate) fn scan(bytes: &[u8]) -> Result<Scan, StoreError> {
-    let mut c = Cur::new(bytes);
+    collect(bytes, u64_of(bytes.len())?)
+}
+
+/// [`scan`] the log at `path` without holding the whole file in memory
+/// (docs/memory-plan.md, option 1); `None` if there is no log.
+pub(crate) fn scan_file(path: &Path) -> Result<Option<Scan>, StoreError> {
+    match open_log(path)? {
+        Some((r, len)) => collect(r, len).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Visit each valid entry of the log at `path` in order, with its global
+/// index, holding one at a time. No log: nothing is visited.
+pub(crate) fn walk_file(
+    path: &Path,
+    mut each: impl FnMut(u64, Record) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let Some((r, len)) = open_log(path)? else {
+        return Ok(());
+    };
+    let mut index = None;
+    walk(r, len, |base, _, record| {
+        let i = index.unwrap_or(base);
+        index = Some(i.checked_add(1).ok_or(StoreError::Corrupt)?);
+        each(i, record)
+    })
+    .map(|_| ())
+}
+
+fn open_log(path: &Path) -> Result<Option<(impl Read, u64)>, StoreError> {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let len = f.metadata()?.len();
+    Ok(Some((std::io::BufReader::with_capacity(1 << 16, f), len)))
+}
+
+fn collect<R: Read>(r: R, file_len: u64) -> Result<Scan, StoreError> {
+    let mut entries = Vec::new();
+    let (base, valid_end) = walk(r, file_len, |_, offset, record| {
+        entries.push(Entry { offset, record });
+        Ok(())
+    })?;
+    Ok(Scan {
+        base,
+        entries,
+        valid_end,
+        file_len,
+    })
+}
+
+/// Read `buf` whole; `false` if the input ends first.
+fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, StoreError> {
+    match r.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The scan itself, entry by entry: it stops at the first entry that is
+/// cut short, too long or doesn't decode, as a torn tail. Returns the
+/// base and the offset just past the last valid entry.
+fn walk<R: Read>(
+    mut r: R,
+    file_len: u64,
+    mut each: impl FnMut(u64, u64, Record) -> Result<(), StoreError>,
+) -> Result<(u64, u64), StoreError> {
+    let mut h = [0u8; 16];
+    if !fill(&mut r, &mut h)? {
+        return Err(StoreError::Corrupt);
+    }
+    let mut c = Cur::new(&h);
     if c.take(MAGIC.len())? != MAGIC || c.u16()? != FORMAT {
         return Err(StoreError::Corrupt);
     }
     let base = c.u64()?;
-    let mut entries = Vec::new();
     let mut pos = HEADER_LEN;
-    while let Some((record, next)) = next_entry(&mut c, pos) {
-        entries.push(Entry {
-            offset: pos,
-            record,
-        });
+    let mut body = Vec::new();
+    loop {
+        let mut lb = [0u8; 4];
+        if !fill(&mut r, &mut lb)? {
+            break;
+        }
+        let len = u32::from_be_bytes(lb);
+        let Ok(n) = usize::try_from(len) else { break };
+        let next = pos.saturating_add(4).saturating_add(u64::from(len));
+        if n > MAX_RECORD_LEN || next > file_len {
+            break;
+        }
+        body.resize(n, 0);
+        if !fill(&mut r, &mut body)? {
+            break;
+        }
+        let Ok(record) = Record::decode(&body) else {
+            break;
+        };
+        each(base, pos, record)?;
         pos = next;
     }
-    Ok(Scan {
-        base,
-        entries,
-        valid_end: pos,
-        file_len: u64_of(bytes.len())?,
-    })
-}
-
-fn next_entry(c: &mut Cur<'_>, pos: u64) -> Option<(Record, u64)> {
-    let mut probe = Cur::new(c.rest());
-    let len = usize::try_from(probe.u32().ok()?).ok()?;
-    if len > MAX_RECORD_LEN {
-        return None;
-    }
-    let record = Record::decode(probe.take(len).ok()?).ok()?;
-    let used = 4usize.checked_add(len)?;
-    c.take(used).ok()?;
-    Some((record, pos.checked_add(u64::try_from(used).ok()?)?))
+    Ok((base, pos))
 }
 
 /// Append one record and `fsync`; returns the entry's offset.

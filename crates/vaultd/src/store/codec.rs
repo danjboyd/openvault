@@ -41,10 +41,6 @@ impl<'a> Cur<'a> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
-    pub(crate) fn rest(&self) -> &'a [u8] {
-        self.0
-    }
-
     /// Fail unless every byte was consumed.
     pub(crate) fn finish(&self) -> Result<(), StoreError> {
         if self.0.is_empty() {

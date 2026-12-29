@@ -172,17 +172,16 @@ impl Store {
         crate::backup::finish(dir, root_pk)?;
         crate::rotate::finish(dir)?;
         let log_path = dir.join(log::LOG_FILE);
-        let log_bytes = fsutil::read_opt(&log_path)?;
+        let scan = log::scan_file(&log_path)?;
         let snap = snapshot::read(dir)?;
         let root = load_root(dir, root_pk)?;
-        let Some(log_bytes) = log_bytes else {
+        let Some(scan) = scan else {
             if snap.is_some() || root.is_some() {
                 return Err(StoreError::Corrupt);
             }
             log::rewrite(dir, 0, &[])?;
             return Ok(Self::empty(dir, root_pk));
         };
-        let scan = log::scan(&log_bytes)?;
         let (snap_records, snap_frontier) = snap.unwrap_or_default();
         // A catch-up cut short: its marker must hold a root signed by our
         // key, or the store refuses as before.
@@ -279,7 +278,11 @@ impl Store {
         }
         let cut_at = tail.get(keep).map_or(scan.valid_end, |e| e.offset);
         tail.truncate(keep);
-        records.extend(tail.iter().map(|e| e.record.clone()));
+        // Moved, not cloned: two copies of every record at once was most of
+        // the peak at open (docs/memory-plan.md).
+        let tail_offsets: Vec<u64> = tail.iter().map(|e| e.offset).collect();
+        records.reserve_exact(tail.len());
+        records.extend(tail.into_iter().map(|e| e.record));
 
         let frontier = rebuild(&records, snap_len, snap_frontier)?;
         if let Some(r) = &root
@@ -296,7 +299,7 @@ impl Store {
             if scan.file_len > cut_at {
                 log::truncate(&log_path, cut_at)?;
             }
-            tail.iter().map(|e| e.offset).collect()
+            tail_offsets
         };
 
         let mut store = Self {
@@ -756,29 +759,41 @@ impl Store {
         let size = root
             .as_ref()
             .map_or(Ok(0), |r| to_usize(r.body.tree_size))?;
-        let (mut disk, snap_frontier) = snapshot::read(&self.dir)?.unwrap_or_default();
+        let (disk, snap_frontier) = snapshot::read(&self.dir)?.unwrap_or_default();
         let snap_len = disk.len();
-        let log_bytes = fsutil::read_opt(&self.dir.join(log::LOG_FILE))?.unwrap_or_default();
-        let scan = log::scan(&log_bytes)?;
-        // Log entries the snapshot already holds (a compaction cut short)
-        // were checked at open; take the rest.
-        let skip = to_usize(to_u64(snap_len)?.saturating_sub(scan.base))?;
-        disk.extend(scan.entries.into_iter().skip(skip).map(|e| e.record));
-        let (Some(on_disk), Some(held)) = (disk.get(..size), self.records.get(..size)) else {
-            return corrupt;
-        };
-        if on_disk
-            .iter()
-            .zip(held)
-            .any(|(d, m)| d.encode() != m.encode())
-        {
-            return corrupt;
-        }
         // A snapshot holds only committed records.
         if snap_len > size {
             return corrupt;
         }
-        let frontier = rebuild(on_disk, snap_len, &snap_frontier)?;
+        let Some(held) = self.records.get(..size) else {
+            return corrupt;
+        };
+        if disk.iter().zip(held).any(|(d, m)| d.encode() != m.encode()) {
+            return corrupt;
+        }
+        drop(disk);
+        // The log one entry at a time, against what is held (no second copy
+        // of every record: docs/memory-plan.md). Entries the snapshot already
+        // holds (a compaction cut short) were checked at open; skip them.
+        let mut next = snap_len;
+        log::walk_file(&self.dir.join(log::LOG_FILE), |i, rec| {
+            let i = to_usize(i)?;
+            if i > next {
+                return Err(StoreError::Corrupt);
+            }
+            if i == next && i < size {
+                if held.get(i).is_none_or(|m| m.encode() != rec.encode()) {
+                    return Err(StoreError::Corrupt);
+                }
+                next = next.checked_add(1).ok_or(StoreError::Corrupt)?;
+            }
+            Ok(())
+        })?;
+        if next != size {
+            return corrupt;
+        }
+        // `held` is byte for byte what is on disk, so its tree is the disk's.
+        let frontier = rebuild(held, snap_len, &snap_frontier)?;
         match &root {
             Some(r) if !crypto::ct_eq(&frontier.root(), &r.body.merkle_root) => corrupt,
             _ => Ok(()),
