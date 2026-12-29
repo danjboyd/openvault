@@ -60,6 +60,22 @@ one MAC per chunk. Same store:
 
 Since 12-28, a node at 500,000 versions has gone from 747 MiB at its
 worst moment (a scrub) to 288 MiB.
+
+## Option 5 done (12-29, rc-0.0.3)
+
+No protocol change: a 0.0.2 vaultctl would refuse a status reply with
+new fields.
+
+- **At start:** the store logs `vaultd[store]: N versions held, about M
+  MiB`. Past 70% of the process's data limit (the login class's datasize
+  on OpenBSD, `LimitDATA` under systemd), the line is a `WARNING` that
+  says to raise the limit.
+- **Metrics:** `openvault-root-metrics` exports
+  `openvault_process_resident_bytes{role=...}` for each vaultd child,
+  beside `openvault_root_tree_size` (the version count), so an alert can
+  watch both.
+- **Status:** `vaultctl status`'s `counter` already tracks the version
+  count closely: one root per write.
 Scrub runs on a schedule on a live vault, so its old peak (log plus a
 second copy of every record) was the real ceiling, not the open.
 
@@ -97,7 +113,7 @@ second copy of every record) was the real ceiling, not the open.
 - **For 0.0.2:** no code change. The sizing line goes in the install
   runbook.
 - **For 0.0.3:** options 5, 1 and 3, all small and without format
-  changes. Options 1 and 3 are done (above); option 5 is next.
+  changes. All three are done (above).
 - **Later:** option 2 only if the measured count heads past 1 million.
   Option 4 only if disk or backup size becomes the problem, and only
   after deciding what auditors are promised.

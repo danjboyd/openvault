@@ -178,6 +178,24 @@ pub fn lock_all_memory() -> Result<(), Error> {
     Ok(())
 }
 
+/// This process's data-size limit (`RLIMIT_DATA`, soft) in bytes, or
+/// `None` when it is unlimited or can't be read. Pledge's `stdio` and the
+/// seccomp filter (a `prlimit64` that sets nothing) both allow it.
+#[cfg(unix)]
+#[must_use]
+pub fn data_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid rlimit the kernel writes into.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_DATA, &raw mut lim) };
+    if rc != 0 || lim.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    Some(lim.rlim_cur)
+}
+
 /// This process's effective user ID.
 #[cfg(unix)]
 #[must_use]
