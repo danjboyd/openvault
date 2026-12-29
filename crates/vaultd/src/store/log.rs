@@ -109,6 +109,18 @@ pub(crate) fn walk_file(
     .map(|_| ())
 }
 
+/// [`walk_file`] with each entry's offset (option 2 prototype).
+#[cfg(test)]
+pub(crate) fn walk_file_at(
+    path: &Path,
+    mut each: impl FnMut(u64, Record) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let Some((r, len)) = open_log(path)? else {
+        return Ok(());
+    };
+    walk(r, len, |_, offset, record| each(offset, record)).map(|_| ())
+}
+
 fn open_log(path: &Path) -> Result<Option<(impl Read, u64)>, StoreError> {
     let f = match std::fs::File::open(path) {
         Ok(f) => f,

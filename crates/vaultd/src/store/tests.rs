@@ -753,3 +753,135 @@ fn memory_with_many_versions() {
         }
     }
 }
+
+/// Option 2 prototype (docs/memory-plan.md): hold only each name's latest
+/// record; older ones are an offset, a length and a leaf hash, read back
+/// from the log and checked on demand. Measures memory and read time
+/// against the store as it is. Run on data from the `write` phase of
+/// `memory_with_many_versions`:
+/// `OV_MEM_DIR=... OV_MEM_PHASE=held|disk ... values_on_disk_prototype --ignored`
+#[test]
+#[ignore = "measurement; needs OV_MEM_DIR from memory_with_many_versions"]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "a throwaway measurement on the prototype branch"
+)]
+fn values_on_disk_prototype() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::FileExt;
+    fn kib(field: &str) -> u64 {
+        let s = fs::read_to_string("/proc/self/status").unwrap();
+        s.lines()
+            .find(|l| l.starts_with(field))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    /// An old version: where it is and what it must hash to.
+    struct OnDisk {
+        offset: u64,
+        len: u32,
+        leaf: [u8; 32],
+    }
+    let dir = PathBuf::from(std::env::var("OV_MEM_DIR").unwrap());
+    let phase = std::env::var("OV_MEM_PHASE").unwrap();
+    let k = DualSigningKey::from_seeds(&[9u8; 64]).unwrap();
+    // The same pseudo-random old indices in both phases.
+    let picks: Vec<u64> = {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..20_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            })
+            .collect()
+    };
+    let rss0 = kib("VmRSS:");
+    let t = std::time::Instant::now();
+    if phase == "held" {
+        let s = Store::open(&dir, k.public()).unwrap();
+        let n = s.committed_size();
+        let t_open = t.elapsed().as_secs_f64();
+        let rss = kib("VmRSS:") - rss0;
+        let t = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for p in &picks {
+            bytes += s.record(p % (n - 1000)).unwrap().encode().len();
+        }
+        let per = t.elapsed().as_secs_f64() * 1e6 / picks.len() as f64;
+        println!(
+            "held n={n}: open {t_open:.1} s, +{} MiB ({} B/version), peak {} MiB; old read {per:.2} us ({bytes} B)",
+            rss >> 10,
+            rss * 1024 / n,
+            kib("VmHWM:") >> 10
+        );
+        return;
+    }
+    // disk: one pass over the log; the latest record per name is held.
+    let path = dir.join(log::LOG_FILE);
+    let mut slots: Vec<OnDisk> = Vec::new();
+    let mut latest: BTreeMap<SecretName, (u64, Record)> = BTreeMap::new();
+    let mut versions: BTreeMap<SecretName, BTreeMap<u64, u32>> = BTreeMap::new();
+    let mut frontier = merkle::Frontier::new();
+    log::walk_file_at(&path, |offset, r| {
+        let enc = r.encode();
+        let leaf = crypto::hash::leaf_hash(&enc);
+        frontier.push(leaf).unwrap();
+        let i = slots.len() as u64;
+        slots.push(OnDisk {
+            offset,
+            len: enc.len() as u32,
+            leaf,
+        });
+        versions
+            .entry(r.name().clone())
+            .or_default()
+            .insert(r.version(), i as u32);
+        latest.insert(r.name().clone(), (i, r));
+        Ok(())
+    })
+    .unwrap();
+    slots.shrink_to_fit();
+    let n = slots.len() as u64;
+    let t_open = t.elapsed().as_secs_f64();
+    let rss = kib("VmRSS:") - rss0;
+    let f = fs::File::open(&path).unwrap();
+    let read_old = |i: u64| -> Record {
+        let s = &slots[i as usize];
+        let mut buf = vec![0u8; 4 + s.len as usize];
+        f.read_exact_at(&mut buf, s.offset).unwrap();
+        assert_eq!(u32::from_be_bytes(buf[..4].try_into().unwrap()), s.len);
+        let body = &buf[4..];
+        assert!(
+            crypto::ct_eq(&crypto::hash::leaf_hash(body), &s.leaf),
+            "tampered"
+        );
+        Record::decode(body).unwrap()
+    };
+    let t = std::time::Instant::now();
+    let mut bytes = 0usize;
+    for p in &picks {
+        bytes += read_old(p % (n - 1000)).encode().len();
+    }
+    let per = t.elapsed().as_secs_f64() * 1e6 / picks.len() as f64;
+    let peak = kib("VmHWM:");
+    // Every old read must equal what the held store returns.
+    let s = Store::open(&dir, k.public()).unwrap();
+    for p in picks.iter().take(500) {
+        let i = p % (n - 1000);
+        assert_eq!(read_old(i).encode(), s.record(i).unwrap().encode());
+    }
+    assert_eq!(latest.len(), 1000);
+    println!(
+        "disk n={n}: open {t_open:.1} s, +{} MiB ({} B/version), peak {} MiB; old read {per:.2} us ({bytes} B)",
+        rss >> 10,
+        rss * 1024 / n,
+        peak >> 10
+    );
+}
