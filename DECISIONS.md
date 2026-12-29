@@ -905,7 +905,8 @@ behind its seam until the owner decides otherwise.
 
 - **N38. Locked memory on Windows (M5 step 4, 2026-12-10).**
   - `memlock` on Windows: `VirtualAlloc`, `VirtualLock` (growing the
-    working set once on `ERROR_WORKING_SET_QUOTA`; the service holds
+    working set on `ERROR_WORKING_SET_QUOTA`, up to 16 times, by more each
+    time, as threads compete for the room: PR #8, 2026-12-28; the service holds
     `SeIncreaseWorkingSetPrivilege` for that), then
     `WerRegisterExcludedMemoryBlock`. Any failure refuses the buffer
     (fail closed), as on Unix.
@@ -918,6 +919,13 @@ behind its seam until the owner decides otherwise.
     exclusion; the real limit gets measured on the Windows host (W4), and
     the fix if it bites is one excluded arena for the cache, not weaker
     buffers.
+  - **The ceiling, as merged (2026-12-29):** every live `LockedBuf` takes
+    one exclusion, so a Windows process holds about 500 at once, with a
+    few taken by its own keys. The agent's cache takes one per cached
+    secret, so a Windows host that needs more than about 500 secrets at
+    once gets refused fetches (failing closed, logged), not weaker
+    buffers. No Windows host is planned near that; if one is, the arena
+    above is the fix. Not yet measured on Windows itself.
 
 - **N39. Independent review of the Windows code (2026-12-10).** Not yet
   run on Windows; the review read the code against the Win32 contracts.
