@@ -133,7 +133,9 @@ fn drop_root(o: &Opts, dev: bool) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn load_nss(o: &Opts) {
     use std::net::ToSocketAddrs;
-    let _ = o.addr.to_socket_addrs();
+    for addr in o.addr.split(',') {
+        let _ = addr.trim().to_socket_addrs();
+    }
     // A user ID no passwd file has, so every passwd module is tried.
     let _ = sandbox::user_name(0x7fff_fffe);
 }

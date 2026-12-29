@@ -23,8 +23,8 @@ python3 -I "$here/put_server.py" $PORT "$W/bucket" & SRV=$!
 sleep 1
 umask 077
 echo "http://127.0.0.1:$PORT/p/drilltoken/o/" > "$W/url"
-head -c 3000 /dev/urandom > "$W/data/backup/00000000000000000041.ovb"
-head -c 5000 /dev/urandom > "$W/data/backup/00000000000000000042.ovb"
+dd if=/dev/urandom bs=3000 count=1 2>/dev/null > "$W/data/backup/00000000000000000041.ovb"
+dd if=/dev/urandom bs=5000 count=1 2>/dev/null > "$W/data/backup/00000000000000000042.ovb"
 echo partial > "$W/data/backup/00000000000000000043.ovb.tmp"
 run() { sh "$up" -d "$W/data" -u "$W/url" -p vault1; }
 
@@ -41,7 +41,7 @@ echo "--- run again: nothing sent"
 run | tee "$W/out"; grep -q "0 sent" "$W/out" || fail "sent again"
 
 echo "--- the bucket refuses: failed, kept for next run"
-head -c 4000 /dev/urandom > "$W/data/backup/00000000000000000044.ovb"
+dd if=/dev/urandom bs=4000 count=1 2>/dev/null > "$W/data/backup/00000000000000000044.ovb"
 touch "$W/bucket/.fail"
 if run > "$W/out" 2>&1; then cat "$W/out"; fail "a refused upload passed"; fi
 grep -q "44.ovb failed" "$W/out" || { cat "$W/out"; fail "no failure reported"; }
@@ -51,7 +51,7 @@ run | tee "$W/out"; grep -q "1 sent" "$W/out" || fail "not retried"
 cmp -s "$(find "$W/bucket/vault1" -name '*-44.ovb')" "$W/data/backup/00000000000000000044.ovb" || fail "44 differs"
 
 echo "--- a cron-like PATH without curl's directory still uploads"
-head -c 2000 /dev/urandom > "$W/data/backup/00000000000000000045.ovb"
+dd if=/dev/urandom bs=2000 count=1 2>/dev/null > "$W/data/backup/00000000000000000045.ovb"
 env PATH=/nonexistent /bin/sh "$up" -d "$W/data" -u "$W/url" -p vault1 | tee "$W/out"
 grep -q "1 sent" "$W/out" || fail "the uploader depended on the caller's PATH"
 

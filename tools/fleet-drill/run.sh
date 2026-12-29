@@ -14,6 +14,7 @@
 set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d /tmp/ov-fleet.XXXXXX)
 chmod 0711 "$W"
 VU=nobody
@@ -136,7 +137,7 @@ tick; as_bob V approve -y "$OP" >> "$LOG"; tock "bob: approve"
 
 note "== A3-5: the admin stores 3 made-up tokens (ask's read -rs form)"
 for a in acct-a acct-b acct-c; do
-    tok="tok-FAKE-$(head -c 30 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    tok="tok-FAKE-$(dd if=/dev/urandom bs=30 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
     printf '%s' "$tok" > "want.$a"
     tick; dan_put "app/$a/token" "$tok" > put.out; tock "alice: put $a"
     [ "$(cat put.out)" = ok ] || fail "put printed: $(cat put.out)"
@@ -262,12 +263,16 @@ done
 note "  pushes accepted before refusal: $n (ops already pending: $(V ops | grep -c 'by alice')); refusal: $(head -1 r7.err)"
 [ "$n" = 8 ] || fail "expected 8 pushes before the limit, got $n"
 grep -q "vault error 12" r7.err || fail "the limit wasn't named: $(cat r7.err)"
+$SUDO sh "$HERE/../../packaging/root-metrics.sh" -d "$W/data" -o "$W/m.prom"
+pm=$($SUDO sed -n 's/^openvault_pending_ops //p' "$W/m.prom")
+note "  root-metrics at the limit: openvault_pending_ops $pm"
+[ "${pm:-0}" -ge 8 ] || fail "root-metrics counted $pm pending at the limit"
 
 if V delete app/acct-b/token > d7.out 2>&1; then note "  delete while at the cap: accepted"; else note "  delete while at the cap: refused ($(cat d7.out))"; fi
 c1=$(V ops | awk '/by alice/{print $1}' | head -1)
 if as_bob V cancel "$c1" > cj.out 2>&1; then fail "bob cancelled alice's op"; else note "  bob can't cancel alice's op: $(cat cj.out)"; fi
-if V cancel "$c1" > cc.out 2>&1; then note "  alice cancels his own op: $(cat cc.out); pending now $(V ops | grep -c 'by alice')"; else note "  alice cancel: $(cat cc.out)"; fi
-grep -q '^ok' cc.out || fail "alice couldn't cancel his own op"
+if V cancel "$c1" > cc.out 2>&1; then note "  alice cancels their own op: $(cat cc.out); pending now $(V ops | grep -c 'by alice')"; else note "  alice cancel: $(cat cc.out)"; fi
+grep -q '^ok' cc.out || fail "alice couldn't cancel their own op"
 if V delete app/acct-b/token > d9.out 2>&1; then note "  delete after one cancel: accepted"; else note "  delete after one cancel: refused ($(cat d9.out))"; fi
 last=$(V ops | awk '/by alice/{print $1}' | tail -1)
 V ops | awk '/by alice/{print $1}' > ops7

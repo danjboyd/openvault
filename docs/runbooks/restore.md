@@ -44,6 +44,53 @@ is older than what the collector saw. Find out why before anything else
 exists (the standby, the right disk), use it. Only if it is truly lost,
 roll back on purpose (below).
 
+## A full or read-only disk
+
+This is not damage, and you need no backup. A write that doesn't fit is
+refused whole (the client sees `internal error`) and leaves nothing
+behind; everything acknowledged before it is still there. vaultd logs
+`No space left on device` or `Read-only file system` with what to do.
+`tools/disk-drill` checks both.
+
+- **Full:** if the audit log can't grow either, vaultd restarts its
+  children sealed and won't unseal until there is room. Free space on
+  the data directory's disk (old bundles under `backup/` that have been
+  copied off, other files on that disk), or raise the quota. Then unseal
+  as usual if it is sealed; writes take the next version. Check with
+  `vaultctl audit verify` and `vaultctl status` (no fault shown).
+- **Read-only:** usually the kernel remounted the disk after I/O errors.
+  vaultd refuses to start and changes nothing. Check the system log and
+  the disk's health first: if the disk is failing, take over on the
+  standby ([standby.md](standby.md), "Taking over") rather than remount
+  it. Otherwise make it writable (`mount -uw /var` on OpenBSD,
+  `mount -o remount,rw /var` on Linux, for the data directory's
+  filesystem), start vaultd and unseal; then
+  `vaultctl audit verify`.
+
+## A damaged database or audit log
+
+vaultd checks its database (`log`, `root`) and its audit log
+(`audit/log`) every time it starts. A record cut off by a crash before
+it was acknowledged is dropped without fuss, and so is an audit entry
+cut off the same way. Anything else that fails the checks (a flipped
+byte, an acknowledged record cut short, bytes that aren't an entry) is
+refused: vaultd logs `storage corrupt: it was left as it is...` or
+`audit log is damaged: ...`, restarts its children sealed, and will not
+unseal. It never repairs the files or serves around the damage, because
+that could hide a lost write or tampering. `tools/damage-drill` checks
+each case.
+
+1. Copy the whole data directory aside, as it is, before anything else.
+   Damage you can't explain (no crash, no disk errors in the system log)
+   may be tampering: see [compromise.md](compromise.md).
+2. If the standby is current, take over on it
+   ([standby.md](standby.md), "Taking over"), then re-seed this node from
+   it ("Re-seeding"). Nothing acknowledged is lost.
+3. With no standby, restore from the newest backup as under "Onto new
+   hardware" below, on this machine and into an empty directory, with the
+   collector's log if it survives. Secrets written after that backup are
+   gone: put them again.
+
 ## Rolling back to a backup, on purpose
 
 Two admins; the vault must be unsealed. The bundle's counter is its file

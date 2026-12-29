@@ -10,6 +10,10 @@
 daemon="${TRUEPREFIX}/sbin/vault-collect"
 daemon_flags="-d /var/openvault-collect -l 0.0.0.0:7444"
 
+# stderr goes to syslog (/var/log/daemon), where the operator looks;
+# without it, the collector's messages are not kept in any log file.
+daemon_logger="daemon.info"
+
 . /etc/rc.d/rc.subr
 
 rc_bg=YES

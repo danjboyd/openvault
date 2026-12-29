@@ -10,7 +10,7 @@ use proto::vault::{ReplAppend, ReplHello, ReplPhase, ReplRoot, VaultMsg};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use vaultd::replica::apply;
+use vaultd::replica::{Standing, apply, standing};
 use vaultd::root::{RootBody, SignedRoot};
 use vaultd::store::Store;
 use crypto::record::RecordAad;
@@ -141,18 +141,25 @@ fuzz_target!(|data: &[u8]| {
             assert!(f.roots.contains(r), "step {step}: a root never signed");
         }
     }
-    // The primary's catch-up, as it runs after any hello.
+    // The primary's catch-up, as it runs after any hello: none when the
+    // standby already holds its root (the fuzzed writes may have got it
+    // there), and never a standby ahead or on another history.
     let target = f.roots.last().unwrap();
-    let from = sb.root().map_or(0, |r| r.body.tree_size);
     let ok = |m: VaultMsg, sb: &mut Store| {
         let (reply, _) = apply(sb, &m);
         assert!(matches!(reply, VaultMsg::ReplState(_)), "catch-up refused: {reply:?}");
     };
-    ok(root(ReplPhase::CatchupBegin, target), &mut sb);
-    for (idx, r) in f.recs.iter().enumerate().skip(usize::try_from(from).unwrap()) {
-        ok(append(idx as u64, r, true), &mut sb);
+    match standing(Some(target), sb.root()) {
+        Standing::Current => {}
+        Standing::Behind { from } => {
+            ok(root(ReplPhase::CatchupBegin, target), &mut sb);
+            for (idx, r) in f.recs.iter().enumerate().skip(usize::try_from(from).unwrap()) {
+                ok(append(idx as u64, r, true), &mut sb);
+            }
+            ok(root(ReplPhase::CatchupFinish, target), &mut sb);
+        }
+        s => panic!("the standby holds only roots the primary signed, yet is {s:?}"),
     }
-    ok(root(ReplPhase::CatchupFinish, target), &mut sb);
     assert_eq!(sb.root(), Some(target));
     drop(sb);
     let _ = std::fs::remove_dir_all(&dir);

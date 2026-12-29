@@ -1,5 +1,5 @@
-@newgroup _vaultd:800
-@newuser _vaultd:800:_vaultd:daemon:OpenVault vaultd children:/var/empty:/sbin/nologin
+@newgroup _vaultd:906
+@newuser _vaultd:906:_vaultd:daemon:OpenVault vaultd children:/var/empty:/sbin/nologin
 @rcscript ${RCDIR}/vault_collect
 @rcscript ${RCDIR}/vaultd
 @bin bin/vaultctl

@@ -8,11 +8,17 @@
 # `vaultd recover` with 3 shares and the collector's log; unseal with 3
 # other shares; every secret is read back by break-glass (dan asks,
 # jared approves) and must match what was put.
-#   sh tools/restore-drill/run.sh target/release
+#   [OV_EXTRA=N] sh tools/restore-drill/run.sh target/release [OLD]
+# With OLD (a directory holding an earlier release's vaultd, vaultctl and
+# vault-collect), the vault, its collector and its backup are made by the
+# earlier release, and the recovery is done by this one: a bundle and a
+# collector log in the old formats, restored by the new release.
 # Needs sudo or doas (vaultd runs as root; its children drop to nobody).
 set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
+V=$B
+[ -n "${2:-}" ] && V=$(cd "$2" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 up=$here/../../packaging/backup-upload.sh
 W=$(mktemp -d /tmp/ov-restore.XXXXXX)
@@ -28,6 +34,7 @@ stop_vault() {
         pgrep -f "vaultd (serve|role [a-z]+) -d $W/" >/dev/null || return 0
         sleep 0.5
     done
+    V=$B
 }
 cleanup() {
     rc=$?
@@ -43,24 +50,24 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 start_vault() { # DATA [flags]
     d=$1; shift
-    $SUDO sh -c "nohup $B/vaultd serve -d $W/$d -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT $* >> $W/serve.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $V/vaultd serve -d $W/$d -l 127.0.0.1:$PORT -u $VU -L 127.0.0.1:$CPORT $* >> $W/serve.log 2>&1 < /dev/null &"
     sleep 2
 }
 share() { grep '^share' init.out | sed -n "${1}p" | sed 's/^share [0-9]*: //'; }
 unseal() { # KEEPER SHARE...
     k=$1; shift
-    for i in "$@"; do share "$i" | "$B/vaultctl" -P "$k" unseal >/dev/null || return 1; done
+    for i in "$@"; do share "$i" | "$V/vaultctl" -P "$k" unseal >/dev/null || return 1; done
 }
 
 echo "== the vault as on the day: 3 of 5, dan and jared, a collector"
-"$B/vaultctl" keygen dan >/dev/null; "$B/vaultctl" keygen jared >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 3 -n 5 -s localhost -a dan=dan.spki -a jared=jared.spki \
+"$V/vaultctl" keygen dan >/dev/null; "$V/vaultctl" keygen jared >/dev/null
+$SUDO "$V/vaultd" init -d "$W/data" -k 3 -n 5 -s localhost -a dan=dan.spki -a jared=jared.spki \
     -o "$W/out" -C 127.0.0.1 > init.out
 $SUDO chown -R "$(id -u)" out init.out
 [ "$(grep -c '^share' init.out)" = 5 ] || fail "not 5 shares"
 mkdir coll; cp out/ca.crt out/collect.crt out/collect.key coll/
 $SUDO chown -R "$VU" coll; $SUDO chmod 0700 coll
-$SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU >> $W/collect.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $V/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU >> $W/collect.log 2>&1 < /dev/null &"
 sleep 1
 start_vault data
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
@@ -68,12 +75,18 @@ export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/o
 unseal "$W/out/keeper.pub" 1 2 3
 umask 077
 for n in db/password api/token smtp/password; do
-    v=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    v=$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
     printf '%s' "$v" > "want.$(echo $n | tr / _)"
-    printf '%s' "$v" | "$B/vaultctl" put "$n"
+    printf '%s' "$v" | "$V/vaultctl" put "$n"
 done
-"$B/vaultctl" backup now
-"$B/vaultctl" backup verify
+# OV_EXTRA=N more made-up secrets, for a bundle of a realistic size.
+i=0
+while [ "$i" -lt "${OV_EXTRA:-0}" ]; do
+    i=$((i + 1))
+    printf 'made-up-%s' "$i" | "$V/vaultctl" put "load/s$i"
+done
+"$V/vaultctl" backup now
+"$V/vaultctl" backup verify
 
 echo "== the nightly upload sends it off the host"
 mkdir bucket
@@ -102,10 +115,31 @@ obj=$(find bucket/vault1 -name '*.ovb' | awk -F- '{c=$NF; sub(/\.ovb$/, "", c); 
     | sort -n | tail -1 | cut -d' ' -f2-)
 [ -n "$obj" ] || fail "no bundle in the bucket"
 cp "$obj" bundle.ovb
+# A damaged copy (a flipped byte, or cut short) is refused, and leaves no
+# half-made data directory behind.
+bs=$(wc -c < bundle.ovb | tr -d ' ')
+cp bundle.ovb bad-flip.ovb
+printf 'X' | dd of=bad-flip.ovb bs=1 seek=$((bs / 2)) conv=notrunc 2>/dev/null
+dd if=bundle.ovb of=bad-short.ovb bs=$((bs - 100)) count=1 2>/dev/null  # no head -c on OpenBSD
+for bad in bad-flip bad-short; do
+    if printf '%s\n%s\n%s\n' "$(share 2)" "$(share 4)" "$(share 5)" \
+        | $SUDO "$B/vaultd" recover -d "$W/data" -b "$W/$bad.ovb" -s localhost -A "$W/coll.log" -o "$W/out-$bad" \
+        > "$bad.out" 2>&1; then
+        fail "$bad: a damaged bundle was recovered"
+    fi
+    echo "   $bad: $(tail -1 "$bad.out")"
+    [ ! -e "$W/data/root" ] || fail "$bad: a refused recovery left a database behind"
+    $SUDO rm -rf "$W/data" "$W/out-$bad"
+done
+# Seconds, with fractions where date(1) has %N (not on OpenBSD).
+now() { t=$(date +%s.%N); case $t in *N*) date +%s ;; *) echo "$t" ;; esac; }
+t0=$(now)
 printf '%s\n%s\n%s\n' "$(share 2)" "$(share 4)" "$(share 5)" \
     | $SUDO "$B/vaultd" recover -d "$W/data" -b "$W/bundle.ovb" -s localhost -A "$W/coll.log" -o "$W/out2" \
     > recover.out
+t1=$(now)
 cat recover.out
+echo "   recover took $(awk "BEGIN{printf \"%.1f\", $t1 - $t0}") s for a $bs-byte bundle"
 grep -q "audit chain continues" recover.out || fail "chain not carried over"
 $SUDO chown -R "$(id -u)" out2
 cmp -s out/ca.crt out2/ca.crt || fail "the CA changed"
@@ -129,4 +163,8 @@ for n in db/password api/token smtp/password; do
     echo "$n: matches"
 done
 "$B/vaultctl" -P "$W/out2/keeper.pub" audit verify
+got=$("$B/vaultctl" -P "$W/out2/keeper.pub" list | grep -c '^load/' || true)
+[ "$got" = "${OV_EXTRA:-0}" ] || fail "$got of ${OV_EXTRA:-0} extra secrets came back"
+t2=$(now)
+echo "   from the start of recover to every secret checked: $(awk "BEGIN{printf \"%.1f\", $t2 - $t0}") s (shares typed by a script)"
 echo "restore-drill: PASS"

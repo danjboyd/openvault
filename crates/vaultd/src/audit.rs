@@ -41,6 +41,12 @@ pub const GENESIS: Hash = [0u8; HASH_LEN];
 /// The operation name of a database-root entry; its detail is the
 /// encoded [`SignedRoot`].
 pub const OP_ROOT: &str = "root";
+/// The operation name of an entry saying roots were committed that this
+/// log never held (DECISIONS N80): those a standby received from its
+/// primary, before it was promoted, are logged on that primary. Its
+/// `version` is the first such counter and its detail the last, as 8
+/// big-endian bytes; the next root must follow the last.
+pub const OP_ROOTS_ELSEWHERE: &str = "roots-elsewhere";
 /// Largest detail: a signed root fits.
 pub const MAX_DETAIL: usize = 4096;
 /// Largest encoded entry.
@@ -363,6 +369,8 @@ pub struct Report {
     pub roots: u64,
     /// The last root's counter.
     pub last_root: Option<u64>,
+    /// Roots this log says were logged elsewhere ([`OP_ROOTS_ELSEWHERE`]).
+    pub elsewhere: u64,
 }
 
 /// Checks a log entry by entry, from its first (see [`verify`]).
@@ -388,6 +396,7 @@ impl<'k> Verifier<'k> {
                 unanchored: 0,
                 roots: 0,
                 last_root: None,
+                elsewhere: 0,
             },
         }
     }
@@ -423,6 +432,22 @@ impl<'k> Verifier<'k> {
             }
             rep.last_root = Some(r.body.counter);
             rep.roots = rep.roots.saturating_add(1);
+        } else if e.op == OP_ROOTS_ELSEWHERE {
+            let first = e.version.ok_or(AuditError::Root(e.seq))?;
+            let last = <[u8; 8]>::try_from(e.detail.as_slice())
+                .map(u64::from_be_bytes)
+                .map_err(|_| AuditError::Root(e.seq))?;
+            if last < first
+                || rep
+                    .last_root
+                    .is_some_and(|l| l.checked_add(1) != Some(first))
+            {
+                return Err(AuditError::Root(e.seq));
+            }
+            rep.last_root = Some(last);
+            rep.elsewhere = rep
+                .elsewhere
+                .saturating_add(last.saturating_sub(first).saturating_add(1));
         }
         Ok(())
     }
@@ -436,7 +461,8 @@ impl<'k> Verifier<'k> {
 
 /// Verify a whole log from its first entry: the hash chain, every
 /// signature (audit key), and every root (root key; counters strictly one
-/// apart, after the first).
+/// apart, after the first, except across an [`OP_ROOTS_ELSEWHERE`] entry
+/// that names the roots between).
 ///
 /// # Errors
 /// The first problem found.

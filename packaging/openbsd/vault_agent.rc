@@ -15,6 +15,10 @@
 daemon="/usr/local/sbin/vault-agent"
 daemon_flags="-H vault.example.org:7443 -N vault.example.org -c /etc/vault-agent/ca.crt"
 
+# stderr goes to syslog (/var/log/daemon), where the operator looks;
+# without it, the agent's messages are not kept in any log file.
+daemon_logger="daemon.info"
+
 . /etc/rc.d/rc.subr
 
 rc_bg=YES

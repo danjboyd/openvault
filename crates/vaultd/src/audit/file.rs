@@ -35,7 +35,7 @@ pub enum FileError {
 impl core::fmt::Display for FileError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "audit log: {e}"),
+            Self::Io(e) => write!(f, "audit log: {e}{}", crate::disk::hint(e)),
             Self::Corrupt(e) => write!(f, "audit log is damaged: {e}"),
             Self::Refused(e) => write!(f, "audit append refused: {e}"),
         }

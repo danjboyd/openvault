@@ -23,6 +23,11 @@ path = "src/collect.rs"
 [lints]
 workspace = true
 
+[features]
+# Prototype: admin signatures in two halves, P-256 and Ed25519+ML-DSA-65
+# (docs/hybrid-admin-signature.md). Off by default; nothing uses it yet.
+hybrid-admin = []
+
 [dependencies]
 openvault-crypto = { path = "../crypto" }
 openvault-memlock = { path = "../memlock" }

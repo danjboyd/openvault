@@ -129,8 +129,19 @@ pub fn serve_logger<T: Read + Write>(
                 }
                 match log.append(&s) {
                     Ok(()) => chan.send(R_OK, &[])?,
-                    Err(FileError::Refused(_)) => chan.send(R_ERR, &[E_REFUSED])?,
-                    Err(_) => chan.send(R_ERR, &[E_IO])?,
+                    Err(e @ FileError::Refused(_)) => {
+                        eprintln!("vaultd[logger]: {e}");
+                        chan.send(R_ERR, &[E_REFUSED])?;
+                    }
+                    // The keeper withholds the reply and restarts sealed;
+                    // say why here, where the operator looks (a full or
+                    // read-only disk shows as "audit log: ...").
+                    Err(e) => {
+                        eprintln!(
+                            "vaultd[logger]: the request is refused and the vault restarts sealed: {e}"
+                        );
+                        chan.send(R_ERR, &[E_IO])?;
+                    }
                 }
             }
             L_HEAD => {

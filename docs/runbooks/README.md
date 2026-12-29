@@ -8,6 +8,7 @@ drill fails is wrong. Run a drill with `sh tools/NAME/run.sh target/release`
 
 | Runbook | Covers | Drill |
 | --- | --- | --- |
+| [recovery.md](recovery.md) | One page: each failure message and what to do | disk-drill, damage-drill, crash-drill, restore-drill, m6-replicate |
 | [ceremony.md](ceremony.md) | First install: keys, shares, admins, a test unseal | m2-smoke, m6-replicate |
 | [unseal.md](unseal.md) | Daily unseal: by PIN (HSM) or by quorum; with no witness | m8-hsm, m6-rollback |
 | [standby.md](standby.md) | Setting up a standby; takeover when the primary fails; re-seeding | m6-replicate |

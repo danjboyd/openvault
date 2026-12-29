@@ -812,7 +812,8 @@ impl<S: Storage> Vault<S> {
     /// Whether the daily restart is due.
     #[must_use]
     pub fn restart_due(&self, now: u64) -> bool {
-        self.restart_at.is_some_and(|t| now >= t)
+        self.restart_at
+            .is_some_and(|t| crate::clock::lapsed(t, now, self.restart_every))
     }
 
     /// Whether MK is held only by the HSM (unsealed by PIN, M8).
@@ -884,7 +885,11 @@ impl<S: Storage> Vault<S> {
             .ledger
             .next_counter()
             .map_or(0, |c| c.saturating_sub(1));
-        let Some(w) = self.without.as_mut().filter(|w| now >= w.next_at) else {
+        let Some(w) = self
+            .without
+            .as_mut()
+            .filter(|w| crate::clock::lapsed(w.next_at, now, crate::without::RECHECK_EVERY))
+        else {
             return;
         };
         w.next_at = now.saturating_add(crate::without::RECHECK_EVERY);
@@ -993,7 +998,7 @@ impl<S: Storage> Vault<S> {
         if self.standby || self.halted {
             return;
         }
-        let due = |last: u64, every: u64| last == 0 || now.saturating_sub(last) >= every;
+        let due = |last: u64, every: u64| crate::clock::due(last, now, every);
         let retry = |every: u64| now.saturating_sub(every).saturating_add(HOUSEKEEPING_RETRY);
         if due(self.last_backup, BACKUP_EVERY) {
             match self.backup_now(now) {
@@ -1200,7 +1205,7 @@ impl<S: Storage> Vault<S> {
         }
         let first = self
             .promote_vote
-            .filter(|(_, t)| now.saturating_sub(*t) <= PROMOTE_WINDOW);
+            .filter(|(_, t)| crate::clock::within(*t, now, PROMOTE_WINDOW));
         match first {
             Some((key, _)) if key != who.key => {
                 self.settle_pending(now)?;

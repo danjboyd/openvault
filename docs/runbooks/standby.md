@@ -47,7 +47,25 @@ and vault2's certificate carries only its own names (from `init -S`). The
 enrollment needs nothing: the same client certificate works on vault2.
 Until an agent is repointed it keeps serving what it has cached, for the
 lease (by default an hour, at most a day), and nothing new.
-`tools/failover-agent` drills this. It now runs without a standby: it takes writes on its
+Agents started with both nodes (`-H vault1:7443,vault2:7443 -N
+vault1,vault2`) need none of this: they move to vault2 on their own once
+it is promoted, within seconds. An agent never goes back to a node on
+its own while the one it uses still serves; still, keep the old primary
+stopped until it is re-seeded as the new standby. `tools/failover-agent`
+drills both.
+
+A shared service name does the same with one name for both nodes. Make it at
+init: `-s vault1,openvault` for the primary, and `-S vault2,openvault` for the
+standby. Both certificates then also carry `openvault`. Admins and agents
+use `-N openvault` (or `openvault,openvault` with both addresses), whichever
+node they reach. A single-address agent, such as a 0.0.1 agent, then needs only
+its address changed after a takeover, not its name, and a DNS alias moved to
+vault2 does exactly that. Names on the certificates are fixed when they are
+issued: a vault made without the shared name gets it only from a
+recovery (`vaultd recover` takes the same `-s`/`-S` lists), which is why the live
+vaults use the node list instead. `tools/shared-name` drills it.
+
+The promoted vault now runs without a standby: it takes writes on its
 own, with no second copy until you re-seed, so re-seed next. (Its
 `vaultd serve` flags still say `--standby`, which a promoted vault
 ignores; give it `-R` when you re-seed.)

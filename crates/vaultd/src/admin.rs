@@ -158,7 +158,7 @@ impl<S: Storage> State<S> {
     /// Run the integrity scrub if one is due (every [`service::SCRUB_EVERY`];
     /// the first at the first request after start). A failure halts.
     fn scrub_if_due(&mut self, now: u64) {
-        let due = |last: u64| last == 0 || now.saturating_sub(last) >= crate::service::SCRUB_EVERY;
+        let due = |last: u64| crate::clock::due(last, now, crate::service::SCRUB_EVERY);
         match self {
             Self::Unsealed(v, _) if !v.is_halted() => {
                 // A failure halts the vault; the error is logged there.

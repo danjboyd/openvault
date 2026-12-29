@@ -22,7 +22,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vaultd::privsep::{self, now};
-use vaultd::service::{self, CA_CERT};
+use vaultd::service::{self, CA_CERT, ServiceError};
+use vaultd::store::StoreError;
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -279,12 +280,30 @@ fn recover(o: &Opts) -> Result<(), String> {
     } else {
         None
     };
+    // Before anyone types a share.
+    vaultd::recover::check_bundle(&bytes).map_err(|_| {
+        format!(
+            "{}: the backup is damaged (it fails its own checks); nothing was written. \
+             Use an older bundle (docs/runbooks/restore.md)",
+            bundle.display()
+        )
+    })?;
     // The shares rebuild RK, which opens MK: no core dumps, no swap.
     privsep::harden("recover", o.dev)?;
     let mut sealed = read_shares()?;
     let t = now();
     let mut r = vaultd::recover::recover(dir, &bytes, log.as_deref(), &mut sealed, t, &o.names)
-        .map_err(|e| format!("recover: {e}"))?;
+        .map_err(|e| match e {
+            // The bundle passed its own checks above, so with -A this is
+            // the collector's log.
+            ServiceError::Store(StoreError::Corrupt) if o.audit_log.is_some() => {
+                "recover: the collector's log doesn't verify against this backup, or is older \
+                 than it; nothing was written. Use a newer copy of the collector's log, or \
+                 recover without -A (the audit chain then starts afresh)"
+                    .to_string()
+            }
+            _ => format!("recover: {e}"),
+        })?;
     machine_files(o, dir, &mut r.vault, t)?;
     println!(
         "vault recovered in {} from backup root {}, as root {}.",

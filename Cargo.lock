@@ -936,7 +936,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openvault-agent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-client",
  "openvault-crypto",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-client"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "getrandom 0.4.4",
  "openvault-memlock",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-client-ffi"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-client",
  "openvault-proto",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-client-py"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "openvault-client",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-crypto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aes",
  "argon2",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-fake-agent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "openvault-client",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-memlock"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-platform-tpm"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-crypto",
  "openvault-proto",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-platform-win"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-crypto",
  "openvault-platform-tpm",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-proto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "zeroize",
@@ -1052,14 +1052,14 @@ dependencies = [
 
 [[package]]
 name = "openvault-sandbox"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "openvault-vault-exec"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-client",
  "zeroize",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-vaultctl"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-crypto",
  "openvault-proto",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-vaultd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-crypto",
  "openvault-memlock",

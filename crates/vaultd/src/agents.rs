@@ -8,6 +8,7 @@
 
 use crate::adminsig;
 use crate::authz::{self, Authorizer};
+use crate::clock::lapsed;
 use crate::pki::hex16;
 use crate::policy::{self, Location, Requester, Tier as PTier};
 use crate::service::{ServiceError, Vault};
@@ -500,7 +501,8 @@ impl Agents {
         let (exp, tag) = rest.split_first_chunk::<4>()?;
         let exp = u32::from_be_bytes(*exp);
         let want = self.nonce_tag(id, exp);
-        (crypto::ct_eq(want.get(..12)?, tag) && u64::from(exp) > now).then_some(*id)
+        (crypto::ct_eq(want.get(..12)?, tag) && !lapsed(u64::from(exp), now, NONCE_SECS))
+            .then_some(*id)
     }
 
     /// Begin enrolling `hostname` (admin). Returns the ID, the one-time code
@@ -718,7 +720,7 @@ impl Agents {
                     &sha512_256(&[b"openvault/enroll-code/v1", code]),
                     &e.code_hash,
                 );
-                if !code_ok || now >= e.code_expires || !signed_by(identity) {
+                if !code_ok || lapsed(e.code_expires, now, CODE_SECS) || !signed_by(identity) {
                     return Ok(Attest::Denied);
                 }
                 let tpm = match &tpm_ev {

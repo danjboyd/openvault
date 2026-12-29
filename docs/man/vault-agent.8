@@ -90,6 +90,18 @@ stops, so that launchd starts it again.
 .Bl -tag -width Ds
 .It Fl D
 Development: continue without memory locking, and without a sandbox.
+.It Fl H Ar address : Ns Ar port Ns Op , Ns Ar ...
+.It Fl N Ar servername Ns Op , Ns Ar ...
+Where the vault is, and the name in its certificate.
+A comma-separated list names several nodes, the primary first, with one
+certificate name per address in the same order
+.Pq Li -H vault1:7443,vault2:7443 -N vault1,vault2 .
+Enrollment and renewal try the node that last served first, then the
+others, and move on only when a node is unreachable, fails TLS, or answers
+that it is sealed or unavailable, as a standby does until it is promoted.
+Any other answer is final.
+So after a standby is promoted the agent moves to it by itself, with no
+change and no restart.
 .El
 .Pp
 The connection options may instead come from

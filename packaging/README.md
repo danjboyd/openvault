@@ -31,6 +31,30 @@ primary and on the standby. An alert compares the two counters: a
 standby whose counter trails the primary's for some minutes would lose
 writes at a failover. Drill: `sh tools/root-metrics/run.sh [target/release]`.
 
+## Pending two-person operations
+
+From vaultd 0.0.2, `root-metrics.sh` also exports
+`openvault_pending_ops` (operations waiting for a second admin) and
+`openvault_pending_ops_oldest_age_seconds`, read from `DATADIR/pending`,
+which the vault rewrites after each commit. Each admin may hold at most 8;
+the ninth request is refused ("vault error 12") until one is approved,
+withdrawn with `vaultctl cancel OPID`, or lapses after 24 hours. The file
+says when each was asked but not by whom (that is sealed), so the alert is
+on the total; `vaultctl ops` shows each admin's count. A rule to start
+from (primary only; a standby holds the same records):
+
+```yaml
+- alert: OpenVaultPendingOpsHigh
+  expr: openvault_pending_ops{role="primary"} >= 6
+  for: 5m
+  annotations:
+    summary: "{{ $value }} vault operations wait for a second admin; one admin may be close to the limit of 8"
+- alert: OpenVaultPendingOpStale
+  expr: openvault_pending_ops_oldest_age_seconds{role="primary"} > 6 * 3600
+  annotations:
+    summary: "A vault operation has waited over 6 hours for approval; it lapses at 24"
+```
+
 ## Release signing
 
 See `release/README.md`.

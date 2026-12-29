@@ -676,3 +676,68 @@ fn scrub_passes_a_sound_store_and_catches_any_flipped_bit() {
         s.scrub().unwrap();
     }
 }
+
+/// Memory with many stored versions (12-28 overnight, item 4). Not a
+/// check: it prints numbers. Run each phase in its own process so the
+/// open phase starts from a clean heap:
+/// `OV_MEM_DIR=/dev/shm/ovmem OV_MEM_N=100000 OV_MEM_PHASE=write cargo
+/// test --release -p openvault-vaultd memory_with_many_versions --
+/// --ignored --nocapture`, then the same with `OV_MEM_PHASE=open`.
+/// Names are spread over 1,000 secrets (N/1,000 versions each), values
+/// are 64 bytes, as a typical token.
+#[test]
+#[ignore = "measurement; run by hand"]
+#[allow(clippy::many_single_char_names)]
+fn memory_with_many_versions() {
+    fn kib(field: &str) -> u64 {
+        let s = fs::read_to_string("/proc/self/status").unwrap();
+        s.lines()
+            .find(|l| l.starts_with(field))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let dir = PathBuf::from(std::env::var("OV_MEM_DIR").unwrap());
+    let n: u64 = std::env::var("OV_MEM_N").unwrap().parse().unwrap();
+    let phase = std::env::var("OV_MEM_PHASE").unwrap();
+    let k = DualSigningKey::from_seeds(&[9u8; 64]).unwrap();
+    let rss0 = kib("VmRSS:");
+    let t = std::time::Instant::now();
+    if phase == "write" {
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, k.public()).unwrap();
+        for i in 0..n {
+            let nm = format!("app/s{:04}", i % 1000);
+            let v = s.next_version(&name(&nm));
+            let rec = value(&nm, v, &[7u8; 64]);
+            s.append(&rec).unwrap();
+            commit(&mut s, &k);
+        }
+        let log = fs::metadata(dir.join(log::LOG_FILE)).unwrap().len();
+        println!(
+            "write n={n}: {:.1} s, log {} MiB, store RSS +{} MiB (peak {} MiB)",
+            t.elapsed().as_secs_f64(),
+            log >> 20,
+            (kib("VmRSS:") - rss0) >> 10,
+            kib("VmHWM:") >> 10
+        );
+    } else {
+        let mut s = Store::open(&dir, k.public()).unwrap();
+        let t_store = t.elapsed().as_secs_f64();
+        let rss_store = kib("VmRSS:");
+        let l = crate::ledger::Ledger::rebuild(&mut s, k.public()).unwrap();
+        let t_all = t.elapsed().as_secs_f64();
+        let rss_all = kib("VmRSS:");
+        println!(
+            "open n={n}: store {t_store:.1} s, +{} MiB ({} B/version); ledger rebuild +{:.1} s, +{} MiB ({} B/version); peak {} MiB",
+            (rss_store - rss0) >> 10,
+            (rss_store - rss0) * 1024 / n,
+            t_all - t_store,
+            (rss_all - rss_store) >> 10,
+            (rss_all - rss_store) * 1024 / n,
+            kib("VmHWM:") >> 10
+        );
+        assert_eq!(l.tree().0, n);
+    }
+}
