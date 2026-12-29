@@ -3,8 +3,8 @@
 One page: find the vault's message below, then do what it says. The
 details are in [restore.md](restore.md) and [standby.md](standby.md).
 Every case here is run end to end by a drill: `tools/disk-drill`,
-`tools/damage-drill`, `tools/crash-drill`, `tools/restore-drill` and
-`tools/m6-replicate`.
+`tools/damage-drill`, `tools/crash-drill`, `tools/restore-drill`,
+`tools/m6-replicate` and `tools/takeover-collector`.
 
 **First, look:**
 
@@ -24,6 +24,7 @@ says otherwise.
 | `Read-only file system ... disk is read-only` | Usually the kernel remounted the disk after I/O errors. vaultd won't start, and it changed nothing. | Check `dmesg \| tail -30`. A failing disk: take over on the standby (below). Otherwise `mount -uw /var` (OpenBSD) or `mount -o remount,rw /var` (Linux), then `rcctl start vaultd`, unseal and `vaultctl audit verify`. |
 | Nothing unusual after a crash or power cut | A record or audit entry cut off before it was acknowledged is dropped at start. | Start and unseal as usual. Check with `vaultctl audit verify`. |
 | `storage corrupt: it was left as it is` or `audit log is damaged` | A flipped byte or an acknowledged record cut short. vaultd won't serve from it and doesn't repair it. | `rcctl stop vaultd`, then `cp -Rp /var/openvault /root/openvault-damaged-$(date +%F)`. Take over on the standby (below) and re-seed this node, or restore (below). If you can't explain the damage, read [compromise.md](compromise.md). |
+| `collector's chain differs from this log` or `collector holds N entries, this log M`, on a vault promoted from standby | Expected after a takeover: the collector still holds the old primary's history. On a standby the second line is normal. | standby.md, "The collector after a takeover". On a primary that was never a standby, treat it as `rolled back` (next line). |
 | `rolled back` | The disk is older than the collector says. | Find the newer data before anything else: restore.md, "A disk that was rolled back". |
 | The clock was set back (a restored snapshot) | Pending operations, enrollment codes and attestation codes from "the future" count as expired. Backups and checks run on schedule. Corrections up to 5 minutes change nothing. | Re-request any operation that was refused as expired. |
 
@@ -37,7 +38,10 @@ vaultctl promote                 # a second admin
 ```
 
 Then point each agent at vault2 by vault2's name (`-H`, `-N`) and
-restart it. Re-seeding the old node: standby.md, "Re-seeding".
+restart it. The same day, give the collector a fresh copy: until then
+the new primary's audit entries stay on its host (standby.md, "The
+collector after a takeover"). Re-seeding the old node: standby.md,
+"Re-seeding".
 
 **Both nodes are lost:** restore from the newest bundle onto a new
 machine, into an empty directory. Collect k shareholders and, if the
