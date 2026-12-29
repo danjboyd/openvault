@@ -120,7 +120,7 @@ cp "$obj" bundle.ovb
 bs=$(wc -c < bundle.ovb)
 cp bundle.ovb bad-flip.ovb
 printf 'X' | dd of=bad-flip.ovb bs=1 seek=$((bs / 2)) conv=notrunc 2>/dev/null
-head -c $((bs - 100)) bundle.ovb > bad-short.ovb
+dd if=bundle.ovb of=bad-short.ovb bs=$((bs - 100)) count=1 2>/dev/null  # no head -c on OpenBSD
 for bad in bad-flip bad-short; do
     if printf '%s\n%s\n%s\n' "$(share 2)" "$(share 4)" "$(share 5)" \
         | $SUDO "$B/vaultd" recover -d "$W/data" -b "$W/$bad.ovb" -s localhost -A "$W/coll.log" -o "$W/out-$bad" \
