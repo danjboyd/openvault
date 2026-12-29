@@ -347,6 +347,7 @@ fn collector_chains_and_witnesses_the_latest_root() {
 
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
 fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     use collect::Collector;
     use ship::{SharedLog, ShipError};
@@ -363,36 +364,42 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
 
     // One shipper run against the shared collector until `until` holds
     // (given the collector's entry count and the number of reports);
-    // returns what it reported.
-    let ship_until = |log: Arc<SharedLog>, until: &dyn Fn(u64, usize) -> bool| -> Vec<String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let reports = Arc::new(Mutex::new(Vec::new()));
-        let (c2, s2, r2) = (coll.clone(), stop.clone(), reports.clone());
-        let t = std::thread::spawn(move || {
-            let connect = || {
-                let (a, b) = UnixStream::pair()?;
-                let c3 = c2.clone();
-                std::thread::spawn(move || {
-                    let _ = collect::serve(&c3, &mut crate::ipc::Channel::new(b));
-                });
-                Ok(a)
-            };
-            let report = |e: &ShipError| r2.lock().unwrap().push(e.to_string());
-            ship::run(&log, connect, report, Duration::from_millis(50), &s2);
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !until(
-            coll.lock().unwrap().head().next_seq,
-            reports.lock().unwrap().len(),
-        ) && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        stop.store(true, Ordering::Relaxed);
-        t.join().unwrap();
-        reports.lock().unwrap().clone()
-    };
+    // returns what it reported and the state it left in its state file.
+    let sdir = tmpdir("ship-state");
+    let ship_until =
+        |log: Arc<SharedLog>, until: &dyn Fn(u64, usize) -> bool| -> (Vec<String>, String) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let (c2, s2, r2) = (coll.clone(), stop.clone(), reports.clone());
+            let _ = std::fs::remove_file(sdir.join(ship::STATE_FILE));
+            let st2 = ship::ShipStatus::new(Some(sdir.clone()));
+            let t = std::thread::spawn(move || {
+                let connect = || {
+                    let (a, b) = UnixStream::pair()?;
+                    let c3 = c2.clone();
+                    std::thread::spawn(move || {
+                        let _ = collect::serve(&c3, &mut crate::ipc::Channel::new(b));
+                    });
+                    Ok(a)
+                };
+                let report = |e: &ShipError| r2.lock().unwrap().push(e.to_string());
+                ship::run(&log, connect, report, Duration::from_millis(50), &s2, &st2);
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !until(
+                coll.lock().unwrap().head().next_seq,
+                reports.lock().unwrap().len(),
+            ) && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Relaxed);
+            t.join().unwrap();
+            let state = std::fs::read_to_string(sdir.join(ship::STATE_FILE)).unwrap_or_default();
+            let word = state.split_whitespace().next().unwrap_or("").to_owned();
+            (reports.lock().unwrap().clone(), word)
+        };
 
     // Catch up with what was written before the collector was reachable,
     // then follow new entries as they are written.
@@ -407,16 +414,18 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
             v2.append(s).unwrap();
         }
     });
-    let r = ship_until(vault.clone(), &|n, _| n == 4);
+    let (r, st) = ship_until(vault.clone(), &|n, _| n == 4);
     writer.join().unwrap();
     assert!(r.is_empty(), "{r:?}");
+    assert_eq!(st, "current");
     assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
 
     // Shipper down while an entry is written; restarted, it resumes from
     // the collector's head: nothing resent, nothing missed.
     vault.append(&entries[4]).unwrap();
-    let r = ship_until(vault.clone(), &|n, _| n == 5);
+    let (r, st) = ship_until(vault.clone(), &|n, _| n == 5);
     assert!(r.is_empty(), "{r:?}");
+    assert_eq!(st, "current");
     assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
     assert_eq!(coll.lock().unwrap().latest_root(), Some(&entries[3]));
 
@@ -428,8 +437,9 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     for s in &entries[..3] {
         short.append(s).unwrap();
     }
-    let r = ship_until(short, &|_, r| r > 0);
+    let (r, st) = ship_until(short, &|_, r| r > 0);
     assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
+    assert_eq!(st, "ahead");
     let other = Arc::new(SharedLog::new(
         file::AuditFile::open(&tmpdir("ship-o")).unwrap(),
     ));
@@ -450,11 +460,13 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
             l.remove(0)
         })
         .unwrap();
-    let r = ship_until(other, &|_, r| r > 0);
+    let (r, st) = ship_until(other, &|_, r| r > 0);
     assert!(r.iter().any(|m| m.contains("differs")), "{r:?}");
+    assert_eq!(st, "diverged");
     assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
     std::fs::remove_dir_all(vdir).unwrap();
     std::fs::remove_dir_all(cdir).unwrap();
+    std::fs::remove_dir_all(sdir).unwrap();
 }
 
 /// The keeper's witness question, through the logger: every kind of

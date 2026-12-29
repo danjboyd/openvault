@@ -413,12 +413,14 @@ pub fn run_logger(dir: &Path, dev: bool, collector: Option<&str>) -> Res {
     let ship = ship.map(Arc::new);
     if let Some(t) = ship.clone() {
         let log = log.clone();
+        let status = crate::audit::ship::ShipStatus::new(Some(adir.clone()));
         std::thread::Builder::new()
             .stack_size(THREAD_STACK)
             .spawn(move || {
                 // A panic here must not stop shipping silently: end the
                 // logger, and the parent restarts the set (sealed).
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&log)));
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&log, &status)));
                 if r.is_err() {
                     eprintln!("vaultd[logger]: shipping thread panicked; stopping");
                 }
@@ -691,7 +693,7 @@ impl ShipTarget {
     }
 
     /// The shipping thread: runs for the life of the logger.
-    fn run(&self, log: &crate::audit::ship::SharedLog) {
+    fn run(&self, log: &crate::audit::ship::SharedLog, status: &crate::audit::ship::ShipStatus) {
         let connect = || self.connect();
         let mut last = String::new();
         let report = |e: &crate::audit::ship::ShipError| {
@@ -703,7 +705,14 @@ impl ShipTarget {
             }
         };
         let never = std::sync::atomic::AtomicBool::new(false);
-        crate::audit::ship::run(log, connect, report, Duration::from_secs(60), &never);
+        crate::audit::ship::run(
+            log,
+            connect,
+            report,
+            Duration::from_secs(60),
+            &never,
+            status,
+        );
     }
 }
 

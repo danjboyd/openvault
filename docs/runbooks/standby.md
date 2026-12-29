@@ -136,6 +136,12 @@ the old primary's last root. `tools/takeover-collector` drills all of
 it. (0.0.3 is to make this automatic: one chain per node at the
 collector.)
 
+From 0.0.3, the vault also records the shipper's state in
+`/var/openvault/audit/ship-state`, and `openvault-root-metrics` exports
+it as `openvault_collector_state` (N82). Alert when a primary's state
+isn't `current` for more than a few minutes; `diverged` on a vault
+promoted from standby is this case. On a standby, `ahead` is normal.
+
 When you re-seed the old primary as the new standby (below), start it
 with `-L` too: the collector is its rollback witness at unseal.
 

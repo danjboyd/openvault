@@ -14,9 +14,93 @@ use super::collect::{CollectClient, CollectError, MAX_BATCH};
 use super::file::{AuditFile, FileError};
 use super::{GENESIS, Head, Stored, entry_hash};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// The shipper's last state, one line in the audit directory for
+/// monitoring (`openvault-root-metrics` exports it): `STATE UNIXTIME`,
+/// rewritten on each change.
+pub const STATE_FILE: &str = "ship-state";
+
+/// What the shipper last saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShipState {
+    /// Every entry is at the collector.
+    Current,
+    /// The collector can't be reached or the connection failed.
+    Unreachable,
+    /// The collector holds more entries than this log: normal on a
+    /// standby (it writes no entries of its own, N80); on a primary, a
+    /// rollback.
+    Ahead,
+    /// The collector holds a different chain: after a takeover until the
+    /// collector is given a fresh copy (runbooks/standby.md), or a
+    /// replaced log.
+    Diverged,
+}
+
+impl ShipState {
+    /// The word in [`STATE_FILE`].
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Unreachable => "unreachable",
+            Self::Ahead => "ahead",
+            Self::Diverged => "diverged",
+        }
+    }
+}
+
+/// The shipper's state, shared with whoever reports it; with a directory,
+/// each change rewrites [`STATE_FILE`] there.
+#[derive(Debug, Default)]
+pub struct ShipStatus {
+    dir: Option<PathBuf>,
+    now: Mutex<Option<ShipState>>,
+}
+
+impl ShipStatus {
+    /// A status that writes [`STATE_FILE`] into `dir`, if given.
+    #[must_use]
+    pub fn new(dir: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            now: Mutex::new(None),
+        }
+    }
+
+    /// The last state seen, if any.
+    #[must_use]
+    pub fn get(&self) -> Option<ShipState> {
+        *self
+            .now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, s: ShipState) {
+        let mut now = self
+            .now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *now == Some(s) {
+            return;
+        }
+        *now = Some(s);
+        if let Some(d) = &self.dir {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let line = format!("{} {t}\n", s.word());
+            if let Err(e) = crate::store::fsutil::replace(d, STATE_FILE, line.as_bytes()) {
+                eprintln!("vaultd logger: {STATE_FILE}: {e}");
+            }
+        }
+    }
+}
 
 /// Bytes of entries per batch (well inside a channel frame).
 const BATCH_BYTES: usize = 1 << 20;
@@ -190,6 +274,7 @@ pub fn ship<T: Read + Write>(
     idle: Duration,
     stop: &AtomicBool,
     connected: &mut bool,
+    status: &ShipStatus,
 ) -> ShipError {
     let mut run = || -> Result<(), ShipError> {
         let theirs = c.head()?;
@@ -203,6 +288,7 @@ pub fn ship<T: Read + Write>(
             }
             let batch = log.read(at, MAX_BATCH as usize, BATCH_BYTES)?;
             if batch.is_empty() {
+                status.set(ShipState::Current);
                 log.wait_past(at, idle)?;
                 quiet = quiet.saturating_add(idle);
                 if quiet >= HEARTBEAT {
@@ -234,6 +320,7 @@ pub fn run<T: Read + Write>(
     mut report: impl FnMut(&ShipError),
     max_backoff: Duration,
     stop: &AtomicBool,
+    status: &ShipStatus,
 ) {
     let idle = Duration::from_millis(500).min(max_backoff);
     let first = Duration::from_millis(100).min(max_backoff);
@@ -241,12 +328,24 @@ pub fn run<T: Read + Write>(
     while !stop.load(Ordering::Relaxed) {
         let mut connected = false;
         let e = match connect() {
-            Ok(io) => ship(log, &mut CollectClient::new(io), idle, stop, &mut connected),
+            Ok(io) => ship(
+                log,
+                &mut CollectClient::new(io),
+                idle,
+                stop,
+                &mut connected,
+                status,
+            ),
             Err(_) => ShipError::Collect(CollectError::Channel(crate::ipc::IpcError::Io)),
         };
         if matches!(e, ShipError::Stopped) {
             return;
         }
+        status.set(match e {
+            ShipError::Ahead { .. } => ShipState::Ahead,
+            ShipError::Diverged { .. } => ShipState::Diverged,
+            _ => ShipState::Unreachable,
+        });
         report(&e);
         if connected {
             // It worked until now: retry soon, not after an old backoff.

@@ -76,6 +76,14 @@ audit_check() { # copy of a log; prints vaultctl's line
 }
 last_root() { sed -n 's/.*last root \([0-9]*\).*/\1/p'; }
 counter() { "$B/vaultctl" status | sed -n 's/.*counter=\([0-9]*\).*/\1/p'; }
+# 0.0.3 on: the shipper's state in DATADIR/audit/ship-state (root-metrics
+# exports it). Checked when the vault writes it.
+ship_state() { $SUDO cat "$W/$1/audit/ship-state" 2>/dev/null | cut -d' ' -f1; }
+want_state() { # data dir, state
+    [ -n "$STATES" ] || return 0
+    for _ in $(seq 1 90); do [ "$(ship_state "$1")" = "$2" ] && return 0; sleep 1; done
+    fail "$1: ship-state is '$(ship_state "$1")', want $2"
+}
 wait_root() { # copy, counter: wait until the copy's last root reaches it
     for _ in $(seq 1 40); do
         r=$(audit_check "$1" 2>/dev/null | last_root)
@@ -108,6 +116,14 @@ for i in 1 2 3 4 5; do printf 'v%s' $i | "$B/vaultctl" put app/k$i >/dev/null; d
 c=$(counter)
 wait_root coll/audit/log "$c" || fail "the collector didn't reach the primary's counter $c"
 echo "   the collector holds the primary's log through root $c"
+STATES=; [ -n "$($SUDO ls "$W/data/audit/ship-state" 2>/dev/null)" ] && STATES=1
+if [ -n "$STATES" ]; then
+    want_state data current
+    want_state sdata ahead
+    echo "   ship-state: primary current, standby ahead (normal for a standby)"
+else
+    echo "   (this vaultd writes no ship-state: state checks skipped)"
+fi
 
 echo "== the primary dies; two admins promote the standby"
 $SUDO pkill -KILL -f "vaultd (serve|role [a-z]+) -d $W/data( |\$)" || true
@@ -130,6 +146,8 @@ after_promote | tail -1
 r=$(audit_check coll/audit/log | last_root)
 [ "$r" -lt "$nc" ] || fail "the collector's last root $r already covers the new primary's $nc"
 echo "   the collector stays at root $r; the new primary is at $nc"
+want_state sdata diverged
+[ -z "$STATES" ] || echo "   ship-state: diverged"
 
 echo "== the runbook step: counter check, then a fresh collector copy"
 old=$(audit_check coll/audit/log | last_root)
@@ -148,6 +166,8 @@ lc=$(counter)
 wait_root coll/audit/log "$lc" || fail "a later write ($lc) didn't reach the collector"
 audit_check coll/audit/log
 echo "   the fresh copy verifies and follows the new primary (root $lc)"
+want_state sdata current
+[ -z "$STATES" ] || echo "   ship-state: current again"
 audit_check coll-audit-before-takeover/log | grep -q "last root $old" \
     || fail "the old copy no longer reads as the old history"
 echo "   the old copy still verifies, through root $old"

@@ -1640,3 +1640,16 @@ behind its seam until the owner decides otherwise.
   to 5 minutes (ordinary NTP corrections) change nothing. A clock moved
   forward was already safe: deadlines pass early. 0.0.1 has the old
   behaviour; the damage is bounded by how far the clock goes back.
+- **N82. The shipper's state is a file, for alerting.** After a standby
+  takeover the new primary's audit log and the collector's part where
+  the standby was seeded, and the only sign was a repeated log line
+  (docs/collector-after-takeover.md). The logger now keeps one line,
+  `audit/ship-state`: `current`, `unreachable`, `ahead` (the collector
+  holds more entries: normal on a standby, a rollback on a primary) or
+  `diverged` (a different chain), with the time it began, rewritten on
+  each change. `openvault-root-metrics` exports it as
+  `openvault_collector_state{state=...}`. A file, not a status field:
+  0.0.2's vaultctl refuses a status reply with fields it doesn't know.
+  `tools/takeover-collector` checks every state through a takeover. One
+  chain per node at the collector, which would remove the operator step,
+  is still to come.
