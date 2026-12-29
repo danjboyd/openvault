@@ -30,6 +30,8 @@ jobs:
         run: sh tools/damage-drill/run.sh target/release
       - name: Failover seen from a host (cache, repoint by name, same enrollment)
         run: sh tools/failover-agent/run.sh target/release
+      - name: The collector after a takeover (diverges, fresh copy, ships again)
+        run: sh tools/takeover-collector/run.sh target/release
       - name: Crash drill (vaultd killed mid-write, 30 times)
         run: sh tools/crash-drill/run.sh target/release 30
       - name: Replication drill (10 link cuts, a 500-write catch-up cut, 3 takeovers)
