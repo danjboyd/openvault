@@ -44,6 +44,28 @@ is older than what the collector saw. Find out why before anything else
 exists (the standby, the right disk), use it. Only if it is truly lost,
 roll back on purpose (below).
 
+## A full or read-only disk
+
+This is not damage, and you need no backup. A write that doesn't fit is
+refused whole (the client sees `internal error`) and leaves nothing
+behind; everything acknowledged before it is still there. vaultd logs
+`No space left on device` or `Read-only file system` with what to do.
+`tools/disk-drill` checks both.
+
+- **Full:** if the audit log can't grow either, vaultd restarts its
+  children sealed and won't unseal until there is room. Free space on
+  the data directory's disk (old bundles under `backup/` that have been
+  copied off, other files on that disk), or raise the quota. Then unseal
+  as usual if it is sealed; writes take the next version. Check with
+  `vaultctl audit verify` and `vaultctl status` (no fault shown).
+- **Read-only:** usually the kernel remounted the disk after I/O errors.
+  vaultd refuses to start and changes nothing. Check the system log and
+  the disk's health first: if the disk is failing, take over on the
+  standby ([standby.md](standby.md), "Taking over") rather than remount
+  it. Otherwise make it writable (`mount -o remount,rw` on the data
+  directory's filesystem), start vaultd and unseal; then
+  `vaultctl audit verify`.
+
 ## A damaged database or audit log
 
 vaultd checks its database (`log`, `root`) and its audit log

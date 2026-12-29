@@ -16,6 +16,7 @@ pub mod backup;
 pub mod clock;
 #[cfg(test)]
 mod crashtest;
+pub mod disk;
 pub mod guard;
 pub mod hsm;
 #[cfg(feature = "hybrid-admin")]

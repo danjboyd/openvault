@@ -165,7 +165,7 @@ pub fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
         .truncate(false)
         .mode(0o600)
         .open(&p)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
+        .map_err(|e| format!("{}: {e}{}", p.display(), crate::disk::hint(&e)))?;
     f.try_lock().map_err(|_| {
         format!(
             "{} is in use: a vaultd serve is running on it (stop it first)",

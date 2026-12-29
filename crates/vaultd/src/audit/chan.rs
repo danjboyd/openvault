@@ -138,7 +138,7 @@ pub fn serve_logger<T: Read + Write>(
                     // read-only disk shows as "audit log: ...").
                     Err(e) => {
                         eprintln!(
-                            "vaultd[logger]: {e}; the request is refused and the vault restarts sealed"
+                            "vaultd[logger]: the request is refused and the vault restarts sealed: {e}"
                         );
                         chan.send(R_ERR, &[E_IO])?;
                     }

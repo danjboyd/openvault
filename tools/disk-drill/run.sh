@@ -124,6 +124,8 @@ if printf '%s' "$big" | "$NEW/vaultctl" put app/a > put.out 2>&1; then
     fail "a 48 KiB write succeeded with 24 KiB free"
 fi
 ok "a write that doesn't fit is refused: $(tail -1 put.out)"
+grep -q "disk is full: free space on it" serve.log || fail "the log doesn't say to free space"
+ok "the log says what to do: $(grep -m1 -o 'The data directory.s disk is full[^(]*' serve.log)"
 echo "   the vault's log: $(grep -v 'backup \|listening' serve.log | tail -12 | tr '\n' '|')"
 for _ in $(seq 1 20); do "$NEW/vaultctl" status >/dev/null 2>&1 && break; sleep 0.5; done
 st=$("$NEW/vaultctl" status 2>&1 || true)
@@ -163,6 +165,8 @@ snapshot after.sum
 same before.sum after.sum || fail "the read-only disk's files changed"
 cmp -s before.sum.log after.sum.log || fail "the audit log changed on a read-only disk"
 ok "nothing on the read-only disk changed"
+grep -q "disk is read-only: make it writable" serve.log || fail "the log doesn't say to make the disk writable"
+ok "the log says what to do: $(grep -m1 -o 'The data directory.s disk is read-only[^(]*' serve.log)"
 
 echo "== 4. writable again"
 $SUDO mount -o remount,rw "$W/disk"

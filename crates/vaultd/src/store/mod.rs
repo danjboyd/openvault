@@ -98,7 +98,7 @@ impl From<std::io::Error> for StoreError {
     /// and the callers that expect it say so themselves.)
     fn from(e: std::io::Error) -> Self {
         if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("vaultd: storage: {e}");
+            eprintln!("vaultd: storage: {e}{}", crate::disk::hint(&e));
         }
         Self::Io
     }
