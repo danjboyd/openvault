@@ -686,7 +686,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openvault-crypto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "openvault-memlock"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -722,21 +722,21 @@ dependencies = [
 
 [[package]]
 name = "openvault-proto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "openvault-sandbox"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "openvault-vaultd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "openvault-crypto",
  "openvault-memlock",
