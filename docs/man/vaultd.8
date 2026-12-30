@@ -190,6 +190,14 @@ the log can't be written, there is no reply.
 The keeper re-checks what the attest and policy processes report before
 it issues a certificate or releases a secret.
 If any child exits, all are restarted and the vault is sealed again.
+At start the store logs how many versions it holds and about how much
+memory they take (about half a KiB each), with a warning once that passes
+70% of its data-size limit: raise the limit (the login class's
+.Cm datasize
+on
+.Ox ,
+.Cm LimitDATA
+under systemd) before the store can't grow.
 Each process restricts itself before it reads any request: on
 .Ox
 with
@@ -243,9 +251,21 @@ which must present the certificate made by
 The parent resolves
 .Ar host
 once, at start.
-It resumes where the collector's copy ends, so an outage loses nothing;
+It resumes where the collector's copy ends, so an outage loses nothing.
+A log that parts from the collector's chains is kept there as a branch
+(a standby's, or a new primary's after a takeover; see
+.Xr vault-collect 8 ) ;
 if the collector holds entries this log does not, the logger stops
 shipping and says so: this log was rolled back or replaced.
+The logger writes its state to
+.Pa audit/ship-state :
+.Ql current ,
+.Ql unreachable ,
+.Ql ahead
+(normal on a standby talking to an older collector)
+or
+.Ql diverged ,
+with the time it began, for monitoring.
 The collector is also a rollback witness: before unsealing, the keeper
 asks it for the newest database root it has seen, checks that root's
 signature, and refuses to unseal if it is newer than the local database
@@ -343,6 +363,9 @@ key that opens unseal shares sealed by
 stored unencrypted for the same reason
 .It Ar dir Ns /keeper.pub
 the keeper's public keys, which administrators pin
+.It Ar dir Ns /audit/ship-state
+the audit shipper's state and since when, for
+.Fl L
 .It Ar dir Ns /logger.key , Ar dir Ns /logger.crt
 the logger's key and client certificate, for
 .Fl L

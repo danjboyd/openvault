@@ -23,9 +23,29 @@ reads either.
 It appends only: an entry that does not chain onto the copy is refused,
 and nothing already written is changed.
 .Pp
+It keeps up to eight chains.
+The first,
+.Pa audit/log ,
+is the primary's log.
+A log that parts from every chain it holds, such as a standby's (its own
+replication entries make it part from the primary's where it was
+seeded), becomes a branch: a new file,
+.Pa audit/log.1
+and so on, that copies the chain up to where they part and goes on from
+there.
+After a takeover the new primary keeps shipping to its branch.
+A ninth log is refused, and its vault reports
+.Dq collector is full ;
+.Sx FILES
+says what to move aside.
+.Pp
 The copy is also a rollback witness: it holds every signed database root
 the vault has made, so a vault restarted on an older database can be
 caught.
+It answers with the newest root across every chain, and keeps that root
+in
+.Pa audit/witness
+as well, so moving the chains aside leaves the witness in place.
 .Nm
 holds no keys and checks no signatures; whoever reads the copy verifies
 it.
@@ -76,9 +96,21 @@ Development: run without memory locking or a sandbox where they are not
 available, with a warning.
 .El
 .Sh FILES
-.Bl -tag -width "dir/audit/log" -compact
+.Bl -tag -width "dir/audit/witness" -compact
 .It Ar dir Ns /audit/log
-the copy of the audit log
+the copy of the primary's audit log
+.It Ar dir Ns /audit/log. Ns Ar N
+a branch: another node's log, from where it parts
+.It Ar dir Ns /audit/witness
+the newest root seen.
+To empty a full collector, stop it and move
+.Pa audit/log
+and
+.Pa audit/log.*
+out of
+.Ar dir ,
+keeping this file; every vault ships its whole log again within a
+minute.
 .El
 .Sh SEE ALSO
 .Xr vaultctl 8 ,
