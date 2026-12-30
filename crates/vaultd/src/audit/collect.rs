@@ -37,7 +37,7 @@ pub const MAX_BATCH: u32 = 256;
 #[derive(Debug)]
 pub struct Collector {
     log: AuditFile,
-    latest_root: Option<Stored>,
+    latest_root: Option<(u64, Stored)>,
 }
 
 /// Collector failures.
@@ -79,6 +79,34 @@ fn is_root(s: &Stored) -> bool {
     Entry::decode(&s.entry).is_ok_and(|e| e.op == OP_ROOT)
 }
 
+/// A root entry's counter, or `None` for any other entry. The counter is
+/// the one inside the signed root, which is what the keeper checks; the
+/// entry's own version must agree with it, or the entry isn't counted.
+/// The collector holds no key and checks no signature, so taking the last
+/// root to arrive would let any client that can append (a stolen logger
+/// key) put an old genuine root on top, and a node rolled back to that
+/// root would unseal. Kept by the highest signed counter, a copied genuine
+/// root can only raise the answer; a forged one fails the keeper's check
+/// (refused, not a rollback).
+fn root_counter(s: &Stored) -> Option<u64> {
+    let e = Entry::decode(&s.entry).ok().filter(|e| e.op == OP_ROOT)?;
+    let n = crate::root::SignedRoot::decode(&e.detail)
+        .ok()?
+        .body
+        .counter;
+    (e.version == Some(n)).then_some(n)
+}
+
+/// Keep `s` in `latest` if it is a root with a counter at least as high
+/// as the one held (a tie keeps the later entry, as before).
+fn keep_newest(latest: &mut Option<(u64, Stored)>, s: Stored) {
+    if let Some(n) = root_counter(&s)
+        && latest.as_ref().is_none_or(|(m, _)| n >= *m)
+    {
+        *latest = Some((n, s));
+    }
+}
+
 impl Collector {
     /// Open (or create) `dir/audit/log` and find its newest root.
     ///
@@ -94,8 +122,8 @@ impl Collector {
                 break;
             }
             at = at.saturating_add(batch.len() as u64);
-            if let Some(r) = batch.into_iter().rev().find(is_root) {
-                latest_root = Some(r);
+            for s in batch {
+                keep_newest(&mut latest_root, s);
             }
         }
         Ok(Self { log, latest_root })
@@ -109,8 +137,8 @@ impl Collector {
 
     /// The newest root entry held.
     #[must_use]
-    pub const fn latest_root(&self) -> Option<&Stored> {
-        self.latest_root.as_ref()
+    pub fn latest_root(&self) -> Option<&Stored> {
+        self.latest_root.as_ref().map(|(_, s)| s)
     }
 
     /// Append a batch, each entry durably, in order; stops at the first
@@ -121,9 +149,7 @@ impl Collector {
     pub fn append(&mut self, batch: Vec<Stored>) -> Result<(), FileError> {
         for s in batch {
             self.log.append(&s)?;
-            if is_root(&s) {
-                self.latest_root = Some(s);
-            }
+            keep_newest(&mut self.latest_root, s);
         }
         Ok(())
     }
@@ -164,7 +190,7 @@ impl Collector {
                     return Err(IpcError::Protocol);
                 }
                 let out = match &self.latest_root {
-                    Some(s) => s.encode().map_err(|_| IpcError::Protocol)?,
+                    Some((_, s)) => s.encode().map_err(|_| IpcError::Protocol)?,
                     None => Vec::new(),
                 };
                 Ok((R_OK, out))

@@ -8,6 +8,10 @@
 #   sh tools/compat-drill/run.sh OLD NEW
 # A restarted primary reports its standby "behind" until its first write
 # sends something; the drill writes once before each check.
+# COMPAT_COLLECT=1: the primary ships to NEW's vault-collect from the
+# start (-L, not -N), as the live vault does with its collector upgraded
+# first: every unseal of the primary then passes the witness, and the
+# collector's copy must verify at the end.
 # OLD and NEW each hold vaultd, vaultctl and vault-agent (NEW is a
 # target/release dir, with libvaultclient.a). Needs sudo or doas and a C
 # compiler.
@@ -20,6 +24,9 @@ VU=${OV_USER:-nobody}
 chmod 0711 "$W"
 PORT=17693
 SPORT=$((PORT + 1))
+CPORT=$((PORT + 2))
+WIT=-N; CINIT=
+if [ "${COMPAT_COLLECT:-0}" = 1 ]; then WIT="-L 127.0.0.1:$CPORT"; CINIT="-C 127.0.0.1"; fi
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 AGENT=
 cd "$W"
@@ -40,15 +47,16 @@ cleanup() {
     stop_agent
     stop_node data
     stop_node sdata
+    $SUDO pkill -TERM -f "vault-collect -d $W/coll " 2>/dev/null
     if [ "$rc" != 0 ]; then
-        for f in primary.log standby.log agent.log; do echo "--- $f"; tail -25 "$f" 2>/dev/null; done
+        for f in primary.log standby.log agent.log collect.log; do echo "--- $f"; tail -25 "$f" 2>/dev/null; done
     fi
     $SUDO rm -rf "$W"
     exit $rc
 }
 trap cleanup EXIT
 primary() { # BIN
-    $SUDO sh -c "nohup $1/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -N -R 127.0.0.1:$SPORT -D >> $W/primary.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $1/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU $WIT -R 127.0.0.1:$SPORT -D >> $W/primary.log 2>&1 < /dev/null &"
     sleep 2
 }
 standby() { # BIN
@@ -87,8 +95,13 @@ current() { # VAULTCTL
 echo "== the old release, as live: primary, standby, an enrolled agent"
 "$OLD/vaultctl" keygen alice >/dev/null
 "$OLD/vaultctl" keygen bob >/dev/null
-$SUDO "$OLD/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" -S 127.0.0.1 > init.out
+$SUDO "$OLD/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost -a alice=alice.spki -a bob=bob.spki -o "$W/out" -S 127.0.0.1 $CINIT > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
+if [ -n "$CINIT" ]; then
+    mkdir coll; cp out/ca.crt out/collect.crt out/collect.key coll/
+    $SUDO sh -c "nohup $NEW/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU -D >> $W/collect.log 2>&1 < /dev/null &"
+    sleep 1
+fi
 $SUDO cp -a data sdata
 $SUDO rm -f sdata/node.crt sdata/node.key
 $SUDO cp out/standby.crt sdata/tls.crt
@@ -183,4 +196,15 @@ stop_agent
 agent "$NEW"
 fetch_ok app/key 3 "new agent, old vault"
 ok "the new agent works against the old vault"
+if [ -n "$CINIT" ]; then
+    sleep 3
+    $SUDO cat coll/audit/log > coll.copy
+    "$NEW/vaultctl" audit check coll.copy > cc.out 2>&1 || fail "the collector's copy: $(cat cc.out)"
+    # Without -N an unseal the witness refuses, or that reaches none,
+    # fails: three unseals of the primary passed it. Each logs a line.
+    grep -c "witness " primary.log > wit.n || true
+    [ "$(cat wit.n)" -ge 3 ] || fail "the primary logged $(cat wit.n) witness checks, want 3"
+    grep -q "rolled back\|replaced" primary.log && fail "a witness refusal: $(grep 'rolled back\|replaced' primary.log | head -1)"
+    ok "the collector (new) took the old and new primary's log: $(head -1 cc.out); $(cat wit.n) unseals passed its witness"
+fi
 echo "compat-drill: PASS ($n checks)"
