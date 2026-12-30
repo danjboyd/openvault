@@ -129,13 +129,22 @@ fn is_root(s: &Stored) -> bool {
     Entry::decode(&s.entry).is_ok_and(|e| e.op == OP_ROOT)
 }
 
-/// A root entry's counter (the entry's version), or `None` for any other
-/// entry.
+/// A root entry's counter, or `None` for any other entry. The counter is
+/// the one inside the signed root, which is what the keeper checks; the
+/// entry's own version must agree with it, or the entry isn't counted. The
+/// collector holds no key and checks no signature, so ranking by the
+/// unchecked version would let any client that can append (a stolen
+/// logger key) put an old genuine root on top with a huge version, and a
+/// node rolled back to that root would unseal. Ranked by the signed
+/// counter, a copied genuine root can only raise the answer; a forged one
+/// fails the keeper's check (refused, not a rollback).
 fn root_counter(s: &Stored) -> Option<u64> {
-    Entry::decode(&s.entry)
-        .ok()
-        .filter(|e| e.op == OP_ROOT)
-        .map(|e| e.version.unwrap_or(0))
+    let e = Entry::decode(&s.entry).ok().filter(|e| e.op == OP_ROOT)?;
+    let n = crate::root::SignedRoot::decode(&e.detail)
+        .ok()?
+        .body
+        .counter;
+    (e.version == Some(n)).then_some(n)
 }
 
 /// The newest root seen, kept apart from the chains (`audit/witness`):

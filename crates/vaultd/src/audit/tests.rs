@@ -904,6 +904,52 @@ fn took_over(seed: &[Stored], k: &Keys) -> Vec<Stored> {
     extend(&log, k, 3, 3)
 }
 
+/// The witness ranks roots by the counter inside the signed root, which
+/// is what the keeper checks, not by the entry's version (unchecked): a
+/// client with a logger key that branches in an old genuine root with a
+/// huge version, or a junk root entry, doesn't change the answer, and
+/// neither survives a reopen as the answer.
+#[test]
+fn a_root_entry_with_a_false_version_is_not_the_witness() {
+    use collect::Collector;
+    let k = keys();
+    let primary = extend(&[], &k, 1, 4); // roots 1-4
+    let dir = tmpdir("coll-false-version");
+    let mut c = Collector::open(&dir).unwrap();
+    c.append(primary.clone()).unwrap();
+    assert_eq!(counter_of(c.latest_root().unwrap()), 4);
+    let old = Entry::decode(&primary[2].entry).unwrap(); // root 2
+    assert_eq!(old.version, Some(2));
+    let forge = |detail: Vec<u8>| {
+        let (mut log, mut h) = (Vec::new(), Head::EMPTY);
+        let e = Entry {
+            op: OP_ROOT.to_owned(),
+            name: None,
+            version: Some(u64::MAX),
+            decision: Decision::Info,
+            detail,
+            who: "vaultd".to_owned(),
+            ..entry(&h, OP_ROOT)
+        };
+        push(&mut log, &mut h, &k, &e, false);
+        log
+    };
+    c.branch(0, 0, forge(old.detail.clone())).unwrap();
+    c.branch(0, 0, forge(b"not a root".to_vec())).unwrap();
+    assert_eq!(c.heads().len(), 3);
+    let root = |c: &Collector| {
+        let e = Entry::decode(&c.latest_root().unwrap().entry).unwrap();
+        crate::root::SignedRoot::decode(&e.detail)
+            .unwrap()
+            .body
+            .counter
+    };
+    assert_eq!(root(&c), 4);
+    drop(c);
+    assert_eq!(root(&Collector::open(&dir).unwrap()), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The newest root is kept in `audit/witness` too: with the chains moved
 /// aside (the way out of a full collector) the collector still answers
 /// it, not "seen nothing"; a damaged witness file is ignored; and a chain
