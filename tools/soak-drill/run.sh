@@ -13,7 +13,8 @@
 # reported per write. Every operation's failures are counted; the run
 # fails if any process died or more than 0.1% of operations failed.
 #   sh tools/soak-drill/run.sh target/release [SECS] [OUTDIR]
-# Throwaway vaults, made-up secrets, loopback only. Needs sudo or doas, a
+# Throwaway vaults, made-up secrets, loopback only. OV_TMP picks the work
+# folder's parent (default /tmp; the logs grow to ~500 MB). Needs sudo or doas, a
 # C compiler and python3.
 set -eu
 B=${1:?target/release dir}
@@ -24,7 +25,7 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 R=$(cd "$HERE/../m2-smoke" && pwd)
-W=$(mktemp -d /tmp/ov-soak.XXXXXX)
+W=$(mktemp -d "${OV_TMP:-/tmp}/ov-soak.XXXXXX")
 VU=${OV_USER:-nobody}
 chmod 0711 "$W"
 PORT=17753

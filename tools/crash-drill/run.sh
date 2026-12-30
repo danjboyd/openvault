@@ -16,12 +16,12 @@
 # named step of the write path; this drill adds the whole binary, its
 # children and the replication link.
 #   sh tools/crash-drill/run.sh target/release [ROUNDS]
-# Needs sudo or doas.
+# Needs sudo or doas. OV_TMP picks the work folder's parent (default /tmp).
 set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
 ROUNDS=${2:-30}
-W=$(mktemp -d /tmp/ov-crash.XXXXXX)
+W=$(mktemp -d "${OV_TMP:-/tmp}/ov-crash.XXXXXX")
 VU=${OV_USER:-nobody}
 chmod 0711 "$W"
 PORT=17713
