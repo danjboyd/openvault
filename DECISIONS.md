@@ -1688,3 +1688,17 @@ behind its seam until the owner decides otherwise.
   objection; and a dropped connection on `C_VERSION` sends the shipper
   to the old requests for that connection only, since a network failure
   then looks the same as a 0.0.2 collector.
+- **N84. The witness trusts only the signed counter.** The collector
+  holds no key and checks no signatures, yet it chooses which root to
+  name as the newest. It chose by arrival (0.0.1, 0.0.2) or by the
+  entry's own version field, which nothing checks (0.0.3 before this).
+  Anyone able to append to the collector (a node's logger certificate is
+  on that node's disk) could put a copy of an old, genuine root on top,
+  and a node rolled back to it would unseal. Now it ranks roots by the
+  counter inside the signed root, the number the vault checks, and
+  ignores a root entry whose version disagrees with it or whose root
+  doesn't decode. A copied genuine root can only raise the answer; a
+  forged one fails the vault's signature check, so the unseal is
+  refused. Found by an independent review on 12-30; the owner chose to
+  keep it private until the live collector ran the fix (ask 14723),
+  which it did from 12-30 17:33Z. Fixed in 0.0.2's collector too.
