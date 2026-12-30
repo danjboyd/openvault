@@ -108,9 +108,14 @@ write() { # how many
     for i in $(seq 1 "$1"); do printf 'v%s' "$i" | "$NEW/vaultctl" put "app/k$i" >/dev/null; done
 }
 witnessed() { # log, since line: the last unseal passed the witness
-    tail -n "+$2" "$1" | grep -q "witness .*ok\|witness .*has seen no root" \
+    # The keeper's line can reach the log just after the unseal returns.
+    for _ in $(seq 1 20); do
+        tail -n "+$2" "$1" | grep -Eq "witness .*(ok|has seen no root)" && break
+        sleep 0.5
+    done
+    tail -n "+$2" "$1" | grep -Eq "witness .*(ok|has seen no root)" \
         || fail "no witness check in $1 since line $2"
-    if tail -n "+$2" "$1" | grep -q "rolled back\|replaced"; then
+    if tail -n "+$2" "$1" | grep -Eq "rolled back|replaced"; then
         fail "a witness refusal in $1"
     fi
 }
