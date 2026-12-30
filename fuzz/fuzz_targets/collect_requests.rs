@@ -5,7 +5,8 @@
 //!   prefixes, at chain numbers and positions from the input.
 //!
 //! After every request: at most `MAX_CHAINS` chains; the witness is the
-//! highest-counter root across every chain's entries. At the end, a
+//! root with the highest signed counter across every chain's entries,
+//! counting only root entries whose version agrees with it. At the end, a
 //! reopened collector has the same heads and the same witness.
 #![no_main]
 
@@ -23,8 +24,10 @@ fn dir() -> PathBuf {
 }
 
 /// Four logs of 12 entries: log 0; log 1 parts from it at 4; log 2 at 8;
-/// log 3 at 0. Every third entry is a root; counters rise along each log
-/// (a log's own entries get counters from 10 * its number up).
+/// log 3 at 0. Every third entry is a root, a really signed one; counters
+/// rise along each log (a log's own entries get counters from 10 * its
+/// number up). Log 3's roots claim a version 100 above their signed
+/// counter (as an attacker's copy might): they must never be the witness.
 fn logs() -> &'static [Vec<Stored>] {
     static L: OnceLock<Vec<Vec<Stored>>> = OnceLock::new();
     L.get_or_init(|| {
@@ -39,6 +42,21 @@ fn logs() -> &'static [Vec<Stored>] {
             while log.len() < 12 {
                 let i = log.len() as u64;
                 let root = i % 3 == 2;
+                let n64 = n as u64;
+                let (detail, version) = if root {
+                    let signed = vaultd::root::RootBody {
+                        tree_size: i,
+                        merkle_root: [0; 32],
+                        counter: 10 * n64 + i,
+                        timestamp: 1,
+                    }
+                    .sign(key())
+                    .unwrap();
+                    let (d, v) = vaultd::audit::root_detail(&signed);
+                    (d, if n == 3 { v + 100 } else { v })
+                } else {
+                    (Vec::new(), 0)
+                };
                 let e = Entry {
                     seq: h.next_seq,
                     prev: h.prev,
@@ -47,9 +65,9 @@ fn logs() -> &'static [Vec<Stored>] {
                     who: format!("node{n}"),
                     op: if root { OP_ROOT.into() } else { "get".into() },
                     name: None,
-                    version: Some(if root { 10 * n as u64 + i } else { 0 }),
+                    version: Some(version),
                     decision: Decision::Info,
-                    detail: Vec::new(),
+                    detail,
                 };
                 let bytes = e.encode().unwrap();
                 h.append(&bytes).unwrap();
@@ -61,8 +79,16 @@ fn logs() -> &'static [Vec<Stored>] {
     })
 }
 
+fn key() -> &'static crypto::sign::DualSigningKey {
+    static K: OnceLock<crypto::sign::DualSigningKey> = OnceLock::new();
+    K.get_or_init(|| crypto::sign::DualSigningKey::generate().unwrap())
+}
+
+/// A root entry's signed counter, if its version agrees with it.
 fn counter(s: &Stored) -> Option<u64> {
-    Entry::decode(&s.entry).ok().filter(|e| e.op == OP_ROOT).map(|e| e.version.unwrap_or(0))
+    let e = Entry::decode(&s.entry).ok().filter(|e| e.op == OP_ROOT)?;
+    let n = vaultd::root::SignedRoot::decode(&e.detail).ok()?.body.counter;
+    (e.version == Some(n)).then_some(n)
 }
 
 /// The highest root counter in any chain, read back entry by entry.
