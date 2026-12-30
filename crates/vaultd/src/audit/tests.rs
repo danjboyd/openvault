@@ -904,6 +904,35 @@ fn took_over(seed: &[Stored], k: &Keys) -> Vec<Stored> {
     extend(&log, k, 3, 3)
 }
 
+/// The newest root is kept in `audit/witness` too: with the chains moved
+/// aside (the way out of a full collector) the collector still answers
+/// it, not "seen nothing"; a damaged witness file is ignored; and a chain
+/// holding a newer root wins.
+#[test]
+fn the_witness_survives_the_chains_moved_aside() {
+    use collect::{Collector, WITNESS_FILE};
+    let k = keys();
+    let log = extend(&[], &k, 1, 4); // roots 1-4
+    let dir = tmpdir("coll-witness");
+    let adir = dir.join(file::AUDIT_DIR);
+    Collector::open(&dir).unwrap().append(log.clone()).unwrap();
+    let counter = |c: &Collector| c.latest_root().map(counter_of);
+    let aside = dir.join("aside");
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::rename(adir.join(file::LOG_FILE), aside.join("log")).unwrap();
+    assert_eq!(counter(&Collector::open(&dir).unwrap()), Some(4));
+    // A newer root on the fresh chain 0 replaces it, in the file too.
+    let mut c = Collector::open(&dir).unwrap();
+    c.append(extend(&[], &k, 5, 1)).unwrap();
+    drop(c);
+    std::fs::rename(adir.join(file::LOG_FILE), aside.join("log2")).unwrap();
+    assert_eq!(counter(&Collector::open(&dir).unwrap()), Some(5));
+    std::fs::write(adir.join(WITNESS_FILE), b"junk").unwrap();
+    std::fs::remove_file(adir.join(file::LOG_FILE)).unwrap();
+    assert_eq!(counter(&Collector::open(&dir).unwrap()), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The collector after a takeover (N83): the standby's log, seeded from
 /// the primary's at entry 4, then its own roots, becomes a branch; the
 /// newest root across both chains is the witness; it all survives a

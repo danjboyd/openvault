@@ -1681,4 +1681,10 @@ behind its seam until the owner decides otherwise.
   restart (earlier code kept the later arrival, which a restart could
   change); and a branch refused because 8 chains exist is answered
   `E_FULL`, which the shipper reports as "collector is full", not as a
-  broken chain.
+  broken chain. Settled 12-30 after an independent review: the newest
+  root is also written to `audit/witness` and read at open (a chain's
+  copy wins a tie), so moving the chains aside to empty a full collector
+  doesn't reset the witness to "seen nothing", which a vault takes as no
+  objection; and a dropped connection on `C_VERSION` sends the shipper
+  to the old requests for that connection only, since a network failure
+  then looks the same as a 0.0.2 collector.

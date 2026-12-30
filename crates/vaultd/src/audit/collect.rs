@@ -103,7 +103,8 @@ impl core::fmt::Display for CollectError {
             Self::Full => write!(
                 f,
                 "collector is full ({MAX_CHAINS} chains) and can't keep this log: \
-                 move its audit/ aside and restart it (standby runbook)"
+                 move its audit/log files aside, keeping audit/witness, and restart it \
+                 (standby runbook)"
             ),
             Self::Channel(e) => write!(f, "collector channel: {e}"),
         }
@@ -137,6 +138,12 @@ fn root_counter(s: &Stored) -> Option<u64> {
         .map(|e| e.version.unwrap_or(0))
 }
 
+/// The newest root seen, kept apart from the chains (`audit/witness`):
+/// moving the chains aside (a full collector, the standby runbook) then
+/// leaves the witness where it was, rather than at "seen nothing", which
+/// a vault takes as no objection to unseal.
+pub const WITNESS_FILE: &str = "witness";
+
 fn branch_name(k: usize) -> String {
     format!("{}.{k}", super::file::LOG_FILE)
 }
@@ -158,6 +165,15 @@ impl Collector {
             latest_root: None,
         };
         let adir = dir.join(super::file::AUDIT_DIR);
+        // The kept witness first, as if from a chain after every other:
+        // a chain's copy of the same root wins the tie. A file that
+        // doesn't hold a root is ignored (the chains still count).
+        if let Ok(Some((s, _))) = std::fs::read(adir.join(WITNESS_FILE))
+            .map_err(drop)
+            .and_then(|b| Stored::decode_prefix(&b).map_err(drop))
+        {
+            c.saw(usize::MAX, s);
+        }
         for k in 1..MAX_CHAINS {
             let _ = std::fs::remove_file(adir.join(format!("{}.tmp", branch_name(k))));
         }
@@ -178,7 +194,23 @@ impl Collector {
                 }
             }
         }
+        c.keep_witness();
         Ok(c)
+    }
+
+    /// Write the newest root to [`WITNESS_FILE`]. A failure is reported
+    /// and not fatal: the chains still hold the root.
+    fn keep_witness(&self) {
+        let Some((_, _, s)) = &self.latest_root else {
+            return;
+        };
+        let adir = self.dir.join(super::file::AUDIT_DIR);
+        let r = s.encode().map_err(|e| e.to_string()).and_then(|b| {
+            crate::store::fsutil::replace(&adir, WITNESS_FILE, &b).map_err(|e| e.to_string())
+        });
+        if let Err(e) = r {
+            eprintln!("vault-collect: {WITNESS_FILE}: {e}");
+        }
     }
 
     fn chain(&mut self, i: usize) -> Result<&mut AuditFile, FileError> {
@@ -190,7 +222,7 @@ impl Collector {
     /// kept the last); across chains, the lower chain's, so the answer is
     /// the same whichever arrived first and after a restart (which reads
     /// chain 0 first).
-    fn saw(&mut self, i: usize, s: Stored) {
+    fn saw(&mut self, i: usize, s: Stored) -> bool {
         if let Some(n) = root_counter(&s)
             && self
                 .latest_root
@@ -198,7 +230,9 @@ impl Collector {
                 .is_none_or(|&(m, j, _)| n > m || (n == m && i <= j))
         {
             self.latest_root = Some((n, i, s));
+            return true;
         }
+        false
     }
 
     /// What the next entry of chain 0 must carry.
@@ -242,11 +276,19 @@ impl Collector {
     }
 
     fn append_to(&mut self, i: usize, batch: Vec<Stored>) -> Result<(), FileError> {
+        let mut newer = false;
+        let mut r = Ok(());
         for s in batch {
-            self.chain(i)?.append(&s)?;
-            self.saw(i, s);
+            if let Err(e) = self.chain(i)?.append(&s) {
+                r = Err(e);
+                break;
+            }
+            newer |= self.saw(i, s);
         }
-        Ok(())
+        if newer {
+            self.keep_witness();
+        }
+        r
     }
 
     /// Append `batch` to chain `i`, whose end `from` must be.
@@ -305,8 +347,12 @@ impl Collector {
         match made {
             Ok(f) => {
                 self.chains.push(f);
+                let mut newer = false;
                 for s in batch {
-                    self.saw(k, s);
+                    newer |= self.saw(k, s);
+                }
+                if newer {
+                    self.keep_witness();
                 }
                 Ok(k)
             }

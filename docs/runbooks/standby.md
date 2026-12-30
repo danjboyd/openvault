@@ -151,9 +151,20 @@ chain, so a rolled-back node still finds the newer root. Each chain is
 an ordinary log: `vaultctl audit check` reads `audit/log.1` like
 `audit/log`. The collector keeps at most 8 chains; each re-seeded
 standby adds one. When it is full, shipping from a new standby is
-refused (`unreachable`, "collector is full (8 chains)"): stop the
-collector, move `audit/` aside as above (keep it: it is the history),
-and start it again; every node ships its whole log within a minute.
+refused (`unreachable`, "collector is full (8 chains)"). Move the
+chains aside but leave `audit/witness`, the newest root the collector
+has seen: without it the collector would answer "seen nothing" and stop
+guarding against a rollback until the nodes ship again.
+
+```sh
+rcctl stop vault_collect
+d=/var/openvault-collect-chains-$(date +%F); mkdir -m 700 $d
+mv /var/openvault-collect/audit/log /var/openvault-collect/audit/log.* $d/
+rcctl start vault_collect      # "0 entries"; it still answers the kept root
+```
+
+Keep `$d`: it is the history, and `vaultctl audit check` reads each file
+in it. Every node ships its whole log within a minute.
 With a 0.0.2 collector, or a 0.0.2 vault, the steps above still apply,
 and a standby's state is `ahead`.
 
