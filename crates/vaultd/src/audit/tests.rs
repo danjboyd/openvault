@@ -1426,3 +1426,42 @@ fn the_collector_killed_while_making_a_branch_leaves_no_half_branch() {
         std::fs::remove_dir_all(base).unwrap();
     }
 }
+
+/// The witness keeps the root with the highest counter inside the signed
+/// root (what the keeper checks), not the last to arrive nor the entry's
+/// unchecked version: a client with a logger key that appends an old
+/// genuine root, under its own version or a huge one, doesn't change the
+/// answer, before or after a reopen.
+#[test]
+fn an_old_root_appended_later_is_not_the_witness() {
+    use collect::Collector;
+    let k = keys();
+    let (mut log, mut h) = (Vec::new(), Head::EMPTY);
+    for c in 1..=4 {
+        let e = root_entry(&h, &k, c);
+        push(&mut log, &mut h, &k, &e, true);
+    }
+    let old = Entry::decode(&log[1].entry).unwrap(); // root 2
+    for version in [2, u64::MAX] {
+        let e = Entry {
+            version: Some(version),
+            detail: old.detail.clone(),
+            ..root_entry(&h, &k, 2)
+        };
+        push(&mut log, &mut h, &k, &e, false);
+    }
+    let dir = tmpdir("coll-old-root");
+    let mut c = Collector::open(&dir).unwrap();
+    c.append(log).unwrap();
+    let counter = |c: &Collector| {
+        let e = Entry::decode(&c.latest_root().unwrap().entry).unwrap();
+        crate::root::SignedRoot::decode(&e.detail)
+            .unwrap()
+            .body
+            .counter
+    };
+    assert_eq!(counter(&c), 4);
+    drop(c);
+    assert_eq!(counter(&Collector::open(&dir).unwrap()), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+}
