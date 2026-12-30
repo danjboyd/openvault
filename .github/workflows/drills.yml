@@ -81,6 +81,8 @@ jobs:
         run: sh tools/takeover-collector/run.sh target/release ../old-0.0.2/target/release
       - name: 0.0.2's vaults, this tree's collector
         run: sh tools/takeover-collector/run.sh ../old-0.0.2/target/release target/release
+      - name: The collector across the upgrade from 0.0.2, and back
+        run: sh tools/collector-upgrade/run.sh ../old-0.0.2/target/release target/release
   tpm-drills:
     # TPM enrollment, credential activation, renewal and the suspend after a
     # PCR change, on swtpm: the paths the unit tests can't reach.
