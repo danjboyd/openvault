@@ -178,6 +178,24 @@ pub fn lock_all_memory() -> Result<(), Error> {
     Ok(())
 }
 
+/// This process's data-size limit (`RLIMIT_DATA`, soft) in bytes, or
+/// `None` when it is unlimited or can't be read. Pledge's `stdio` and the
+/// seccomp filter (a `prlimit64` that sets nothing) both allow it.
+#[cfg(unix)]
+#[must_use]
+pub fn data_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid rlimit the kernel writes into.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_DATA, &raw mut lim) };
+    if rc != 0 || lim.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    Some(lim.rlim_cur)
+}
+
 /// This process's effective user ID.
 #[cfg(unix)]
 #[must_use]
@@ -764,6 +782,24 @@ pub fn take_fd(fd: i32) -> Result<std::os::fd::OwnedFd, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The data limit as the shell's `ulimit -d` gives it (KiB, soft),
+    /// so the units agree on every system (run under a low `ulimit -d`
+    /// to see a real number).
+    #[test]
+    #[cfg(unix)]
+    fn data_limit_agrees_with_the_shell() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", "ulimit -d"])
+            .output()
+            .unwrap();
+        let shell = String::from_utf8(out.stdout).unwrap();
+        let want = match shell.trim() {
+            "unlimited" => None,
+            k => Some(k.parse::<u64>().unwrap() * 1024),
+        };
+        assert_eq!(data_limit(), want, "ulimit -d says {shell:?}");
+    }
 
     #[test]
     #[cfg(unix)]

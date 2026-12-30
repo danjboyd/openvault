@@ -30,7 +30,7 @@ jobs:
         run: sh tools/damage-drill/run.sh target/release
       - name: Failover seen from a host (cache, repoint by name, same enrollment)
         run: sh tools/failover-agent/run.sh target/release
-      - name: The collector after a takeover (diverges, fresh copy, ships again)
+      - name: The collector after a takeover (0.0.3 ships on to the standby's chain, no step)
         run: sh tools/takeover-collector/run.sh target/release
       - name: Crash drill (vaultd killed mid-write, 30 times)
         run: sh tools/crash-drill/run.sh target/release 30
@@ -59,6 +59,30 @@ jobs:
         run: sh tools/upgrade-drill/run.sh ../old-0.0.1/target/release target/release
       - name: Disk drill (a 0.0.1 vault on a full, then read-only, disk)
         run: sh tools/disk-drill/run.sh ../old-0.0.1/target/release target/release
+  mixed-collector:
+    # The collector after a takeover with mixed versions (N83): 0.0.2
+    # (7c5940a) vaults with this tree's collector, and the other way round.
+    # Both take 0.0.2's path: the runbook step, then shipping again.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build this tree's vaultd, vaultctl and vault-collect
+        run: cargo build --locked --release --bin vaultd --bin vaultctl --bin vault-collect
+      - name: Build 0.0.2's vaultd, vaultctl and vault-collect
+        run: |
+          git worktree add ../old-0.0.2 7c5940a
+          cd ../old-0.0.2 && cargo build --locked --release --bin vaultd --bin vaultctl --bin vault-collect
+      - name: This tree's vaults, 0.0.2's collector
+        run: sh tools/takeover-collector/run.sh target/release ../old-0.0.2/target/release
+      - name: 0.0.2's vaults, this tree's collector
+        run: sh tools/takeover-collector/run.sh ../old-0.0.2/target/release target/release
+      - name: The collector across the upgrade from 0.0.2, and back
+        run: sh tools/collector-upgrade/run.sh ../old-0.0.2/target/release target/release
   tpm-drills:
     # TPM enrollment, credential activation, renewal and the suspend after a
     # PCR change, on swtpm: the paths the unit tests can't reach.

@@ -2,18 +2,24 @@
 # The audit collector after a standby takeover (docs/collector-after-
 # takeover.md; docs/runbooks/standby.md, "The collector after a
 # takeover"). A primary and a standby both run with -L to the collector;
-# the primary dies; two admins promote the standby. Its shipper then
+# the primary dies; two admins promote the standby. From 0.0.3 (N83) the
+# collector keeps the standby's log as a branch, audit/log.1, from the
+# start, and the new primary goes on shipping there: nothing else is
+# needed. The rest of this note is 0.0.2. Its shipper then
 # finds the collector's chain differs from its own log (they part where
 # the standby was seeded) and stops sending. The runbook's step: check
 # the new primary's counter is at or past the collector's last root, stop
 # the collector, move its copy aside, start it again empty. The new
 # primary's next retry ships its whole log; later writes follow, and the
 # copy verifies. The old copy stays readable as the old history.
-#   sh tools/takeover-collector/run.sh target/release
+#   sh tools/takeover-collector/run.sh target/release [collector-dir]
+# collector-dir: where vault-collect comes from, if not target/release
+# (a 0.0.2 collector with 0.0.3 vaults, or the other way round).
 # Needs root (doas or sudo) for memory locking. SMOKE_DEV=1 adds -D.
 set -eu
 B=${1:?target/release dir}
 B=$(cd "$B" && pwd)
+CB=$(cd "${2:-$B}" && pwd)
 W=$(mktemp -d /tmp/ov-tocoll.XXXXXX)
 VU=${OV_USER:-nobody}
 chmod 0711 "$W"
@@ -54,7 +60,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_collector() {
-    $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU $DEV >> $W/collect.log 2>&1 < /dev/null &"
+    $SUDO sh -c "nohup $CB/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU $DEV >> $W/collect.log 2>&1 < /dev/null &"
     sleep 1
 }
 start_primary() {
@@ -76,6 +82,14 @@ audit_check() { # copy of a log; prints vaultctl's line
 }
 last_root() { sed -n 's/.*last root \([0-9]*\).*/\1/p'; }
 counter() { "$B/vaultctl" status | sed -n 's/.*counter=\([0-9]*\).*/\1/p'; }
+# 0.0.3 on: the shipper's state in DATADIR/audit/ship-state (root-metrics
+# exports it). Checked when the vault writes it.
+ship_state() { $SUDO cat "$W/$1/audit/ship-state" 2>/dev/null | cut -d' ' -f1; }
+want_state() { # data dir, state
+    [ -n "$STATES" ] || return 0
+    for _ in $(seq 1 90); do [ "$(ship_state "$1")" = "$2" ] && return 0; sleep 1; done
+    fail "$1: ship-state is '$(ship_state "$1")', want $2"
+}
 wait_root() { # copy, counter: wait until the copy's last root reaches it
     for _ in $(seq 1 40); do
         r=$(audit_check "$1" 2>/dev/null | last_root)
@@ -108,6 +122,24 @@ for i in 1 2 3 4 5; do printf 'v%s' $i | "$B/vaultctl" put app/k$i >/dev/null; d
 c=$(counter)
 wait_root coll/audit/log "$c" || fail "the collector didn't reach the primary's counter $c"
 echo "   the collector holds the primary's log through root $c"
+STATES=; [ -n "$($SUDO ls "$W/data/audit/ship-state" 2>/dev/null)" ] && STATES=1
+# 0.0.3 on (N83): the standby's log (the seed, then its own replication
+# entries) parts from the primary's, and the collector keeps it as a
+# branch, audit/log.1. 0.0.2: the standby can't ship ("ahead").
+branched() { $SUDO test -f coll/audit/log.1; }
+for _ in $(seq 1 20); do branched && break; sleep 1; done
+if [ -n "$STATES" ]; then
+    want_state data current
+    if branched; then
+        want_state sdata current
+        echo "   ship-state: both current; the standby's own entries are the collector's chain 1"
+    else
+        want_state sdata ahead
+        echo "   ship-state: primary current, standby ahead (a 0.0.2 collector)"
+    fi
+else
+    echo "   (this vaultd writes no ship-state: state checks skipped)"
+fi
 
 echo "== the primary dies; two admins promote the standby"
 $SUDO pkill -KILL -f "vaultd (serve|role [a-z]+) -d $W/data( |\$)" || true
@@ -120,16 +152,37 @@ printf 'after' | "$B/vaultctl" put app/after >/dev/null
 nc=$(counter)
 echo "   promoted; a write after the takeover, counter $nc"
 
-echo "== the new primary's shipper finds a different chain and stops (it retries every 60 s)"
+echo "== after the takeover: 0.0.3 ships on to the standby's chain; 0.0.2 stops"
 # As a standby it already said "collector holds N entries, this log M"
 # (it writes no entries of its own, N80); what counts is after promotion.
+# 0.0.3 on (N83): the new primary goes on shipping to its chain at the
+# collector, with no step. 0.0.2: the shipper stops (it retries every
+# 60 s) until the runbook step gives the collector a fresh copy.
 after_promote() { sed -n '/promoted to primary/,$p' standby.log | grep "rolled back or replaced"; }
+if branched; then
+    wait_root coll/audit/log.1 "$nc" || fail "the branch didn't reach the new primary's counter $nc"
+    printf 'later' | "$B/vaultctl" put app/later >/dev/null
+    lc=$(counter)
+    wait_root coll/audit/log.1 "$lc" || fail "a later write ($lc) didn't reach the branch"
+    audit_check coll/audit/log.1
+    echo "   its chain verifies and follows the new primary (root $lc), with no step"
+    audit_check coll/audit/log | grep -q "last root $c" \
+        || fail "chain 0 changed: $(audit_check coll/audit/log)"
+    echo "   chain 0 is still the old primary's history, through root $c"
+    want_state sdata current
+    [ -z "$STATES" ] || echo "   ship-state: current"
+    echo "takeover-collector: PASS"
+    exit 0
+fi
 for _ in $(seq 1 90); do after_promote >/dev/null && break; sleep 1; done
 after_promote >/dev/null || fail "no divergence reported in the new primary's log after promotion"
+echo "   (a 0.0.2 vault or collector: the shipper stops at the different chain)"
 after_promote | tail -1
 r=$(audit_check coll/audit/log | last_root)
 [ "$r" -lt "$nc" ] || fail "the collector's last root $r already covers the new primary's $nc"
 echo "   the collector stays at root $r; the new primary is at $nc"
+want_state sdata diverged
+[ -z "$STATES" ] || echo "   ship-state: diverged"
 
 echo "== the runbook step: counter check, then a fresh collector copy"
 old=$(audit_check coll/audit/log | last_root)
@@ -148,6 +201,8 @@ lc=$(counter)
 wait_root coll/audit/log "$lc" || fail "a later write ($lc) didn't reach the collector"
 audit_check coll/audit/log
 echo "   the fresh copy verifies and follows the new primary (root $lc)"
+want_state sdata current
+[ -z "$STATES" ] || echo "   ship-state: current again"
 audit_check coll-audit-before-takeover/log | grep -q "last root $old" \
     || fail "the old copy no longer reads as the old history"
 echo "   the old copy still verifies, through root $old"

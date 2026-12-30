@@ -347,6 +347,7 @@ fn collector_chains_and_witnesses_the_latest_root() {
 
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
 fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     use collect::Collector;
     use ship::{SharedLog, ShipError};
@@ -362,37 +363,53 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     let coll = Arc::new(Mutex::new(Collector::open(&cdir).unwrap()));
 
     // One shipper run against the shared collector until `until` holds
-    // (given the collector's entry count and the number of reports);
-    // returns what it reported.
-    let ship_until = |log: Arc<SharedLog>, until: &dyn Fn(u64, usize) -> bool| -> Vec<String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let reports = Arc::new(Mutex::new(Vec::new()));
-        let (c2, s2, r2) = (coll.clone(), stop.clone(), reports.clone());
-        let t = std::thread::spawn(move || {
-            let connect = || {
-                let (a, b) = UnixStream::pair()?;
-                let c3 = c2.clone();
-                std::thread::spawn(move || {
-                    let _ = collect::serve(&c3, &mut crate::ipc::Channel::new(b));
-                });
-                Ok(a)
-            };
-            let report = |e: &ShipError| r2.lock().unwrap().push(e.to_string());
-            ship::run(&log, connect, report, Duration::from_millis(50), &s2);
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !until(
-            coll.lock().unwrap().head().next_seq,
-            reports.lock().unwrap().len(),
-        ) && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        stop.store(true, Ordering::Relaxed);
-        t.join().unwrap();
-        reports.lock().unwrap().clone()
-    };
+    // (given the collector's entry count, across its chains, and the
+    // number of reports);
+    // returns what it reported and the state it left in its state file.
+    let sdir = tmpdir("ship-state");
+    // The other logs this test makes, removed at the end.
+    let odir = tmpdir("ship-x");
+    std::fs::create_dir(odir.join("s")).unwrap();
+    std::fs::create_dir(odir.join("o")).unwrap();
+    let ship_until =
+        |log: Arc<SharedLog>, until: &dyn Fn(u64, usize) -> bool| -> (Vec<String>, String) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let (c2, s2, r2) = (coll.clone(), stop.clone(), reports.clone());
+            let _ = std::fs::remove_file(sdir.join(ship::STATE_FILE));
+            let st2 = ship::ShipStatus::new(Some(sdir.clone()));
+            let t = std::thread::spawn(move || {
+                let connect = || {
+                    let (a, b) = UnixStream::pair()?;
+                    let c3 = c2.clone();
+                    std::thread::spawn(move || {
+                        let _ = collect::serve(&c3, &mut crate::ipc::Channel::new(b));
+                    });
+                    Ok(a)
+                };
+                let report = |e: &ShipError| r2.lock().unwrap().push(e.to_string());
+                ship::run(&log, connect, report, Duration::from_millis(50), &s2, &st2);
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !until(
+                coll.lock()
+                    .unwrap()
+                    .heads()
+                    .iter()
+                    .map(|h| h.next_seq)
+                    .sum::<u64>(),
+                reports.lock().unwrap().len(),
+            ) && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Relaxed);
+            t.join().unwrap();
+            let state = std::fs::read_to_string(sdir.join(ship::STATE_FILE)).unwrap_or_default();
+            let word = state.split_whitespace().next().unwrap_or("").to_owned();
+            (reports.lock().unwrap().clone(), word)
+        };
 
     // Catch up with what was written before the collector was reachable,
     // then follow new entries as they are written.
@@ -407,31 +424,34 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
             v2.append(s).unwrap();
         }
     });
-    let r = ship_until(vault.clone(), &|n, _| n == 4);
+    let (r, st) = ship_until(vault.clone(), &|n, _| n == 4);
     writer.join().unwrap();
     assert!(r.is_empty(), "{r:?}");
+    assert_eq!(st, "current");
     assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
 
     // Shipper down while an entry is written; restarted, it resumes from
     // the collector's head: nothing resent, nothing missed.
     vault.append(&entries[4]).unwrap();
-    let r = ship_until(vault.clone(), &|n, _| n == 5);
+    let (r, st) = ship_until(vault.clone(), &|n, _| n == 5);
     assert!(r.is_empty(), "{r:?}");
+    assert_eq!(st, "current");
     assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
     assert_eq!(coll.lock().unwrap().latest_root(), Some(&entries[3]));
 
     // A vault whose log is shorter (rolled back) or different: reported,
     // and the collector is left as it was.
     let short = Arc::new(SharedLog::new(
-        file::AuditFile::open(&tmpdir("ship-s")).unwrap(),
+        file::AuditFile::open(&odir.join("s")).unwrap(),
     ));
     for s in &entries[..3] {
         short.append(s).unwrap();
     }
-    let r = ship_until(short, &|_, r| r > 0);
+    let (r, st) = ship_until(short, &|_, r| r > 0);
     assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
+    assert_eq!(st, "ahead");
     let other = Arc::new(SharedLog::new(
-        file::AuditFile::open(&tmpdir("ship-o")).unwrap(),
+        file::AuditFile::open(&odir.join("o")).unwrap(),
     ));
     for s in &sample(&keys()) {
         other.append(s).unwrap();
@@ -450,11 +470,19 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
             l.remove(0)
         })
         .unwrap();
-    let r = ship_until(other, &|_, r| r > 0);
-    assert!(r.iter().any(|m| m.contains("differs")), "{r:?}");
-    assert_eq!(coll.lock().unwrap().head(), vault.head().unwrap());
+    // A log that parts from the collector's (a standby that took over):
+    // shipped as a branch; chain 0 is left as it was.
+    let other_head = other.head().unwrap();
+    let want = 5 + other_head.next_seq;
+    let (r, st) = ship_until(other, &|n, _| n == want);
+    assert!(r.is_empty(), "{r:?}");
+    assert_eq!(st, "current");
+    let heads = coll.lock().unwrap().heads();
+    assert_eq!(heads, vec![vault.head().unwrap(), other_head]);
     std::fs::remove_dir_all(vdir).unwrap();
     std::fs::remove_dir_all(cdir).unwrap();
+    std::fs::remove_dir_all(sdir).unwrap();
+    std::fs::remove_dir_all(odir).unwrap();
 }
 
 /// The keeper's witness question, through the logger: every kind of
@@ -838,6 +866,564 @@ fn roots_committed_without_this_log_are_noted_before_the_next_root() {
         assert_eq!(rep.elsewhere, last_missing - logged);
         assert!(!ops.contains(&recorder::OP_ROOT_UNLOGGED));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A log of `n` roots after `prefix`: root counters run on from the
+/// prefix's last root (`first`), one `get` after each.
+fn extend(prefix: &[Stored], k: &Keys, first: u64, n: u64) -> Vec<Stored> {
+    let mut log = prefix.to_vec();
+    let mut h = Head::EMPTY;
+    for s in &log {
+        h.append(&s.entry).unwrap();
+    }
+    for c in first..first + n {
+        let e = root_entry(&h, k, c);
+        push(&mut log, &mut h, k, &e, true);
+        let e = entry(&h, "get");
+        push(&mut log, &mut h, k, &e, true);
+    }
+    log
+}
+
+fn counter_of(s: &Stored) -> u64 {
+    Entry::decode(&s.entry).unwrap().version.unwrap()
+}
+
+/// The standby's log after it took over: the seed, an entry of its own
+/// (so it parts from the primary's there), then roots on from 3 (the
+/// primary's next) to 5.
+fn took_over(seed: &[Stored], k: &Keys) -> Vec<Stored> {
+    let mut log = seed.to_vec();
+    let mut h = Head::EMPTY;
+    for s in &log {
+        h.append(&s.entry).unwrap();
+    }
+    let e = entry(&h, "promote");
+    push(&mut log, &mut h, k, &e, true);
+    extend(&log, k, 3, 3)
+}
+
+/// The witness ranks roots by the counter inside the signed root, which
+/// is what the keeper checks, not by the entry's version (unchecked): a
+/// client with a logger key that branches in an old genuine root with a
+/// huge version, or a junk root entry, doesn't change the answer, and
+/// neither survives a reopen as the answer.
+#[test]
+fn a_root_entry_with_a_false_version_is_not_the_witness() {
+    use collect::Collector;
+    let k = keys();
+    let primary = extend(&[], &k, 1, 4); // roots 1-4
+    let dir = tmpdir("coll-false-version");
+    let mut c = Collector::open(&dir).unwrap();
+    c.append(primary.clone()).unwrap();
+    assert_eq!(counter_of(c.latest_root().unwrap()), 4);
+    let old = Entry::decode(&primary[2].entry).unwrap(); // root 2
+    assert_eq!(old.version, Some(2));
+    let forge = |detail: Vec<u8>| {
+        let (mut log, mut h) = (Vec::new(), Head::EMPTY);
+        let e = Entry {
+            op: OP_ROOT.to_owned(),
+            name: None,
+            version: Some(u64::MAX),
+            decision: Decision::Info,
+            detail,
+            who: "vaultd".to_owned(),
+            ..entry(&h, OP_ROOT)
+        };
+        push(&mut log, &mut h, &k, &e, false);
+        log
+    };
+    c.branch(0, 0, forge(old.detail.clone())).unwrap();
+    c.branch(0, 0, forge(b"not a root".to_vec())).unwrap();
+    assert_eq!(c.heads().len(), 3);
+    let root = |c: &Collector| {
+        let e = Entry::decode(&c.latest_root().unwrap().entry).unwrap();
+        crate::root::SignedRoot::decode(&e.detail)
+            .unwrap()
+            .body
+            .counter
+    };
+    assert_eq!(root(&c), 4);
+    drop(c);
+    assert_eq!(root(&Collector::open(&dir).unwrap()), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The newest root is kept in `audit/witness` too: with the chains moved
+/// aside (the way out of a full collector) the collector still answers
+/// it, not "seen nothing"; a damaged witness file is ignored; and a chain
+/// holding a newer root wins.
+#[test]
+fn the_witness_survives_the_chains_moved_aside() {
+    use collect::{Collector, WITNESS_FILE};
+    let k = keys();
+    let log = extend(&[], &k, 1, 4); // roots 1-4
+    let dir = tmpdir("coll-witness");
+    let adir = dir.join(file::AUDIT_DIR);
+    Collector::open(&dir).unwrap().append(log.clone()).unwrap();
+    let counter = |c: &Collector| c.latest_root().map(counter_of);
+    let aside = dir.join("aside");
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::rename(adir.join(file::LOG_FILE), aside.join("log")).unwrap();
+    assert_eq!(counter(&Collector::open(&dir).unwrap()), Some(4));
+    // A newer root on the fresh chain 0 replaces it, in the file too.
+    let mut c = Collector::open(&dir).unwrap();
+    c.append(extend(&[], &k, 5, 1)).unwrap();
+    drop(c);
+    std::fs::rename(adir.join(file::LOG_FILE), aside.join("log2")).unwrap();
+    assert_eq!(counter(&Collector::open(&dir).unwrap()), Some(5));
+    std::fs::write(adir.join(WITNESS_FILE), b"junk").unwrap();
+    std::fs::remove_file(adir.join(file::LOG_FILE)).unwrap();
+    assert_eq!(counter(&Collector::open(&dir).unwrap()), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The collector after a takeover (N83): the standby's log, seeded from
+/// the primary's at entry 4, then its own roots, becomes a branch; the
+/// newest root across both chains is the witness; it all survives a
+/// reopen; and a branch can't be made by an entry that doesn't differ.
+#[test]
+fn collector_keeps_a_branch_after_a_takeover() {
+    use collect::{Collector, MAX_CHAINS};
+    let k = keys();
+    let seed = extend(&[], &k, 1, 2); // 4 entries, roots 1-2
+    let primary = extend(&seed, &k, 3, 2); // roots 3-4, 8 entries
+    let standby = took_over(&seed, &k); // 11 entries, roots 3-5
+    let dir = tmpdir("coll-branch");
+    let mut c = Collector::open(&dir).unwrap();
+    c.append_at(0, 0, primary.clone()).unwrap();
+    assert_eq!(counter_of(c.latest_root().unwrap()), 4);
+
+    // The same entry at the fork point isn't a fork; an append that
+    // isn't at the end is refused, never made a branch.
+    assert!(matches!(
+        c.branch(0, 4, primary[4..].to_vec()),
+        Err(file::FileError::Refused(_))
+    ));
+    assert!(matches!(
+        c.append_at(0, 4, standby[4..6].to_vec()),
+        Err(file::FileError::Refused(_))
+    ));
+    assert_eq!(c.heads().len(), 1);
+
+    assert_eq!(c.branch(0, 4, standby[4..6].to_vec()).unwrap(), 1);
+    c.append_at(1, 6, standby[6..].to_vec()).unwrap();
+    let mut h = Head::EMPTY;
+    for s in &standby {
+        h.append(&s.entry).unwrap();
+    }
+    let mut p = Head::EMPTY;
+    for s in &primary {
+        p.append(&s.entry).unwrap();
+    }
+    assert_eq!(c.heads(), vec![p, h]);
+    assert_eq!(counter_of(c.latest_root().unwrap()), 5);
+    assert_eq!(c.entry_hash(1, 3).unwrap(), c.entry_hash(0, 3).unwrap());
+    assert_ne!(c.entry_hash(1, 4).unwrap(), c.entry_hash(0, 4).unwrap());
+    assert_eq!(c.entry_hash(1, 11).unwrap(), None);
+    drop(c);
+
+    // A branch is an ordinary log file: it verifies on its own.
+    let (rep, torn) = verify_file(
+        &std::fs::read(dir.join("audit").join("log.1")).unwrap(),
+        k.audit.public(),
+        k.root.public(),
+    )
+    .unwrap();
+    assert!(!torn);
+    assert_eq!((rep.entries, rep.last_root), (11, Some(5)));
+
+    // Reopened: both chains, the same witness; a half-made branch from a
+    // crash is gone.
+    std::fs::write(dir.join("audit").join("log.2.tmp"), b"half").unwrap();
+    let mut c = Collector::open(&dir).unwrap();
+    assert_eq!(c.heads(), vec![p, h]);
+    assert_eq!(counter_of(c.latest_root().unwrap()), 5);
+    assert!(!dir.join("audit").join("log.2.tmp").exists());
+
+    // At most MAX_CHAINS: each fork from entry 0 is a new chain, then no
+    // more.
+    for n in 2..MAX_CHAINS {
+        let other = extend(&[], &keys(), 1, 1);
+        assert_eq!(c.branch(0, 0, other).unwrap(), n);
+    }
+    assert!(matches!(
+        c.branch(0, 0, extend(&[], &keys(), 1, 1)),
+        Err(file::FileError::Refused(_))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The shipper on a collector with chains, end to end over the
+/// protocol: the primary ships; the standby (ahead: a prefix) writes
+/// nothing; after it takes over it ships as a branch; and against a
+/// 0.0.2 collector (which drops a connection on `C_VERSION`) it ships to
+/// the one chain as before; one dropped `C_VERSION` on a collector with
+/// chains doesn't leave it in 0.0.2 mode.
+#[cfg(unix)]
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one shipper harness, one case after another"
+)]
+fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
+    use collect::Collector;
+    use ship::{SharedLog, ShipError};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let k = keys();
+    let seed = extend(&[], &k, 1, 2);
+    let primary = extend(&seed, &k, 3, 2);
+    let standby = took_over(&seed, &k);
+    // Every directory under one, removed at the end.
+    let base = tmpdir("ship-b");
+    let sub = |name: &str| {
+        let d = base.join(name);
+        std::fs::create_dir(&d).unwrap();
+        d
+    };
+    let shared = |entries: &[Stored], name: &str| {
+        let l = Arc::new(SharedLog::new(file::AuditFile::open(&sub(name)).unwrap()));
+        for s in entries {
+            l.append(s).unwrap();
+        }
+        l
+    };
+    let total = |c: &Mutex<Collector>| -> (usize, u64) {
+        let g = c.lock().unwrap();
+        (g.heads().len(), g.heads().iter().map(|h| h.next_seq).sum())
+    };
+    // Ship `log` to `coll` until `done` or 10 s; the first `old`
+    // connections that ask `C_VERSION` are dropped, as 0.0.2 does
+    // (`usize::MAX`: a 0.0.2 collector; 1: one network failure).
+    let ship_until = |log: Arc<SharedLog>,
+                      coll: &Arc<Mutex<Collector>>,
+                      old: usize,
+                      done: &dyn Fn((usize, u64), usize) -> bool|
+     -> Vec<String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let (c2, s2, r2) = (coll.clone(), stop.clone(), reports.clone());
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = std::thread::spawn(move || {
+            let connect = || {
+                let (a, b) = UnixStream::pair()?;
+                let c3 = c2.clone();
+                let d3 = dropped.clone();
+                std::thread::spawn(move || {
+                    let mut ch = crate::ipc::Channel::new(b);
+                    while let Ok(Some((op, body))) = ch.recv() {
+                        if op >= collect::C_VERSION
+                            && d3
+                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                    (n < old).then(|| n.saturating_add(1))
+                                })
+                                .is_ok()
+                        {
+                            return; // 0.0.2: unknown op, connection dropped
+                        }
+                        let Ok((code, reply)) = c3.lock().unwrap().handle(op, &body) else {
+                            return;
+                        };
+                        if ch.send(code, &reply).is_err() {
+                            return;
+                        }
+                    }
+                });
+                Ok(a)
+            };
+            let report = |e: &ShipError| r2.lock().unwrap().push(e.to_string());
+            ship::run(
+                &log,
+                connect,
+                report,
+                Duration::from_millis(50),
+                &s2,
+                &ship::ShipStatus::default(),
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(total(coll), reports.lock().unwrap().len()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        reports.lock().unwrap().clone()
+    };
+
+    let coll = Arc::new(Mutex::new(Collector::open(&sub("c")).unwrap()));
+    let r = ship_until(shared(&primary, "ship-b-p"), &coll, 0, &|t, _| t == (1, 8));
+    assert!(r.is_empty(), "{r:?}");
+    // The standby before it takes over: its seed is a prefix.
+    let r = ship_until(shared(&seed, "ship-b-s0"), &coll, 0, &|_, r| r > 0);
+    assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
+    assert_eq!(total(&coll), (1, 8));
+    // After: a branch from entry 4, then caught up.
+    let r = ship_until(shared(&standby, "ship-b-s"), &coll, 0, &|t, _| t == (2, 19));
+    assert!(r.is_empty(), "{r:?}");
+    assert_eq!(counter_of(coll.lock().unwrap().latest_root().unwrap()), 5);
+    // The old primary, back from a rollback to its seed point: a prefix of
+    // both chains, so it writes nothing.
+    let r = ship_until(shared(&seed, "ship-b-r"), &coll, 0, &|_, r| r > 0);
+    assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
+    assert_eq!(total(&coll), (2, 19));
+
+    // A 0.0.2 collector: shipped to its one chain, said once.
+    let old = Arc::new(Mutex::new(Collector::open(&sub("o")).unwrap()));
+    let r = ship_until(shared(&primary, "ship-b-po"), &old, usize::MAX, &|t, _| {
+        t == (1, 8)
+    });
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(r[0].contains("0.0.2"), "{r:?}");
+
+    // A 0.0.3 collector whose first `C_VERSION` connection fails (the
+    // network, not an old collector): the new primary after a takeover
+    // asks again and branches, rather than staying in 0.0.2 mode, where
+    // it would see "diverged" on chain 0 for good.
+    let flaky = Arc::new(Mutex::new(Collector::open(&sub("f")).unwrap()));
+    ship_until(shared(&primary, "ship-b-pf"), &flaky, 0, &|t, _| {
+        t == (1, 8)
+    });
+    ship_until(shared(&standby, "ship-b-sf"), &flaky, 1, &|t, _| {
+        t == (2, 19)
+    });
+    assert_eq!(total(&flaky), (2, 19));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Serve `coll` over one end of a socketpair, as the collector does.
+#[cfg(unix)]
+fn serve_pair(
+    coll: &std::sync::Arc<std::sync::Mutex<collect::Collector>>,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let (a, b) = std::os::unix::net::UnixStream::pair()?;
+    let c = coll.clone();
+    std::thread::spawn(move || {
+        let _ = collect::serve(&c, &mut crate::ipc::Channel::new(b));
+    });
+    Ok(a)
+}
+
+/// A full collector (`MAX_CHAINS` chains) and a new standby, over the
+/// protocol: the branch is refused as "full", not as a broken chain; the
+/// shipper says so and reports `unreachable`; nothing stored changes.
+#[cfg(unix)]
+#[test]
+fn a_full_collector_refuses_a_new_standby_and_says_why() {
+    use collect::{Collector, MAX_CHAINS};
+    use ship::{SharedLog, ShipState, ShipStatus};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let k = keys();
+    let seed = extend(&[], &k, 1, 2);
+    let primary = extend(&seed, &k, 3, 2);
+    let standby = took_over(&seed, &k);
+    let base = tmpdir("coll-full");
+    let (cdir, sdir) = (base.join("c"), base.join("s"));
+    std::fs::create_dir(&cdir).unwrap();
+    std::fs::create_dir(&sdir).unwrap();
+    let mut c = Collector::open(&cdir).unwrap();
+    c.append_at(0, 0, primary).unwrap();
+    for n in 1..MAX_CHAINS {
+        assert_eq!(c.branch(0, 0, extend(&[], &keys(), 1, 1)).unwrap(), n);
+    }
+    let before = c.heads();
+    let coll = Arc::new(Mutex::new(c));
+
+    let log = SharedLog::new(file::AuditFile::open(&sdir).unwrap());
+    for s in &standby {
+        log.append(s).unwrap();
+    }
+    let (stop, status) = (AtomicBool::new(false), ShipStatus::default());
+    let reports = Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            ship::run(
+                &log,
+                || serve_pair(&coll),
+                |e| reports.lock().unwrap().push(e.to_string()),
+                Duration::from_millis(50),
+                &stop,
+                &status,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while reports.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let r = reports.lock().unwrap().clone();
+    assert!(r.len() >= 2, "{r:?}");
+    assert!(
+        r.iter().all(|m| m.contains("collector is full (8 chains)")),
+        "{r:?}"
+    );
+    assert_eq!(status.get(), Some(ShipState::Unreachable));
+    assert_eq!(coll.lock().unwrap().heads(), before);
+    drop(coll);
+    // And after a restart: the same chains, nothing half-made left over.
+    assert_eq!(Collector::open(&cdir).unwrap().heads(), before);
+    assert!(
+        std::fs::read_dir(cdir.join("audit")).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp"))
+    );
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Two chains with a root at the same counter (only a split brain makes
+/// that): the witness answers with chain 0's whichever arrived first,
+/// and the same after a restart, so the answer doesn't depend on when the
+/// collector last started.
+#[test]
+fn a_tie_between_chains_answers_the_same_before_and_after_a_restart() {
+    use collect::Collector;
+    let (k1, k2) = (keys(), keys());
+    let a = extend(&[], &k1, 1, 2); // roots 1-2
+    let b = extend(&[], &k2, 1, 2); // roots 1-2, signed apart
+    assert_ne!(a[2].entry, b[2].entry);
+
+    // Chain 0's root 2 first, then chain 1's.
+    let d1 = tmpdir("coll-tie1");
+    let mut c = Collector::open(&d1).unwrap();
+    c.append_at(0, 0, a.clone()).unwrap();
+    assert_eq!(c.branch(0, 0, b.clone()).unwrap(), 1);
+    assert_eq!(c.latest_root().unwrap().entry, a[2].entry);
+    drop(c);
+    assert_eq!(
+        Collector::open(&d1).unwrap().latest_root().unwrap().entry,
+        a[2].entry
+    );
+
+    // Chain 1's root 2 first, then chain 0's.
+    let d2 = tmpdir("coll-tie2");
+    let mut c = Collector::open(&d2).unwrap();
+    c.append_at(0, 0, a[..2].to_vec()).unwrap();
+    assert_eq!(c.branch(0, 0, b.clone()).unwrap(), 1);
+    assert_eq!(c.latest_root().unwrap().entry, b[2].entry);
+    c.append_at(0, 2, a[2..].to_vec()).unwrap();
+    assert_eq!(c.latest_root().unwrap().entry, a[2].entry);
+    drop(c);
+    assert_eq!(
+        Collector::open(&d2).unwrap().latest_root().unwrap().entry,
+        a[2].entry
+    );
+
+    // A higher counter on any chain still wins.
+    let mut c = Collector::open(&d2).unwrap();
+    let b3 = extend(&b, &k2, 3, 1);
+    c.append_at(1, 4, b3[4..].to_vec()).unwrap();
+    assert_eq!(counter_of(c.latest_root().unwrap()), 3);
+    assert_eq!(c.latest_root().unwrap().entry, b3[4].entry);
+    std::fs::remove_dir_all(d1).unwrap();
+    std::fs::remove_dir_all(d2).unwrap();
+}
+
+/// Runs only as the crashing child: one branch onto the collector the
+/// parent prepared, with `OPENVAULT_FAILPOINT` set.
+#[cfg(unix)]
+#[test]
+#[ignore = "run by the collector branch crash test as a child process"]
+fn collector_branch_crash_child() {
+    let Ok(dir) = std::env::var("OV_COLLECT_CRASH_DIR") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let raw = std::fs::read(dir.join("batch")).unwrap();
+    let n: usize = std::fs::read_to_string(dir.join("count"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let batch = chan::decode_stored_all(&raw, n).unwrap();
+    let mut c = collect::Collector::open(&dir.join("c")).unwrap();
+    let _ = c.branch(0, 4, batch);
+    // Reaching here means the failpoint never fired.
+    std::process::exit(42);
+}
+
+/// The collector killed halfway through making a branch: before the
+/// branch is renamed into place it is as if never begun (the half-made
+/// file is removed at open, and the branch can be made again); after,
+/// the branch is whole. Chain 0 is untouched either way.
+#[cfg(unix)]
+#[test]
+fn the_collector_killed_while_making_a_branch_leaves_no_half_branch() {
+    use collect::Collector;
+    let k = keys();
+    let seed = extend(&[], &k, 1, 2);
+    let primary = extend(&seed, &k, 3, 2);
+    let standby = took_over(&seed, &k);
+    let batch = standby[4..].to_vec();
+    let head_of = |log: &[Stored]| {
+        let mut h = Head::EMPTY;
+        for s in log {
+            h.append(&s.entry).unwrap();
+        }
+        h
+    };
+    let (p, h) = (head_of(&primary), head_of(&standby));
+    let exe = std::env::current_exe().unwrap();
+    // (failpoint, is the branch there after the crash?)
+    let points = [
+        ("collect.branch_copied", false),
+        ("collect.branch_before_rename", false),
+        ("collect.branch_after_rename", true),
+    ];
+    for (point, made) in points {
+        let base = tmpdir("coll-crash");
+        let cdir = base.join("c");
+        std::fs::create_dir(&cdir).unwrap();
+        Collector::open(&cdir)
+            .unwrap()
+            .append_at(0, 0, primary.clone())
+            .unwrap();
+        let mut raw = Vec::new();
+        for s in &batch {
+            raw.extend_from_slice(&s.encode().unwrap());
+        }
+        std::fs::write(base.join("batch"), raw).unwrap();
+        std::fs::write(base.join("count"), batch.len().to_string()).unwrap();
+        let status = std::process::Command::new(&exe)
+            .args([
+                "audit::tests::collector_branch_crash_child",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env("OV_COLLECT_CRASH_DIR", &base)
+            .env("OPENVAULT_FAILPOINT", point)
+            .status()
+            .unwrap();
+        assert!(
+            !status.success() && status.code() != Some(42),
+            "{point}: child did not crash ({status})"
+        );
+        let tmp = cdir.join("audit").join("log.1.tmp");
+        assert_eq!(tmp.exists(), !made, "{point}");
+        let mut c = Collector::open(&cdir).unwrap_or_else(|e| panic!("{point}: {e:?}"));
+        assert!(!tmp.exists(), "{point}");
+        if made {
+            assert_eq!(c.heads(), vec![p, h], "{point}");
+        } else {
+            assert_eq!(c.heads(), vec![p], "{point}");
+            assert_eq!(c.branch(0, 4, batch.clone()).unwrap(), 1, "{point}");
+        }
+        assert_eq!(counter_of(c.latest_root().unwrap()), 5, "{point}");
+        drop(c);
+        let c = Collector::open(&cdir).unwrap();
+        assert_eq!(c.heads(), vec![p, h], "{point}");
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
 

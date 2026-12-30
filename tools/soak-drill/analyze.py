@@ -43,7 +43,7 @@ def slope(pts):
 
 # Memory each write may add, by role (measured over 6 h: about 585 B in the store,
 # about 240 B in the keeper; the budget leaves room for allocator slack).
-PER_WRITE = {"store": 1024, "keeper": 512}
+PER_WRITE = {"store": 1024, "keeper": 512, "collect": 1024}
 # Allocator steps: RSS moves in pages and arenas, so a short run with few
 # writes can show a few hundred KB of growth that is not per write.
 SLACK = 1 << 20

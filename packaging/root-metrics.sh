@@ -25,6 +25,22 @@
 #                                     each admin may have at most 8)
 #   openvault_pending_ops_oldest_age_seconds  how long the oldest has waited
 #   openvault_root_metrics_timestamp_seconds  when this script ran
+#   openvault_collector_state{state="current"}  1 for the shipper's last
+#                                     state (current, unreachable, ahead,
+#                                     diverged), 0 for the others; absent
+#                                     without -L. Alert when it isn't
+#                                     current for long. With a 0.0.2
+#                                     collector: diverged after a
+#                                     takeover means it needs a fresh
+#                                     copy (runbooks/standby.md), and
+#                                     ahead is normal on a standby.
+#   openvault_collector_state_since_seconds  when that state began
+#   openvault_process_resident_bytes{role="store"}  each vaultd child's
+#                                     resident memory (store, keeper, ...;
+#                                     absent when vaultd isn't running).
+#                                     The store grows about 512 B per
+#                                     version (docs/memory-plan.md). Summed
+#                                     over every vaultd on the host.
 #
 # DATADIR/pending (vaultd 0.0.2 and later) lists when each pending
 # operation was asked, one time per line; who asked is sealed and isn't
@@ -83,6 +99,19 @@ if [ -f "$dir/pending" ]; then
         END { printf "%d %d\n", n, (n ? now - min : 0) }' "$dir/pending")
     pending=$1 oldest_age=$2
 fi
+# The shipper's state, from DATADIR/audit/ship-state ("STATE UNIXTIME").
+cstate= csince=0
+if [ -f "$dir/audit/ship-state" ]; then
+    # shellcheck disable=SC2046
+    set -- $(head -1 "$dir/audit/ship-state")
+    case "${1:-}" in current | unreachable | ahead | diverged) cstate=$1 ;; esac
+    case "${2:-}" in '' | *[!0-9]*) ;; *) csince=$2 ;; esac
+fi
+# Resident memory of vaultd's children by role, from ps (KiB to bytes).
+rss=$(ps -A -o rss= -o command= 2>/dev/null | awk '
+    { for (i = 2; i < NF; i++) if ($i ~ /(^|\/)vaultd$/ && $(i + 1) == "role") {
+        r[$(i + 2)] += $1 * 1024; break } }
+    END { for (k in r) printf "openvault_process_resident_bytes{role=\"%s\"} %d\n", k, r[k] }' | sort)
 tmp=$out.tmp
 {
     echo "# HELP openvault_root_counter Counter of this node's committed database root."
@@ -106,5 +135,19 @@ tmp=$out.tmp
     echo "# HELP openvault_root_metrics_timestamp_seconds When this exporter last ran."
     echo "# TYPE openvault_root_metrics_timestamp_seconds gauge"
     echo "openvault_root_metrics_timestamp_seconds $now"
+    if [ -n "$cstate" ]; then
+        echo "# HELP openvault_collector_state The audit shipper's last state: 1 for the current one."
+        echo "# TYPE openvault_collector_state gauge"
+        for s in current unreachable ahead diverged; do
+            v=0; [ "$s" = "$cstate" ] && v=1
+            echo "openvault_collector_state{state=\"$s\"} $v"
+        done
+        echo "# HELP openvault_collector_state_since_seconds When the audit shipper entered that state."
+        echo "# TYPE openvault_collector_state_since_seconds gauge"
+        echo "openvault_collector_state_since_seconds $csince"
+    fi
+    echo "# HELP openvault_process_resident_bytes Resident memory of each vaultd child, by role."
+    echo "# TYPE openvault_process_resident_bytes gauge"
+    [ -z "$rss" ] || echo "$rss"
 } > "$tmp"
 mv -f "$tmp" "$out"

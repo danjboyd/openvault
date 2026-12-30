@@ -131,3 +131,17 @@ path = "fuzz_targets/admin_signature.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "store_open"
+path = "fuzz_targets/store_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "collect_requests"
+path = "fuzz_targets/collect_requests.rs"
+test = false
+doc = false
+bench = false

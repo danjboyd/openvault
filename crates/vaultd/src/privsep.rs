@@ -351,8 +351,33 @@ pub fn run_store(dir: &Path, dev: bool) -> Res {
         StoreError::Corrupt => format!("store: {e}: {DAMAGED}"),
         _ => format!("store: {e}"),
     })?;
+    eprintln!(
+        "{}",
+        size_note(store.committed_size(), sandbox::data_limit())
+    );
     let mut chan = Channel::new(UnixStream::from(stdin_fd()?));
     serve_store(&mut chan, &mut store).map_err(|e| format!("store channel: {e}"))
+}
+
+/// Bytes the store holds per version, measured (docs/memory-plan.md).
+const STORE_BYTES_PER_VERSION: u64 = 512;
+
+/// The store's line at start: how many versions it holds, about how much
+/// memory that takes, and a warning past 70% of the data limit (the
+/// keeper's share is a tenth of the store's and is left out).
+fn size_note(versions: u64, limit: Option<u64>) -> String {
+    let need = versions.saturating_mul(STORE_BYTES_PER_VERSION);
+    let mib = need >> 20;
+    let s = if versions == 1 { "" } else { "s" };
+    match limit {
+        Some(l) if need > (l / 10).saturating_mul(7) => format!(
+            "vaultd[store]: WARNING: {versions} version{s} held, about {mib} MiB, over 70% of this \
+             process's data limit ({} MiB): raise it (the login class's datasize on OpenBSD, \
+             LimitDATA under systemd) before the store can't grow (docs/memory-plan.md)",
+            l >> 20
+        ),
+        _ => format!("vaultd[store]: {versions} version{s} held, about {mib} MiB"),
+    }
 }
 
 /// The logger child: the audit log's only writer (docs/m6-plan.md piece
@@ -388,12 +413,14 @@ pub fn run_logger(dir: &Path, dev: bool, collector: Option<&str>) -> Res {
     let ship = ship.map(Arc::new);
     if let Some(t) = ship.clone() {
         let log = log.clone();
+        let status = crate::audit::ship::ShipStatus::new(Some(adir.clone()));
         std::thread::Builder::new()
             .stack_size(THREAD_STACK)
             .spawn(move || {
                 // A panic here must not stop shipping silently: end the
                 // logger, and the parent restarts the set (sealed).
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&log)));
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&log, &status)));
                 if r.is_err() {
                     eprintln!("vaultd[logger]: shipping thread panicked; stopping");
                 }
@@ -666,7 +693,7 @@ impl ShipTarget {
     }
 
     /// The shipping thread: runs for the life of the logger.
-    fn run(&self, log: &crate::audit::ship::SharedLog) {
+    fn run(&self, log: &crate::audit::ship::SharedLog, status: &crate::audit::ship::ShipStatus) {
         let connect = || self.connect();
         let mut last = String::new();
         let report = |e: &crate::audit::ship::ShipError| {
@@ -678,7 +705,14 @@ impl ShipTarget {
             }
         };
         let never = std::sync::atomic::AtomicBool::new(false);
-        crate::audit::ship::run(log, connect, report, Duration::from_secs(60), &never);
+        crate::audit::ship::run(
+            log,
+            connect,
+            report,
+            Duration::from_secs(60),
+            &never,
+            status,
+        );
     }
 }
 
@@ -1152,3 +1186,16 @@ pub fn run_parent(dir: &Path, listen: &str, o: &ServeOpts) -> Res {
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod sandbox_tests;
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn the_store_warns_past_70_percent_of_its_data_limit() {
+        let n = super::size_note(1_000_000, None);
+        assert!(n.contains("1000000 versions held, about 488 MiB") && !n.contains("WARNING"));
+        assert!(super::size_note(1, None).contains(": 1 version held"));
+        assert!(!super::size_note(1_000_000, Some(1 << 30)).contains("WARNING"));
+        let w = super::size_note(1_500_000, Some(1 << 30));
+        assert!(w.contains("WARNING") && w.contains("1024 MiB") && w.contains("datasize"));
+    }
+}

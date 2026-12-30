@@ -133,8 +133,14 @@ fn run(dir: &std::path::Path, listen: &str, user: Option<&str>, dev: bool) -> Re
         .and_then(|()| sandbox::pledge("stdio rpath wpath cpath inet"));
     privsep::restrict("collect", dev, confined)?;
     let h = coll.head();
+    let branches = coll.heads().len().saturating_sub(1);
+    let more = match branches {
+        0 => String::new(),
+        1 => " and 1 branch".to_owned(),
+        n => format!(" and {n} branches"),
+    };
     eprintln!(
-        "vault-collect: {} entries; listening on {listen}",
+        "vault-collect: {} entries{more}; listening on {listen}",
         h.next_seq
     );
     let coll = Arc::new(Mutex::new(coll));

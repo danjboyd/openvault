@@ -682,7 +682,8 @@ fn scrub_passes_a_sound_store_and_catches_any_flipped_bit() {
 /// open phase starts from a clean heap:
 /// `OV_MEM_DIR=/dev/shm/ovmem OV_MEM_N=100000 OV_MEM_PHASE=write cargo
 /// test --release -p openvault-vaultd memory_with_many_versions --
-/// --ignored --nocapture`, then the same with `OV_MEM_PHASE=open`.
+/// --ignored --nocapture`, then the same with `OV_MEM_PHASE=open` (and
+/// `OV_MEM_SCRUB=1` to time a scrub after it).
 /// Names are spread over 1,000 secrets (N/1,000 versions each), values
 /// are 64 bytes, as a typical token.
 #[test]
@@ -739,5 +740,16 @@ fn memory_with_many_versions() {
             kib("VmHWM:") >> 10
         );
         assert_eq!(l.tree().0, n);
+        if std::env::var("OV_MEM_SCRUB").is_ok() {
+            let t = std::time::Instant::now();
+            let before = kib("VmHWM:");
+            s.scrub().unwrap();
+            println!(
+                "scrub n={n}: {:.1} s, peak {} -> {} MiB",
+                t.elapsed().as_secs_f64(),
+                before >> 10,
+                kib("VmHWM:") >> 10
+            );
+        }
     }
 }

@@ -905,7 +905,8 @@ behind its seam until the owner decides otherwise.
 
 - **N38. Locked memory on Windows (M5 step 4, 2026-12-10).**
   - `memlock` on Windows: `VirtualAlloc`, `VirtualLock` (growing the
-    working set once on `ERROR_WORKING_SET_QUOTA`; the service holds
+    working set on `ERROR_WORKING_SET_QUOTA`, up to 16 times, by more each
+    time, as threads compete for the room: PR #8, 2026-12-28; the service holds
     `SeIncreaseWorkingSetPrivilege` for that), then
     `WerRegisterExcludedMemoryBlock`. Any failure refuses the buffer
     (fail closed), as on Unix.
@@ -918,6 +919,13 @@ behind its seam until the owner decides otherwise.
     exclusion; the real limit gets measured on the Windows host (W4), and
     the fix if it bites is one excluded arena for the cache, not weaker
     buffers.
+  - **The ceiling, as merged (2026-12-29):** every live `LockedBuf` takes
+    one exclusion, so a Windows process holds about 500 at once, with a
+    few taken by its own keys. The agent's cache takes one per cached
+    secret, so a Windows host that needs more than about 500 secrets at
+    once gets refused fetches (failing closed, logged), not weaker
+    buffers. No Windows host is planned near that; if one is, the arena
+    above is the fix. Not yet measured on Windows itself.
 
 - **N39. Independent review of the Windows code (2026-12-10).** Not yet
   run on Windows; the review read the code against the Win32 contracts.
@@ -1632,3 +1640,65 @@ behind its seam until the owner decides otherwise.
   to 5 minutes (ordinary NTP corrections) change nothing. A clock moved
   forward was already safe: deadlines pass early. 0.0.1 has the old
   behaviour; the damage is bounded by how far the clock goes back.
+- **N82. The shipper's state is a file, for alerting.** After a standby
+  takeover the new primary's audit log and the collector's part where
+  the standby was seeded, and the only sign was a repeated log line
+  (docs/collector-after-takeover.md). The logger now keeps one line,
+  `audit/ship-state`: `current`, `unreachable`, `ahead` (the collector
+  holds more entries: normal on a standby, a rollback on a primary) or
+  `diverged` (a different chain), with the time it began, rewritten on
+  each change. `openvault-root-metrics` exports it as
+  `openvault_collector_state{state=...}`. A file, not a status field:
+  0.0.2's vaultctl refuses a status reply with fields it doesn't know.
+  `tools/takeover-collector` checks every state through a takeover. One
+  chain per node at the collector, which would remove the operator step,
+  is still to come.
+- **N83. The collector keeps more than one chain.** After a standby
+  takeover, 0.0.2's collector couldn't take the new primary's log: it
+  parts from the primary's where the standby was seeded, and the
+  collector holds one chain. Daniel chose branches over a logger
+  certificate per node (12-29), since branches need no new
+  certificates and no step on the live deployment. The collector now
+  keeps up to 8 chains: `audit/log` and branches `audit/log.K`, each an
+  ordinary log file holding the shared prefix and then its own entries.
+  The shipper asks for every chain's head, appends to one whose head is
+  on its own log, reports `ahead` if its log is a prefix of one, and
+  otherwise bisects for the longest agreement and starts a branch there
+  (`C_BRANCH`, a request of its own, so a stale append is refused rather
+  than branched). The witness answers with the root with the highest
+  counter across every chain, so a rolled-back node still finds the
+  newer one. In practice the standby branches from its first shipment
+  (its log holds its own replication entries, so N80's "writes no
+  entries of its own" holds for vault entries, not replication ones),
+  and after a takeover it goes on shipping there with no operator step.
+  A 0.0.2 vault uses chain 0 as before; a 0.0.3 vault talking to a
+  0.0.2 collector (which drops the connection on `C_VERSION`) falls back
+  to the old requests. docs/collector-per-node-plan.md;
+  `tools/takeover-collector` drills it. Two details settled while
+  testing (12-29 night): a tie (the same root counter on two chains,
+  which only a split brain makes) answers with the lower chain's root,
+  so the witness says the same whichever arrived first and after a
+  restart (earlier code kept the later arrival, which a restart could
+  change); and a branch refused because 8 chains exist is answered
+  `E_FULL`, which the shipper reports as "collector is full", not as a
+  broken chain. Settled 12-30 after an independent review: the newest
+  root is also written to `audit/witness` and read at open (a chain's
+  copy wins a tie), so moving the chains aside to empty a full collector
+  doesn't reset the witness to "seen nothing", which a vault takes as no
+  objection; and a dropped connection on `C_VERSION` sends the shipper
+  to the old requests for that connection only, since a network failure
+  then looks the same as a 0.0.2 collector.
+- **N84. The witness trusts only the signed counter.** The collector
+  holds no key and checks no signatures, yet it chooses which root to
+  name as the newest. It chose by arrival (0.0.1, 0.0.2) or by the
+  entry's own version field, which nothing checks (0.0.3 before this).
+  Anyone able to append to the collector (a node's logger certificate is
+  on that node's disk) could put a copy of an old, genuine root on top,
+  and a node rolled back to it would unseal. Now it ranks roots by the
+  counter inside the signed root, the number the vault checks, and
+  ignores a root entry whose version disagrees with it or whose root
+  doesn't decode. A copied genuine root can only raise the answer; a
+  forged one fails the vault's signature check, so the unseal is
+  refused. Found by an independent review on 12-30; the owner chose to
+  keep it private until the live collector ran the fix (ask 14723),
+  which it did from 12-30 17:33Z. Fixed in 0.0.2's collector too.

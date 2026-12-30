@@ -90,6 +90,22 @@ age=$(metric openvault_pending_ops_oldest_age_seconds)
 [ "$(metric openvault_pending_ops)" = 0 ] || fail "empty pending file"
 ok "pending: 3 live of 4 timed lines, lapsed and junk skipped, oldest an hour; empty is 0"
 
+# DATADIR/audit/ship-state: absent (no -L, or an older vaultd) gives no
+# collector metrics; a state gives 1 for it and 0 for the rest; junk is
+# ignored.
+grep -q openvault_collector_state "$W/m.prom" && fail "collector metrics without a ship-state file"
+mkdir -p "$W/d/audit"
+echo "diverged 1798570000" > "$W/d/audit/ship-state"
+sh "$exp" -d "$W/d" -o "$W/m.prom"
+[ "$(metric 'openvault_collector_state{state="diverged"}')" = 1 ] || fail "diverged not 1"
+[ "$(metric 'openvault_collector_state{state="current"}')" = 0 ] || fail "current not 0"
+[ "$(metric openvault_collector_state_since_seconds)" = 1798570000 ] || fail "since"
+echo "nonsense x" > "$W/d/audit/ship-state"
+sh "$exp" -d "$W/d" -o "$W/m.prom"
+grep -q openvault_collector_state "$W/m.prom" && fail "collector metrics from a junk ship-state"
+rm -rf "$W/d/audit"
+ok "collector state: absent gives nothing, diverged reads back, junk is ignored"
+
 if [ -n "$B" ]; then
     B=$(cd "$B" && pwd)
     mkdir "$W/v"; chmod 0711 "$W"

@@ -19,6 +19,12 @@
 //! Fail closed: if any of those steps fails, construction returns an error
 //! rather than handing out a weaker buffer.
 //!
+//! On Windows a process can keep at most 512 blocks out of error reports
+//! (`WerRegisterExcludedMemoryBlock`), so at most about 500 buffers can be
+//! live at once there; the next one is refused. The agent's cache holds one
+//! buffer per cached secret (up to 4,096 elsewhere), so a Windows agent
+//! caches about 500 secrets before a fetch fails (DECISIONS N38).
+//!
 //! A process that has locked all its memory (`mlockall(MCL_CURRENT |
 //! MCL_FUTURE)`) calls [`process_memory_locked`]: buffers then skip their own
 //! `mlock`/`munlock`. Those are redundant then, and OpenBSD's `pledge(2)`
