@@ -12,6 +12,11 @@
 # that keep growing; storage is expected to grow with each write, and is
 # reported per write. Every operation's failures are counted; the run
 # fails if any process died or more than 0.1% of operations failed.
+# With SOAK_COLLECT=1 both nodes also ship their audit logs to a
+# vault-collect (-L), as a deployment does: its memory and open files are
+# sampled with the rest, each node's ship-state and the collector's
+# chains every minute (collect.tsv), and at the end both nodes must be
+# `current` and every chain must check.
 #   sh tools/soak-drill/run.sh target/release [SECS] [OUTDIR]
 # Throwaway vaults, made-up secrets, loopback only. OV_TMP picks the work
 # folder's parent (default /tmp; the logs grow to ~500 MB). Needs sudo or doas, a
@@ -30,6 +35,10 @@ VU=${OV_USER:-nobody}
 chmod 0711 "$W"
 PORT=17753
 SPORT=$((PORT + 1))
+CPORT=$((PORT + 2))
+COLL=${SOAK_COLLECT:-0}
+L=; CINIT=
+if [ "$COLL" = 1 ]; then L="-L 127.0.0.1:$CPORT"; CINIT="-C 127.0.0.1"; fi
 SUDO=doas; command -v doas >/dev/null || SUDO=sudo
 PIDS=
 AGENT=
@@ -48,7 +57,8 @@ cleanup() {
     [ -n "$AGENT" ] && kill "$AGENT" 2>/dev/null
     kill_node data
     kill_node sdata
-    cp primary.log standby.log agent.log "$OUT/" 2>/dev/null
+    $SUDO pkill -TERM -f "vault-collect -d $W/coll " 2>/dev/null
+    cp primary.log standby.log agent.log collect.log "$OUT/" 2>/dev/null
     if [ -n "${DRILL_KEEP:-}" ]; then echo "kept $W"; else $SUDO rm -rf "$W"; fi
     exit $rc
 }
@@ -56,7 +66,7 @@ trap cleanup EXIT
 
 "$B/vaultctl" keygen alice >/dev/null
 "$B/vaultctl" keygen bob >/dev/null
-$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost,127.0.0.1 -a alice=alice.spki -a bob=bob.spki -o "$W/out" -S 127.0.0.1 > init.out
+$SUDO "$B/vaultd" init -d "$W/data" -k 2 -n 3 -s localhost,127.0.0.1 -a alice=alice.spki -a bob=bob.spki -o "$W/out" -S 127.0.0.1 $CINIT > init.out
 $SUDO chown -R "$(id -u)" "$W/out" init.out
 $SUDO cp -a data sdata
 $SUDO rm -f sdata/node.crt sdata/node.key
@@ -64,8 +74,14 @@ $SUDO cp out/standby.crt sdata/tls.crt
 $SUDO cp out/standby.key sdata/tls.key
 export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$W/out/ca.crt \
     OPENVAULT_CERT=$W/out/alice.crt OPENVAULT_KEY=$W/alice.key
-$SUDO sh -c "nohup $B/vaultd serve -d $W/sdata -l 127.0.0.1:$SPORT -u $VU -N --standby -D >> $W/standby.log 2>&1 < /dev/null &"
-$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -N -R 127.0.0.1:$SPORT -D >> $W/primary.log 2>&1 < /dev/null &"
+if [ "$COLL" = 1 ]; then
+    mkdir coll; cp out/ca.crt out/collect.crt out/collect.key coll/
+    $SUDO chown -R "$VU" coll; $SUDO chmod 0700 coll
+    $SUDO sh -c "nohup $B/vault-collect -d $W/coll -l 127.0.0.1:$CPORT -u $VU -D >> $W/collect.log 2>&1 < /dev/null &"
+    sleep 1
+fi
+$SUDO sh -c "nohup $B/vaultd serve -d $W/sdata -l 127.0.0.1:$SPORT -u $VU -N --standby $L -D >> $W/standby.log 2>&1 < /dev/null &"
+$SUDO sh -c "nohup $B/vaultd serve -d $W/data -l 127.0.0.1:$PORT -u $VU -N -R 127.0.0.1:$SPORT $L -D >> $W/primary.log 2>&1 < /dev/null &"
 for _ in $(seq 1 60); do "$B/vaultctl" status >/dev/null 2>&1 && break; sleep 0.25; done
 for i in 1 2; do
     grep '^share' init.out | sed -n "${i}p" | sed 's/^share [0-9]*: //' | "$B/vaultctl" unseal >/dev/null
@@ -131,6 +147,8 @@ loop list 10 "$B/vaultctl" list
 echo "--- sampling every minute for $SECS s (into $OUT)"
 printf 'time\tproc\trss_kb\tfds\n' > "$OUT/procs.tsv"
 printf 'time\tnode\tstore_bytes\taudit_bytes\n' > "$OUT/disk.tsv"
+[ "$COLL" = 1 ] && printf 'time\tprimary_state\tstandby_state\tchains\n' > "$OUT/collect.tsv"
+state_of() { $SUDO cat "$W/$1/audit/ship-state" 2>/dev/null | cut -d' ' -f1; }
 dead=0
 while [ "$(date +%s)" -lt "$END" ]; do
     now=$(date +%s)
@@ -150,6 +168,22 @@ while [ "$(date +%s)" -lt "$END" ]; do
         ab=$($SUDO du -sb "$W/$node/audit" 2>/dev/null | cut -f1)
         printf '%s\t%s\t%s\t%s\n' "$now" "$node" "${sb:-0}" "${ab:-0}" >> "$OUT/disk.tsv"
     done
+    if [ "$COLL" = 1 ]; then
+        cp=$(pgrep -f "vault-collect -d $W/coll " | head -1)
+        if [ -n "$cp" ]; then
+            for p in $cp $(pgrep -P "$cp"); do
+                rss=$(awk '/^VmRSS/{print $2}' /proc/"$p"/status 2>/dev/null || echo 0)
+                fds=$($SUDO ls /proc/"$p"/fd 2>/dev/null | wc -l)
+                printf '%s\tcoll:collect\t%s\t%s\n' "$now" "$rss" "$fds" >> "$OUT/procs.tsv"
+            done
+        else
+            dead=1; echo "the collector died"
+        fi
+        ab=$($SUDO du -sb "$W/coll/audit" 2>/dev/null | cut -f1)
+        printf '%s\tcoll\t0\t%s\n' "$now" "${ab:-0}" >> "$OUT/disk.tsv"
+        nch=$($SUDO sh -c "ls $W/coll/audit" 2>/dev/null | grep -cE '^log(\.[0-9]+)?$')
+        printf '%s\t%s\t%s\t%s\n' "$now" "$(state_of data)" "$(state_of sdata)" "$nch" >> "$OUT/collect.tsv"
+    fi
     if kill -0 "$AGENT" 2>/dev/null; then
         printf '%s\tagent\t%s\t%s\n' "$now" "$(awk '/^VmRSS/{print $2}' /proc/"$AGENT"/status)" "$($SUDO ls /proc/"$AGENT"/fd | wc -l)" >> "$OUT/procs.tsv"
     else
@@ -162,6 +196,21 @@ for p in $PIDS; do wait "$p" 2>/dev/null || true; done
 PIDS=
 "$B/vaultctl" audit verify > "$OUT/verify.txt" 2>&1 || dead=1
 "$B/vaultctl" status >> "$OUT/verify.txt" 2>&1 || true
+if [ "$COLL" = 1 ]; then
+    # Give the shippers a moment to send the last entries, then check
+    # every chain the collector holds and both nodes' state.
+    sleep 5
+    for f in $($SUDO sh -c "ls $W/coll/audit" | grep -E '^log(\.[0-9]+)?$'); do
+        $SUDO cat "$W/coll/audit/$f" > "chain-$f"
+        "$B/vaultctl" audit check "chain-$f" >> "$OUT/verify.txt" 2>&1 || { dead=1; echo "collector chain $f doesn't check"; }
+        rm -f "chain-$f"
+    done
+    for node in data sdata; do
+        st=$(state_of $node)
+        echo "ship-state $node: $st" >> "$OUT/verify.txt"
+        [ "$st" = current ] || { dead=1; echo "$node's ship-state is '$st' at the end"; }
+    done
+fi
 python3 -I "$HERE/analyze.py" "$OUT" | tee "$OUT/report.txt"
 rc=$(tail -1 "$OUT/report.txt" | grep -c "^soak-drill: PASS" || true)
 [ "$dead" = 0 ] || fail "a process died or the audit chain failed: $(cat "$OUT/verify.txt")"
