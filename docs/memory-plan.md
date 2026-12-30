@@ -107,6 +107,8 @@ Same 500,000 versions as above (1,000 secrets, 64-byte values), in RAM:
   on an old record becomes a read failure, where today it's served from
   memory. No format change, and the store child's sandbox already allows
   the reads. About two days with tests and drills.
+- **Plan:** docs/memory-option2-plan.md says how it would be built and
+  tested, and the two decisions it needs (12-29).
 
 ## Options
 
