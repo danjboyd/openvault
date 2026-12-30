@@ -984,9 +984,14 @@ fn collector_keeps_a_branch_after_a_takeover() {
 /// protocol: the primary ships; the standby (ahead: a prefix) writes
 /// nothing; after it takes over it ships as a branch; and against a
 /// 0.0.2 collector (which drops a connection on `C_VERSION`) it ships to
-/// the one chain as before.
+/// the one chain as before; one dropped `C_VERSION` on a collector with
+/// chains doesn't leave it in 0.0.2 mode.
 #[cfg(unix)]
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one shipper harness, one case after another"
+)]
 fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
     use collect::Collector;
     use ship::{SharedLog, ShipError};
@@ -1017,23 +1022,33 @@ fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
         let g = c.lock().unwrap();
         (g.heads().len(), g.heads().iter().map(|h| h.next_seq).sum())
     };
-    // Ship `log` to `coll` until `done` or 10 s; `old` serves as 0.0.2.
+    // Ship `log` to `coll` until `done` or 10 s; the first `old`
+    // connections that ask `C_VERSION` are dropped, as 0.0.2 does
+    // (`usize::MAX`: a 0.0.2 collector; 1: one network failure).
     let ship_until = |log: Arc<SharedLog>,
                       coll: &Arc<Mutex<Collector>>,
-                      old: bool,
+                      old: usize,
                       done: &dyn Fn((usize, u64), usize) -> bool|
      -> Vec<String> {
         let stop = Arc::new(AtomicBool::new(false));
         let reports = Arc::new(Mutex::new(Vec::new()));
         let (c2, s2, r2) = (coll.clone(), stop.clone(), reports.clone());
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let t = std::thread::spawn(move || {
             let connect = || {
                 let (a, b) = UnixStream::pair()?;
                 let c3 = c2.clone();
+                let d3 = dropped.clone();
                 std::thread::spawn(move || {
                     let mut ch = crate::ipc::Channel::new(b);
                     while let Ok(Some((op, body))) = ch.recv() {
-                        if old && op >= collect::C_VERSION {
+                        if op >= collect::C_VERSION
+                            && d3
+                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                    (n < old).then(|| n.saturating_add(1))
+                                })
+                                .is_ok()
+                        {
                             return; // 0.0.2: unknown op, connection dropped
                         }
                         let Ok((code, reply)) = c3.lock().unwrap().handle(op, &body) else {
@@ -1067,33 +1082,42 @@ fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
     };
 
     let coll = Arc::new(Mutex::new(Collector::open(&sub("c")).unwrap()));
-    let r = ship_until(shared(&primary, "ship-b-p"), &coll, false, &|t, _| {
-        t == (1, 8)
-    });
+    let r = ship_until(shared(&primary, "ship-b-p"), &coll, 0, &|t, _| t == (1, 8));
     assert!(r.is_empty(), "{r:?}");
     // The standby before it takes over: its seed is a prefix.
-    let r = ship_until(shared(&seed, "ship-b-s0"), &coll, false, &|_, r| r > 0);
+    let r = ship_until(shared(&seed, "ship-b-s0"), &coll, 0, &|_, r| r > 0);
     assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
     assert_eq!(total(&coll), (1, 8));
     // After: a branch from entry 4, then caught up.
-    let r = ship_until(shared(&standby, "ship-b-s"), &coll, false, &|t, _| {
-        t == (2, 19)
-    });
+    let r = ship_until(shared(&standby, "ship-b-s"), &coll, 0, &|t, _| t == (2, 19));
     assert!(r.is_empty(), "{r:?}");
     assert_eq!(counter_of(coll.lock().unwrap().latest_root().unwrap()), 5);
     // The old primary, back from a rollback to its seed point: a prefix of
     // both chains, so it writes nothing.
-    let r = ship_until(shared(&seed, "ship-b-r"), &coll, false, &|_, r| r > 0);
+    let r = ship_until(shared(&seed, "ship-b-r"), &coll, 0, &|_, r| r > 0);
     assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
     assert_eq!(total(&coll), (2, 19));
 
     // A 0.0.2 collector: shipped to its one chain, said once.
     let old = Arc::new(Mutex::new(Collector::open(&sub("o")).unwrap()));
-    let r = ship_until(shared(&primary, "ship-b-po"), &old, true, &|t, _| {
+    let r = ship_until(shared(&primary, "ship-b-po"), &old, usize::MAX, &|t, _| {
         t == (1, 8)
     });
     assert_eq!(r.len(), 1, "{r:?}");
     assert!(r[0].contains("0.0.2"), "{r:?}");
+
+    // A 0.0.3 collector whose first `C_VERSION` connection fails (the
+    // network, not an old collector): the new primary after a takeover
+    // asks again and branches, rather than staying in 0.0.2 mode, where
+    // it would see "diverged" on chain 0 for good.
+    let flaky = Arc::new(Mutex::new(Collector::open(&sub("f")).unwrap()));
+    ship_until(shared(&primary, "ship-b-pf"), &flaky, 0, &|t, _| {
+        t == (1, 8)
+    });
+    ship_until(shared(&standby, "ship-b-sf"), &flaky, 1, &|t, _| {
+        t == (2, 19)
+    });
+    assert_eq!(total(&flaky), (2, 19));
     std::fs::remove_dir_all(base).unwrap();
 }
 

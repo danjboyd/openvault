@@ -454,9 +454,13 @@ pub fn run<T: Read + Write>(
     let idle = Duration::from_millis(500).min(max_backoff);
     let first = Duration::from_millis(100).min(max_backoff);
     let mut backoff = first;
-    // A 0.0.2 collector: ship as 0.0.2 did, until the connection fails
-    // (it may come back upgraded).
+    // A 0.0.2 collector: ship as 0.0.2 did for this connection only.
+    // Whatever ends it, the next one asks `C_VERSION` again: a 0.0.2
+    // collector and a network failure at that moment look the same (a
+    // dropped connection), and staying in 0.0.2 mode on a collector with
+    // chains would leave a standby or a new primary "diverged" on chain 0.
     let mut old = false;
+    let mut told = false;
     while !stop.load(Ordering::Relaxed) {
         let mut connected = false;
         let e = match connect() {
@@ -474,17 +478,15 @@ pub fn run<T: Read + Write>(
         if matches!(e, ShipError::Stopped) {
             return;
         }
-        old = match e {
-            ShipError::OldCollector => {
-                if !old {
-                    report(&e);
-                }
-                old = true;
-                continue;
+        if matches!(e, ShipError::OldCollector) && !old {
+            if !told {
+                report(&e);
+                told = true;
             }
-            ShipError::Collect(CollectError::Channel(_)) => false,
-            _ => old,
-        };
+            old = true;
+            continue;
+        }
+        old = false;
         status.set(match e {
             ShipError::Ahead { .. } => ShipState::Ahead,
             ShipError::Diverged { .. } => ShipState::Diverged,
