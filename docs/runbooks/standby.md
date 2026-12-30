@@ -151,7 +151,7 @@ chain, so a rolled-back node still finds the newer root. Each chain is
 an ordinary log: `vaultctl audit check` reads `audit/log.1` like
 `audit/log`. The collector keeps at most 8 chains; each re-seeded
 standby adds one. When it is full, shipping from a new standby is
-refused (`unreachable`, "collector refused the entries"): stop the
+refused (`unreachable`, "collector is full (8 chains)"): stop the
 collector, move `audit/` aside as above (keep it: it is the history),
 and start it again; every node ships its whole log within a minute.
 With a 0.0.2 collector, or a 0.0.2 vault, the steps above still apply,

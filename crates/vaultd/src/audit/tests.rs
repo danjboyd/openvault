@@ -367,6 +367,10 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     // number of reports);
     // returns what it reported and the state it left in its state file.
     let sdir = tmpdir("ship-state");
+    // The other logs this test makes, removed at the end.
+    let odir = tmpdir("ship-x");
+    std::fs::create_dir(odir.join("s")).unwrap();
+    std::fs::create_dir(odir.join("o")).unwrap();
     let ship_until =
         |log: Arc<SharedLog>, until: &dyn Fn(u64, usize) -> bool| -> (Vec<String>, String) {
             let stop = Arc::new(AtomicBool::new(false));
@@ -438,7 +442,7 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     // A vault whose log is shorter (rolled back) or different: reported,
     // and the collector is left as it was.
     let short = Arc::new(SharedLog::new(
-        file::AuditFile::open(&tmpdir("ship-s")).unwrap(),
+        file::AuditFile::open(&odir.join("s")).unwrap(),
     ));
     for s in &entries[..3] {
         short.append(s).unwrap();
@@ -447,7 +451,7 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     assert!(r.iter().any(|m| m.contains("rolled back")), "{r:?}");
     assert_eq!(st, "ahead");
     let other = Arc::new(SharedLog::new(
-        file::AuditFile::open(&tmpdir("ship-o")).unwrap(),
+        file::AuditFile::open(&odir.join("o")).unwrap(),
     ));
     for s in &sample(&keys()) {
         other.append(s).unwrap();
@@ -478,6 +482,7 @@ fn shipper_catches_up_resumes_and_never_writes_over_a_different_history() {
     std::fs::remove_dir_all(vdir).unwrap();
     std::fs::remove_dir_all(cdir).unwrap();
     std::fs::remove_dir_all(sdir).unwrap();
+    std::fs::remove_dir_all(odir).unwrap();
 }
 
 /// The keeper's witness question, through the logger: every kind of
@@ -1090,4 +1095,235 @@ fn shipper_branches_after_a_takeover_and_talks_to_an_old_collector() {
     assert_eq!(r.len(), 1, "{r:?}");
     assert!(r[0].contains("0.0.2"), "{r:?}");
     std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Serve `coll` over one end of a socketpair, as the collector does.
+#[cfg(unix)]
+fn serve_pair(
+    coll: &std::sync::Arc<std::sync::Mutex<collect::Collector>>,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let (a, b) = std::os::unix::net::UnixStream::pair()?;
+    let c = coll.clone();
+    std::thread::spawn(move || {
+        let _ = collect::serve(&c, &mut crate::ipc::Channel::new(b));
+    });
+    Ok(a)
+}
+
+/// A full collector (`MAX_CHAINS` chains) and a new standby, over the
+/// protocol: the branch is refused as "full", not as a broken chain; the
+/// shipper says so and reports `unreachable`; nothing stored changes.
+#[cfg(unix)]
+#[test]
+fn a_full_collector_refuses_a_new_standby_and_says_why() {
+    use collect::{Collector, MAX_CHAINS};
+    use ship::{SharedLog, ShipState, ShipStatus};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let k = keys();
+    let seed = extend(&[], &k, 1, 2);
+    let primary = extend(&seed, &k, 3, 2);
+    let standby = took_over(&seed, &k);
+    let base = tmpdir("coll-full");
+    let (cdir, sdir) = (base.join("c"), base.join("s"));
+    std::fs::create_dir(&cdir).unwrap();
+    std::fs::create_dir(&sdir).unwrap();
+    let mut c = Collector::open(&cdir).unwrap();
+    c.append_at(0, 0, primary).unwrap();
+    for n in 1..MAX_CHAINS {
+        assert_eq!(c.branch(0, 0, extend(&[], &keys(), 1, 1)).unwrap(), n);
+    }
+    let before = c.heads();
+    let coll = Arc::new(Mutex::new(c));
+
+    let log = SharedLog::new(file::AuditFile::open(&sdir).unwrap());
+    for s in &standby {
+        log.append(s).unwrap();
+    }
+    let (stop, status) = (AtomicBool::new(false), ShipStatus::default());
+    let reports = Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            ship::run(
+                &log,
+                || serve_pair(&coll),
+                |e| reports.lock().unwrap().push(e.to_string()),
+                Duration::from_millis(50),
+                &stop,
+                &status,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while reports.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let r = reports.lock().unwrap().clone();
+    assert!(r.len() >= 2, "{r:?}");
+    assert!(
+        r.iter().all(|m| m.contains("collector is full (8 chains)")),
+        "{r:?}"
+    );
+    assert_eq!(status.get(), Some(ShipState::Unreachable));
+    assert_eq!(coll.lock().unwrap().heads(), before);
+    drop(coll);
+    // And after a restart: the same chains, nothing half-made left over.
+    assert_eq!(Collector::open(&cdir).unwrap().heads(), before);
+    assert!(
+        std::fs::read_dir(cdir.join("audit")).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp"))
+    );
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Two chains with a root at the same counter (only a split brain makes
+/// that): the witness answers with chain 0's whichever arrived first,
+/// and the same after a restart, so the answer doesn't depend on when the
+/// collector last started.
+#[test]
+fn a_tie_between_chains_answers_the_same_before_and_after_a_restart() {
+    use collect::Collector;
+    let (k1, k2) = (keys(), keys());
+    let a = extend(&[], &k1, 1, 2); // roots 1-2
+    let b = extend(&[], &k2, 1, 2); // roots 1-2, signed apart
+    assert_ne!(a[2].entry, b[2].entry);
+
+    // Chain 0's root 2 first, then chain 1's.
+    let d1 = tmpdir("coll-tie1");
+    let mut c = Collector::open(&d1).unwrap();
+    c.append_at(0, 0, a.clone()).unwrap();
+    assert_eq!(c.branch(0, 0, b.clone()).unwrap(), 1);
+    assert_eq!(c.latest_root().unwrap().entry, a[2].entry);
+    drop(c);
+    assert_eq!(
+        Collector::open(&d1).unwrap().latest_root().unwrap().entry,
+        a[2].entry
+    );
+
+    // Chain 1's root 2 first, then chain 0's.
+    let d2 = tmpdir("coll-tie2");
+    let mut c = Collector::open(&d2).unwrap();
+    c.append_at(0, 0, a[..2].to_vec()).unwrap();
+    assert_eq!(c.branch(0, 0, b.clone()).unwrap(), 1);
+    assert_eq!(c.latest_root().unwrap().entry, b[2].entry);
+    c.append_at(0, 2, a[2..].to_vec()).unwrap();
+    assert_eq!(c.latest_root().unwrap().entry, a[2].entry);
+    drop(c);
+    assert_eq!(
+        Collector::open(&d2).unwrap().latest_root().unwrap().entry,
+        a[2].entry
+    );
+
+    // A higher counter on any chain still wins.
+    let mut c = Collector::open(&d2).unwrap();
+    let b3 = extend(&b, &k2, 3, 1);
+    c.append_at(1, 4, b3[4..].to_vec()).unwrap();
+    assert_eq!(counter_of(c.latest_root().unwrap()), 3);
+    assert_eq!(c.latest_root().unwrap().entry, b3[4].entry);
+    std::fs::remove_dir_all(d1).unwrap();
+    std::fs::remove_dir_all(d2).unwrap();
+}
+
+/// Runs only as the crashing child: one branch onto the collector the
+/// parent prepared, with `OPENVAULT_FAILPOINT` set.
+#[cfg(unix)]
+#[test]
+#[ignore = "run by the collector branch crash test as a child process"]
+fn collector_branch_crash_child() {
+    let Ok(dir) = std::env::var("OV_COLLECT_CRASH_DIR") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let raw = std::fs::read(dir.join("batch")).unwrap();
+    let n: usize = std::fs::read_to_string(dir.join("count"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let batch = chan::decode_stored_all(&raw, n).unwrap();
+    let mut c = collect::Collector::open(&dir.join("c")).unwrap();
+    let _ = c.branch(0, 4, batch);
+    // Reaching here means the failpoint never fired.
+    std::process::exit(42);
+}
+
+/// The collector killed halfway through making a branch: before the
+/// branch is renamed into place it is as if never begun (the half-made
+/// file is removed at open, and the branch can be made again); after,
+/// the branch is whole. Chain 0 is untouched either way.
+#[cfg(unix)]
+#[test]
+fn the_collector_killed_while_making_a_branch_leaves_no_half_branch() {
+    use collect::Collector;
+    let k = keys();
+    let seed = extend(&[], &k, 1, 2);
+    let primary = extend(&seed, &k, 3, 2);
+    let standby = took_over(&seed, &k);
+    let batch = standby[4..].to_vec();
+    let head_of = |log: &[Stored]| {
+        let mut h = Head::EMPTY;
+        for s in log {
+            h.append(&s.entry).unwrap();
+        }
+        h
+    };
+    let (p, h) = (head_of(&primary), head_of(&standby));
+    let exe = std::env::current_exe().unwrap();
+    // (failpoint, is the branch there after the crash?)
+    let points = [
+        ("collect.branch_copied", false),
+        ("collect.branch_before_rename", false),
+        ("collect.branch_after_rename", true),
+    ];
+    for (point, made) in points {
+        let base = tmpdir("coll-crash");
+        let cdir = base.join("c");
+        std::fs::create_dir(&cdir).unwrap();
+        Collector::open(&cdir)
+            .unwrap()
+            .append_at(0, 0, primary.clone())
+            .unwrap();
+        let mut raw = Vec::new();
+        for s in &batch {
+            raw.extend_from_slice(&s.encode().unwrap());
+        }
+        std::fs::write(base.join("batch"), raw).unwrap();
+        std::fs::write(base.join("count"), batch.len().to_string()).unwrap();
+        let status = std::process::Command::new(&exe)
+            .args([
+                "audit::tests::collector_branch_crash_child",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env("OV_COLLECT_CRASH_DIR", &base)
+            .env("OPENVAULT_FAILPOINT", point)
+            .status()
+            .unwrap();
+        assert!(
+            !status.success() && status.code() != Some(42),
+            "{point}: child did not crash ({status})"
+        );
+        let tmp = cdir.join("audit").join("log.1.tmp");
+        assert_eq!(tmp.exists(), !made, "{point}");
+        let mut c = Collector::open(&cdir).unwrap_or_else(|e| panic!("{point}: {e:?}"));
+        assert!(!tmp.exists(), "{point}");
+        if made {
+            assert_eq!(c.heads(), vec![p, h], "{point}");
+        } else {
+            assert_eq!(c.heads(), vec![p], "{point}");
+            assert_eq!(c.branch(0, 4, batch.clone()).unwrap(), 1, "{point}");
+        }
+        assert_eq!(counter_of(c.latest_root().unwrap()), 5, "{point}");
+        drop(c);
+        let c = Collector::open(&cdir).unwrap();
+        assert_eq!(c.heads(), vec![p, h], "{point}");
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

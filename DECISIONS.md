@@ -1674,4 +1674,11 @@ behind its seam until the owner decides otherwise.
   A 0.0.2 vault uses chain 0 as before; a 0.0.3 vault talking to a
   0.0.2 collector (which drops the connection on `C_VERSION`) falls back
   to the old requests. docs/collector-per-node-plan.md;
-  `tools/takeover-collector` drills it.
+  `tools/takeover-collector` drills it. Two details settled while
+  testing (12-29 night): a tie (the same root counter on two chains,
+  which only a split brain makes) answers with the lower chain's root,
+  so the witness says the same whichever arrived first and after a
+  restart (earlier code kept the later arrival, which a restart could
+  change); and a branch refused because 8 chains exist is answered
+  `E_FULL`, which the shipper reports as "collector is full", not as a
+  broken chain.

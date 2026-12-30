@@ -15,7 +15,8 @@
 //! own entries. Chain 0 is `audit/log`, as before; branch K is
 //! `audit/log.K`, at most [`MAX_CHAINS`] in all. "Latest root" is the
 //! root with the highest counter across every chain, so a rolled-back
-//! node still finds the newer one.
+//! node still finds the newer one; on a tie between chains, the lower
+//! chain's.
 //!
 //! Protocol, over a [`Channel`] (TLS between hosts, a socketpair in tests):
 //! - `C_HEAD` → `R_OK next_seq u64 | prev [32]` (chain 0)
@@ -31,7 +32,7 @@
 //! - `C_BRANCH chain u32 | from u64 | count u32 | stored…` →
 //!   `R_OK chain u32`: a new branch holding `chain`'s first `from` entries
 //!   and then the batch, whose first entry must differ from `chain`'s
-//!   entry `from`
+//!   entry `from`; `R_ERR E_FULL` when there are [`MAX_CHAINS`] already
 
 use super::chan::{E_IO, E_REFUSED, R_ERR, R_OK, decode_stored_all};
 use super::file::{AuditFile, FileError};
@@ -60,6 +61,9 @@ pub const C_ENTRY_HASH: u8 = 6;
 pub const C_APPEND_AT: u8 = 7;
 /// Start a branch from a chain.
 pub const C_BRANCH: u8 = 8;
+/// `C_BRANCH` refused: the collector holds [`MAX_CHAINS`] chains. Sent
+/// only to `C_BRANCH`, which a 0.0.2 vault never sends.
+pub const E_FULL: u8 = 3;
 /// Most entries in one `C_APPEND`.
 pub const MAX_BATCH: u32 = 256;
 /// This collector's protocol version (0.0.2's, with no `C_VERSION`, is 1).
@@ -74,7 +78,8 @@ pub struct Collector {
     dir: PathBuf,
     chains: Vec<AuditFile>,
     /// The highest-counter root entry and its counter.
-    latest_root: Option<(u64, Stored)>,
+    /// The newest root: its counter, its chain, the entry.
+    latest_root: Option<(u64, usize, Stored)>,
 }
 
 /// Collector failures.
@@ -84,6 +89,8 @@ pub enum CollectError {
     Refused,
     /// The collector couldn't write.
     Io,
+    /// The collector holds [`MAX_CHAINS`] chains and can't start another.
+    Full,
     /// The channel broke or the peer misbehaved.
     Channel(IpcError),
 }
@@ -93,6 +100,11 @@ impl core::fmt::Display for CollectError {
         match self {
             Self::Refused => f.write_str("collector refused the entries (not in chain)"),
             Self::Io => f.write_str("collector could not write"),
+            Self::Full => write!(
+                f,
+                "collector is full ({MAX_CHAINS} chains) and can't keep this log: \
+                 move its audit/ aside and restart it (standby runbook)"
+            ),
             Self::Channel(e) => write!(f, "collector channel: {e}"),
         }
     }
@@ -162,7 +174,7 @@ impl Collector {
                 }
                 at = at.saturating_add(batch.len() as u64);
                 for s in batch {
-                    c.saw(s);
+                    c.saw(i, s);
                 }
             }
         }
@@ -173,13 +185,19 @@ impl Collector {
         self.chains.get_mut(i).ok_or_else(refused)
     }
 
-    /// Keep `s` if it is a root with a higher counter than any yet (a
-    /// tie keeps the later one, as 0.0.2 kept the last).
-    fn saw(&mut self, s: Stored) {
+    /// Keep `s`, from chain `i`, if it is a root with a higher counter
+    /// than any yet. A tie within a chain keeps the later entry (as 0.0.2
+    /// kept the last); across chains, the lower chain's, so the answer is
+    /// the same whichever arrived first and after a restart (which reads
+    /// chain 0 first).
+    fn saw(&mut self, i: usize, s: Stored) {
         if let Some(n) = root_counter(&s)
-            && self.latest_root.as_ref().is_none_or(|(m, _)| n >= *m)
+            && self
+                .latest_root
+                .as_ref()
+                .is_none_or(|&(m, j, _)| n > m || (n == m && i <= j))
         {
-            self.latest_root = Some((n, s));
+            self.latest_root = Some((n, i, s));
         }
     }
 
@@ -198,7 +216,7 @@ impl Collector {
     /// The newest root entry held, across every chain.
     #[must_use]
     pub fn latest_root(&self) -> Option<&Stored> {
-        self.latest_root.as_ref().map(|(_, s)| s)
+        self.latest_root.as_ref().map(|(_, _, s)| s)
     }
 
     /// The hash of chain `i`'s entry `seq`, if it has one.
@@ -226,7 +244,7 @@ impl Collector {
     fn append_to(&mut self, i: usize, batch: Vec<Stored>) -> Result<(), FileError> {
         for s in batch {
             self.chain(i)?.append(&s)?;
-            self.saw(s);
+            self.saw(i, s);
         }
         Ok(())
     }
@@ -275,9 +293,12 @@ impl Collector {
                 at = at.saturating_add(part.len() as u64);
                 f.append_unsynced(&part)?;
             }
+            crate::failpoint("collect.branch_copied");
             f.append_unsynced(&batch)?;
             f.sync_file()?;
+            crate::failpoint("collect.branch_before_rename");
             std::fs::rename(adir.join(&tmp), adir.join(&name))?;
+            crate::failpoint("collect.branch_after_rename");
             super::file::sync(&adir)?;
             Ok(f)
         })();
@@ -285,7 +306,7 @@ impl Collector {
             Ok(f) => {
                 self.chains.push(f);
                 for s in batch {
-                    self.saw(s);
+                    self.saw(k, s);
                 }
                 Ok(k)
             }
@@ -381,6 +402,9 @@ impl Collector {
                 }
                 let rest = body.get(16..).ok_or(IpcError::Protocol)?;
                 let batch = decode_stored_all(rest, usize::try_from(count).unwrap_or(0))?;
+                if op == C_BRANCH && self.chains.len() >= MAX_CHAINS {
+                    return Ok((R_ERR, vec![E_FULL]));
+                }
                 let done = if op == C_BRANCH {
                     self.branch(i, from, batch).map(Some)
                 } else {
@@ -443,6 +467,7 @@ impl<T: Read + Write> CollectClient<T> {
             (R_OK, _) => Ok(reply.to_vec()),
             (R_ERR, [E_REFUSED]) => Err(CollectError::Refused),
             (R_ERR, [E_IO]) => Err(CollectError::Io),
+            (R_ERR, [E_FULL]) => Err(CollectError::Full),
             _ => Err(IpcError::Protocol.into()),
         }
     }
