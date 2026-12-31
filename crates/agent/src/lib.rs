@@ -33,6 +33,12 @@ use std::time::{Duration, Instant};
 pub const RENEW_EVERY: Duration = Duration::from_mins(45);
 /// Longest wait between reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long a cache miss waits for the vault connection to come up. An
+/// agent that has just started (a package upgrade) connects within a
+/// second or so; a fetch in that moment would otherwise be refused with
+/// nothing cached to serve. A vault that stays unreachable still fails
+/// the fetch, after this.
+pub const CONNECT_GRACE: Duration = Duration::from_secs(3);
 
 /// Agent failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,15 +328,27 @@ impl Agent {
         }
     }
 
+    /// The live connection, waiting up to `grace` for one (not after a
+    /// revocation or a stop).
+    fn wait_for_link(&self, grace: Duration) -> Result<Link, AgentError> {
+        let start = Instant::now();
+        loop {
+            if let Some(l) = self.current_link().filter(Link::is_alive) {
+                return Ok(l);
+            }
+            if self.is_revoked() || self.stop.load(Ordering::SeqCst) || start.elapsed() >= grace {
+                return Err(AgentError::Unreachable("not connected".into()));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn fetch_remote(
         &self,
         name: &SecretName,
         caller: &Caller,
     ) -> Result<(u64, LockedBuf), AgentError> {
-        let link = self
-            .current_link()
-            .filter(Link::is_alive)
-            .ok_or_else(|| AgentError::Unreachable("not connected".into()))?;
+        let link = self.wait_for_link(CONNECT_GRACE)?;
         let generation = self
             .cache
             .lock()
