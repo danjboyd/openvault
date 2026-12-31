@@ -60,6 +60,11 @@ pub const AGENT_ACCOUNT_ENV: &str = "OPENVAULT_AGENT_ACCOUNT";
 pub const SOCKET_ENV: &str = "OPENVAULT_AGENT_SOCKET";
 /// How long to wait for the agent (a cache miss costs one vault round trip).
 pub const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a connect keeps trying while the agent's socket is missing or
+/// refuses, in a folder that exists: the agent restarting (a package
+/// upgrade) takes about a second, and a fetch in that moment would
+/// otherwise fail. A socket folder that doesn't exist fails at once.
+pub const RESTART_GRACE: Duration = Duration::from_secs(3);
 
 /// Why a fetch failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,7 +285,7 @@ impl Client {
     /// [`Error::Agent`].
     #[cfg(unix)]
     pub fn connect(path: &Path) -> Result<Self, Error> {
-        let stream = UnixStream::connect(path)
+        let stream = connect_unix(path, RESTART_GRACE)
             .map_err(|e| Error::Agent(format!("{}: {e}", path.display())))?;
         stream
             .set_read_timeout(Some(TIMEOUT))
@@ -407,6 +412,27 @@ fn read_reply(stream: &mut Stream, rid: &[u8; 16]) -> Result<Secret, Error> {
     }
 }
 
+/// Connect, retrying for up to `grace` while the socket is missing or
+/// refuses and its folder exists (the agent restarting).
+#[cfg(unix)]
+fn connect_unix(path: &Path, grace: Duration) -> std::io::Result<UnixStream> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let deadline = std::time::Instant::now().checked_add(grace);
+    loop {
+        match UnixStream::connect(path) {
+            Ok(s) => return Ok(s),
+            Err(e)
+                if matches!(e.kind(), NotFound | ConnectionRefused)
+                    && path.parent().is_some_and(Path::is_dir)
+                    && deadline.is_some_and(|d| std::time::Instant::now() < d) =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 // The fake agents below are Unix sockets; Windows gets its own with the
 // named-pipe transport (docs/m5-plan.md step 3).
 #[cfg(test)]
@@ -476,6 +502,43 @@ mod tests {
                 "/nonexistent/sock: No such file or directory (os error 2)".into()
             ))
         );
+    }
+
+    /// An agent that is restarting (its socket gone for a moment) is
+    /// waited for; a socket folder that doesn't exist fails at once, and
+    /// a socket that stays missing fails after the grace.
+    #[test]
+    fn a_restarting_agent_is_waited_for() {
+        let (p, t) = serve_one(LocalMsg::Ok(LocalOk {
+            request_id: [0; 16],
+            version: 1,
+            value: SecretBytes::from_slice(b"x"),
+        }));
+        // The agent is down: its socket is moved away, and comes back 0.5 s later.
+        let away = p.with_extension("away");
+        std::fs::rename(&p, &away).unwrap();
+        let back = {
+            let (away, p) = (away.clone(), p.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                std::fs::rename(away, p).unwrap();
+            })
+        };
+        let t0 = std::time::Instant::now();
+        let s = Client::connect(&p).unwrap().fetch("db/pw").unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(400));
+        assert_eq!(s.version(), 1);
+        back.join().unwrap();
+        t.join().unwrap();
+        std::fs::remove_file(&p).unwrap();
+        // Missing for longer than the grace: an error after it.
+        let t0 = std::time::Instant::now();
+        assert!(connect_unix(&p, Duration::from_millis(300)).is_err());
+        assert!(t0.elapsed() >= Duration::from_millis(300));
+        // No such folder: at once.
+        let t0 = std::time::Instant::now();
+        assert!(connect_unix(Path::new("/nonexistent/sock"), RESTART_GRACE).is_err());
+        assert!(t0.elapsed() < Duration::from_millis(100));
     }
 
     /// Rules 3 and 6: no error's text carries the secret.
