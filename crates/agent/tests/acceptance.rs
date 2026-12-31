@@ -317,18 +317,22 @@ fn scenario(se_helper: Option<&Path>) {
     assert_eq!(reloaded.ident.public_key(), ident.ident.public_key());
     drop(ident);
     let agent = Agent::new(server, reloaded).unwrap();
-    let sup = agent.clone();
-    std::thread::spawn(move || sup.supervise());
-    wait_for("agent connection", || agent.is_connected());
     let sock = dir.join("agent.sock");
     let l = local::bind(&sock).unwrap();
     let ag = agent.clone();
     std::thread::spawn(move || local::serve(&l, &ag));
-
-    // Cache miss, then the timed cache hits.
     let c = vault_client::Client::connect(&sock).unwrap();
     c.ping().unwrap();
+    // A fetch the moment the agent starts, before its vault connection is
+    // up (a package upgrade restarting it): the cache miss waits for the
+    // connection rather than being refused.
+    assert!(!agent.is_connected());
+    let sup = agent.clone();
+    std::thread::spawn(move || sup.supervise());
+
+    // Cache miss, then the timed cache hits.
     let s = c.fetch("app/key").unwrap();
+    assert!(agent.is_connected());
     assert!(s.expose(|b| b == b"v1"));
     assert_eq!(s.version(), 1);
     assert_eq!(agent.cached(), 1);
