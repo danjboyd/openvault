@@ -40,7 +40,7 @@ data files. Run them on the two builds before a live upgrade.
 Hosts don't notice the vault's steps: each agent serves its cached
 secrets while the primary restarts (the drill sees no failed fetch), and
 only writes pause, for the restart plus the time to unseal. An agent from
-0.0.3 on also rides through its own restart: a fetch in that second
+0.0.4 on also rides through its own restart: a fetch in that second
 waits for it (up to 3 s) instead of failing. An older agent refuses a
 fetch that arrives while it restarts, so upgrade those when few programs
 are starting.
