@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/proto", "crates/crypto", "crates/memlock", "crates/vaultd", "crates/vaultctl", "crates/sandbox", "crates/agent", "crates/client", "crates/client-ffi", "crates/fake-agent", "crates/client-py", "crates/platform-tpm", "crates/platform-win", "crates/vault-exec"]
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 license = "ISC"
 repository = "https://github.com/danjboyd/openvault"
