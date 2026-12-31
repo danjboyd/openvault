@@ -13,6 +13,13 @@
 # vault-collect), the vault, its collector and its backup are made by the
 # earlier release, and the recovery is done by this one: a bundle and a
 # collector log in the old formats, restored by the new release.
+# OV_EMPTY_HOST=1 (Linux, needs bwrap): the recovery runs on a stand-in
+# for a new, empty machine: a bubblewrap sandbox with the system's
+# programs and libraries, an empty /var and /tmp, no network, and only
+# what a rebuilt host would be given: the package's vaultd and vaultctl,
+# the bundle from the bucket, the collector's log, the admins' own key
+# files, and the shares (typed by a script here). Nothing of the old
+# host, its working folder or this user's home is visible in it.
 # Needs sudo or doas (vaultd runs as root; its children drop to nobody).
 set -eu
 B=${1:?target/release dir}
@@ -133,6 +140,68 @@ for bad in bad-flip bad-short; do
 done
 # Seconds, with fractions where date(1) has %N (not on OpenBSD).
 now() { t=$(date +%s.%N); case $t in *N*) date +%s ;; *) echo "$t" ;; esac; }
+if [ -n "${OV_EMPTY_HOST:-}" ]; then
+    echo "== a new, empty machine: only the package, the bundle, the collector's log, admin keys and shares"
+    N=$W/newhost
+    mkdir -p "$N/bin" "$N/admin" "$N/want"
+    cp "$B/vaultd" "$B/vaultctl" "$N/bin/"
+    cp bundle.ovb coll.log "$N/"
+    cp out/ca.crt out/dan.crt out/jared.crt dan.key jared.key "$N/admin/"
+    cp want.* "$N/want/"
+    echo "${OV_EXTRA:-0}" > "$N/extra"
+    for i in 2 4 5; do share "$i"; done > "$N/recover.shares"
+    for i in 1 3 5; do share "$i"; done > "$N/unseal.shares"
+    cat > "$N/phase2.sh" <<'P2'
+#!/bin/sh
+# On the empty machine. / is the system's programs only; /var and /tmp are
+# empty; there is no network but loopback.
+set -eu
+H=/newhost; D=/var/openvault; VU=nobody; PORT=7443
+fail() { echo "FAIL: $*"; exit 1; }
+now() { date +%s.%N; }
+[ ! -e "$D" ] || fail "the new machine already has $D"
+[ -z "$(ls -A /var)" ] || fail "/var isn't empty: $(ls -A /var | tr '\n' ' ')"
+[ ! -e "$HOME/.config" ] || [ "$HOME" = / ] || fail "a home folder is visible"
+t0=$(now)
+sed -n 1,3p $H/recover.shares | $H/bin/vaultd recover -d $D -b $H/bundle.ovb -s localhost -A $H/coll.log -o /var/out > /tmp/recover.out
+cat /tmp/recover.out
+grep -q "audit chain continues" /tmp/recover.out || fail "chain not carried over"
+cmp -s $H/admin/ca.crt /var/out/ca.crt || fail "the CA changed"
+t1=$(now)
+nohup $H/bin/vaultd serve -d $D -l 127.0.0.1:$PORT -u $VU -N -g > /tmp/serve.log 2>&1 < /dev/null &
+export OPENVAULT_ADDR=127.0.0.1:$PORT OPENVAULT_NAME=localhost OPENVAULT_CA=$H/admin/ca.crt \
+    OPENVAULT_CERT=$H/admin/dan.crt OPENVAULT_KEY=$H/admin/dan.key
+V="$H/bin/vaultctl -P /var/out/keeper.pub"
+for _ in $(seq 1 40); do $V status >/dev/null 2>&1 && break; sleep 0.25; done
+for i in 1 2 3; do sed -n "${i}p" $H/unseal.shares | $V unseal >/dev/null; done
+$V status | grep -q '^unsealed' || { cat /tmp/serve.log; fail "not unsealed"; }
+t2=$(now)
+for w in $H/want/want.*; do
+    n=$(basename "$w" | sed 's/^want\.//; s/_/\//')
+    op=$($V get "$n" | awk '$1=="op"{print $2}')
+    OPENVAULT_CERT=$H/admin/jared.crt OPENVAULT_KEY=$H/admin/jared.key $V approve -y "$op" >/dev/null
+    [ "$($V get --op "$op" "$n")" = "$(cat "$w")" ] || fail "$n differs after the restore"
+    echo "$n: matches"
+done
+got=$($V list | grep -c '^load/' || true)
+[ "$got" = "$(cat $H/extra)" ] || fail "$got of $(cat $H/extra) extra secrets came back"
+$V audit verify
+t3=$(now)
+kill %1 2>/dev/null || true
+awk -v a="$t0" -v b="$t1" -v c="$t2" -v d="$t3" 'BEGIN{printf "   on the new machine: recover %.1f s, start and unseal %.1f s, every secret checked %.1f s; %.1f s in all (shares typed by a script)\n", b-a, c-b, d-c, d-a}'
+P2
+    t0=$(now)
+    $SUDO bwrap --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+        --symlink usr/bin /bin --symlink usr/sbin /sbin --ro-bind /etc /etc \
+        --proc /proc --dev /dev --tmpfs /tmp --tmpfs /var --tmpfs /root \
+        --bind "$N" /newhost --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
+        --cap-add ALL --setenv HOME /root --chdir /newhost \
+        sh /newhost/phase2.sh || fail "the recovery on the empty machine"
+    t1=$(now)
+    echo "   bwrap start to finish: $(awk "BEGIN{printf \"%.1f\", $t1 - $t0}") s"
+    echo "restore-drill: PASS (empty machine)"
+    exit 0
+fi
 t0=$(now)
 printf '%s\n%s\n%s\n' "$(share 2)" "$(share 4)" "$(share 5)" \
     | $SUDO "$B/vaultd" recover -d "$W/data" -b "$W/bundle.ovb" -s localhost -A "$W/coll.log" -o "$W/out2" \

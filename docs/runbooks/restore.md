@@ -3,7 +3,13 @@
 Drill: `tools/m6-rollback`, `tools/m6-replicate`, `tools/m9-recover`;
 `tools/restore-drill` runs the whole path at the go-live settings (3 of
 5 shares, two admins): bundle, upload, host lost, recover from the
-bucket's copy, unseal, every secret read back and compared.
+bucket's copy, unseal, every secret read back and compared. With
+`OV_EMPTY_HOST=1` the recovery runs on a stand-in for a new, empty
+machine (a bubblewrap sandbox: the system's programs, an empty `/var`,
+no network) given only the package, the bundle, the collector's log, the
+admins' key files and the shares. Machine time there is about a second
+for a vault of 1,000 secrets; the real time is gathering the
+shareholders and fetching the bundle.
 
 ## Backups
 
