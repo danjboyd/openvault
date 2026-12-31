@@ -55,6 +55,30 @@ from (primary only; a standby holds the same records):
     summary: "A vault operation has waited over 6 hours for approval; it lapses at 24"
 ```
 
+From vaultd 0.0.3 it also exports each node's collector shipping state
+(`openvault_collector_state{state=...}`, with the time it began in
+`openvault_collector_state_since_seconds`) and each child's resident
+memory (`openvault_process_resident_bytes{role=...}`). The store keeps
+every version in memory, about 1 KiB each (docs/memory-plan.md), and
+`openvault_root_tree_size` is the version count. Rules to start from:
+
+```yaml
+- alert: OpenVaultCollectorNotCurrent
+  expr: openvault_collector_state{state!="current"} == 1
+  for: 15m
+  annotations:
+    summary: "{{ $labels.instance }} hasn't shipped its audit log to the collector for 15 minutes ({{ $labels.state }})"
+- alert: OpenVaultVersionsHigh
+  expr: openvault_root_tree_size > 700000
+  annotations:
+    summary: "The vault holds {{ $value }} versions, about {{ $value | humanize1024 }}B of store memory per node; plan for docs/memory-plan.md option 2 before 1 million"
+- alert: OpenVaultStoreMemoryHigh
+  expr: openvault_process_resident_bytes{role="store"} > 0.7 * 2 * 1024 * 1024 * 1024
+  for: 30m
+  annotations:
+    summary: "The store uses over 70% of a 2 GiB data limit; set the 2 to the node's own limit (OpenBSD: the daemon login class's datasize)"
+```
+
 ## Release signing
 
 See `release/README.md`.
