@@ -37,11 +37,20 @@ vaultctl promote                 # first admin
 vaultctl promote                 # a second admin
 ```
 
-Then point each agent at vault2 by vault2's name (`-H`, `-N`) and
-restart it. The same day, give the collector a fresh copy: until then
-the new primary's audit entries stay on its host (standby.md, "The
-collector after a takeover"). Re-seeding the old node: standby.md,
-"Re-seeding".
+Hosts keep serving cached secrets meanwhile (fresh for an hour, up to a
+day while no vault answers), so there is time to gather the holders.
+
+- **Agents:** an agent given both nodes (`-H vault1:7443,vault2:7443
+  -N vault1,vault2`, from 0.0.2) moves to vault2 by itself within
+  seconds. An agent given only vault1 must be pointed at vault2 by
+  vault2's name (`-H`, `-N`) and restarted.
+- **Collector:** with a 0.0.3 collector there's nothing to do: the new
+  primary goes on shipping along its own chain. With a 0.0.2 collector,
+  give it a fresh copy the same day; until then the new primary's audit
+  entries stay on its host (standby.md, "The collector after a
+  takeover").
+- **The old node:** keep it stopped until it is re-seeded (standby.md,
+  "Re-seeding").
 
 **Both nodes are lost:** restore from the newest bundle onto a new
 machine, into an empty directory. Collect k shareholders and, if the
@@ -55,12 +64,14 @@ vaultctl unseal                  # k shares
 ```
 
 - **Speed:** in the drill, `recover` took 0.3 s for 1,000 secrets, and
-  3.3 s through to every secret checked.
+  1.3 s through to every secret checked, on a stand-in for an empty
+  machine (`OV_EMPTY_HOST=1`). The real time is gathering the
+  shareholders and fetching the bundle.
 - **A damaged bundle:** it is refused before anyone types a share, with
   `the backup is damaged ... Use an older bundle`. Fetch the previous
   night's bundle and run the same command.
 - **Older releases:** a bundle and collector log made by 0.0.1 restore
-  with 0.0.2.
+  with 0.0.2 and 0.0.3.
 - **Afterwards:** give every admin the new `keeper.pub` from
   `/root/recover-out`. Secrets written after the bundle are lost: put
   them again.
