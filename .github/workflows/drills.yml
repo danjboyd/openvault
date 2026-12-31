@@ -71,18 +71,22 @@ jobs:
           fetch-depth: 0
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Build this tree's vaultd, vaultctl and vault-collect
-        run: cargo build --locked --release --bin vaultd --bin vaultctl --bin vault-collect
-      - name: Build 0.0.2's vaultd, vaultctl and vault-collect
+      - name: TPM library (vault-agent links tss2 by default)
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libtss2-dev pkg-config
+      - name: Build this tree's vaultd, vaultctl, vault-collect, vault-agent and client library
+        run: cargo build --locked --release -p openvault-vaultd -p openvault-vaultctl -p openvault-agent -p openvault-client-ffi
+      - name: Build 0.0.2's vaultd, vaultctl, vault-collect and vault-agent
         run: |
           git worktree add ../old-0.0.2 7c5940a
-          cd ../old-0.0.2 && cargo build --locked --release --bin vaultd --bin vaultctl --bin vault-collect
+          cd ../old-0.0.2 && cargo build --locked --release -p openvault-vaultd -p openvault-vaultctl -p openvault-agent
       - name: This tree's vaults, 0.0.2's collector
         run: sh tools/takeover-collector/run.sh target/release ../old-0.0.2/target/release
       - name: 0.0.2's vaults, this tree's collector
         run: sh tools/takeover-collector/run.sh ../old-0.0.2/target/release target/release
       - name: The collector across the upgrade from 0.0.2, and back
         run: sh tools/collector-upgrade/run.sh ../old-0.0.2/target/release target/release
+      - name: Rolling upgrade from 0.0.2 and back, a host fetching throughout (none may fail)
+        run: sh tools/rolling-upgrade/run.sh ../old-0.0.2/target/release target/release
   tpm-drills:
     # TPM enrollment, credential activation, renewal and the suspend after a
     # PCR change, on swtpm: the paths the unit tests can't reach.
